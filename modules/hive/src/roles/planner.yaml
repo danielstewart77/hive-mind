@@ -1,0 +1,11 @@
+name: Planner
+suggested_tier: extra-high
+tools:
+  - files
+  - sub-minds
+  - web
+skills:
+  - backlog
+  - brainstorm
+  - design-spec
+hooks: []

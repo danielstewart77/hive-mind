@@ -1,0 +1,13 @@
+name: Developer
+suggested_tier: high
+tools:
+  - shell
+  - files
+  - sub-minds
+  - web
+skills:
+  - code
+  - code-review
+  - security-review
+  - simplify
+hooks: []

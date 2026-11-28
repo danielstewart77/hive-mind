@@ -1,0 +1,15 @@
+name: Chief of Staff
+suggested_tier: medium
+tools:
+  - shell
+  - files
+  - sub-minds
+  - web
+skills:
+  - backlog
+  - brainstorm
+hooks:
+  - auto_remember
+  - contextual_retrieval
+  - rotation_check
+  - rotation_fire
