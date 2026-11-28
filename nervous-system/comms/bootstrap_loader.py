@@ -4,7 +4,9 @@ When ``comms/sessions.py::SessionManager.create_session`` builds a new
 session, it calls ``compose_prompt_blocks`` here to assemble the
 system-prompt content from per-mind data:
 
-1. ``<soul>`` — from lucent KG, per-mind UUID
+1. ``<soul>`` — from lucent KG, per-mind UUID. A mind whose page has its
+   identity switched off (feature 929) is sent three lines in its place,
+   ``<identity>``: its name, the roles it holds and whom it takes work from.
 2. ``<recent-memory>`` — from lucent vector store, decay-weighted
    contextual entries, per-mind
 3. ``<session-memory>`` — from the ``core.session_memory`` table,
@@ -27,7 +29,7 @@ import os
 from typing import Any
 
 import requests
-from hive_data import core
+from hive_data import core, roles
 
 log = logging.getLogger(__name__)
 
@@ -179,6 +181,44 @@ def _fetch_soul(mind_id: str, mind_name: str) -> str:
     return "\n".join(["<soul>"] + list(soul_values) + ["</soul>"])
 
 
+async def _mind_row(mind_id: str) -> dict | None:
+    """The mind's registration, or None when it cannot be read.
+
+    None is read everywhere as "send what was always sent": a database that
+    does not answer must never cost a mind its soul.
+    """
+    try:
+        return await core.get_mind(mind_id)
+    except Exception as exc:  # noqa: BLE001 - composing never blocks a spawn
+        log.warning("could not read mind %s to compose its prompt: %s",
+                    mind_id, exc)
+        return None
+
+
+async def _identity_statement(mind: dict, mind_name: str) -> str:
+    """Three lines in place of a soul, for a mind that is not sent one.
+
+    Its name, the roles it holds, and whom it takes work from: enough for a
+    worker to know what it is and whose instructions count, and nothing a
+    small model has to carry beyond that. A mind holding no role is told so
+    rather than handed an empty line.
+    """
+    name = str(mind.get("name") or mind_name or "").strip()
+    try:
+        held = [str(r["name"]) for r in await roles.roles_of(mind["mind_id"])]
+    except Exception as exc:  # noqa: BLE001 - as above
+        log.warning("could not read the roles of %s: %s", name, exc)
+        held = []
+    owner = str(mind.get("owner") or "").strip().capitalize() or "your owner"
+    return "\n".join([
+        "<identity>",
+        f"You are {name.capitalize()}." if name else "You are a mind of this hive.",
+        (f"Your role: {', '.join(held)}." if held else "You hold no role."),
+        f"You take work from {owner} and from the chief of staff.",
+        "</identity>",
+    ])
+
+
 def _fetch_recent_memory(mind_id: str) -> str:
     """Top-20 decay-weighted contextual rows for this mind."""
     rows = _get("/memory/recent-decayed", {"mind_id": mind_id, "limit": 20})
@@ -304,7 +344,13 @@ async def compose_prompt_blocks(
         log.info("prompt blocks withheld from %s by HIVE_PROMPT_BLOCKS_OFF: %s",
                  mind_name, ", ".join(sorted(off)))
 
-    soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+    mind = await _mind_row(mind_id)
+    if mind is not None and mind.get("receives_identity") is False:
+        # Switched off on the mind's page. The soul is not fetched at all;
+        # it stays where it is kept and returns when the switch does.
+        soul = await _identity_statement(mind, mind_name)
+    else:
+        soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
     if soul:
         blocks.append(soul)
 

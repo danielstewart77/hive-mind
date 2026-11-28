@@ -154,6 +154,31 @@ class UpdateBody(BaseModel):
 # ---- Read endpoints ----
 
 
+async def _standing_rules_off(caller: Caller) -> bool:
+    """Whether this caller is a mind whose page has standing rules off.
+
+    Feature 929. Every copy of the per-turn hook, on every harness, fetches
+    its standing rules here with the mind's own credential, so this is the
+    one place the switch can be obeyed by all of them. Only a mind asking
+    for itself is ever answered with nothing: the console, the gateway and
+    an admin read the rules as they always did. A mind that cannot be
+    looked up is sent its rules, because a database that does not answer
+    must never be what silences them.
+    """
+    if caller.is_admin or caller.role != MIND:
+        return False
+    for name in (caller.mind_id, caller.holder):
+        if not name:
+            continue
+        try:
+            row = await hive_data.core.get_mind_by_id_or_name(name)
+        except Exception:  # noqa: BLE001 - see above
+            return False
+        if row is not None:
+            return row.get("receives_standing_rules") is False
+    return False
+
+
 @router.get("/list")
 async def memory_list(
     caller: Caller = Depends(require_holder),
@@ -175,6 +200,8 @@ async def memory_list(
     """
     from lucent_api.lucent_memory import memory_list as _memory_list
 
+    if tier == "standing" and await _standing_rules_off(caller):
+        return {"entries": [], "offset": offset, "limit": limit, "total": 0}
     return _decode(
         await _answered(
             _memory_list(
