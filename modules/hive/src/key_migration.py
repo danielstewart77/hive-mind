@@ -113,10 +113,19 @@ def _old_location(service: hc.Service, name: str) -> hc.Location | None:
 
 
 def _stored(name: str) -> hc.Location | None:
+    """Where this mind's one key is kept, or None. A line with nothing after
+    the `=` (an edge mind's `MIND_KEY=` left empty) holds no key and is not one."""
     try:
-        return hc.stored_key_location(name)
+        location = hc.stored_key_location(name)
     except MintRefused:
         return None
+    if location is not None and not location.is_key_file:
+        try:
+            if not hc._loaded_value(location):
+                return None
+        except Unreadable:
+            pass
+    return location
 
 
 def _analyse_keys() -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], str | None]:
@@ -453,6 +462,20 @@ def _remove_stored(location: hc.Location) -> None:
     _line_remove(location.path, location.env_key)
 
 
+def _line_add(path: Path, variable: str, label: str) -> None:
+    """Give an env file an empty line for `variable` when it has none.
+
+    An edge mind's own `.env` has no `MIND_KEY` line before its move, and the
+    env writer only replaces a line that is there: without this the move of
+    such a mind is refused ("MIND_KEY is not in this file") every time."""
+    with credentials_data._WRITE_LOCK:
+        if credentials_data._read_env_value(path, variable) is not None:
+            return
+        text = credentials_data._read_text(path)
+        gap = "" if not text or text.endswith("\n") else "\n"
+        credentials_data._write_file_in_place(path, f"{text}{gap}{variable}=\n", label, variable, text)
+
+
 def _line_remove(path: Path, variable: str) -> None:
     with credentials_data._WRITE_LOCK:
         text = credentials_data._read_text(path)
@@ -559,6 +582,8 @@ async def move_mind(name: str, started_by: str = "") -> dict[str, Any]:
         wrote_line = False
         try:
             with credentials_data._WRITE_LOCK:
+                if own_label:
+                    _line_add(target.path, target.env_key, target.file)
                 written = hc._write_stored(target, value)
                 try:
                     verified = bool(written["written"]) and hc._loaded_value(target) == value
