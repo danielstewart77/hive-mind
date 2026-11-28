@@ -31,6 +31,8 @@ ADA_PROXY, BOB_PROXY = "ada-proxy-key-0123456789", "bob-proxy-key-0123456789"
 ADA_COMMS, ADA_LUCENT = "ada-comms-old-0123456789", "ada-lucent-old-0123456789"
 BOB_COMMS, BOB_LUCENT = "bob-comms-old-0123456789", "bob-lucent-old-0123456789"
 SCHEDULER = "scheduler-key-0123456789"
+EDGE_PROXY, EDGE_COMMS = "edge-proxy-key-0123456789", "edge-comms-old-0123456789"
+EDGE_ID = "6a1c0000-0000-4000-8000-0000000000e0"
 EVERY_VALUE = (ADA_PROXY, BOB_PROXY, ADA_COMMS, ADA_LUCENT, BOB_COMMS, BOB_LUCENT, SCHEDULER)
 
 
@@ -63,7 +65,7 @@ def old_hive(tmp_path, monkeypatch, builtin_console):
 
     def proxy(request):
         key = request.headers.get("authorization", "").split(" ", 1)[-1]
-        return httpx.Response(200 if key in (ADA_PROXY, BOB_PROXY) else 401, json={"data": []})
+        return httpx.Response(200 if key in (ADA_PROXY, BOB_PROXY, EDGE_PROXY) else 401, json={"data": []})
 
     apps = {
         "comms.test": httpx.ASGITransport(app=comms_server.app),
@@ -430,3 +432,46 @@ async def test_retirement_closes_undo_even_if_a_step_after_the_marker_fails(old_
         await key_migration.undo_move("ada")
 
 
+
+
+async def _an_edge_mind_with_its_own_settings_file(tmp_path, one_key_line):
+    """Mordecai, an edge mind on this host: his own `.env` holds his old gateway
+    value and his proxy key, and `one_key_line` is what it says of `MIND_KEY`."""
+    from comms import user_access
+    from hive_data import core
+    own = tmp_path / "mordecai.env"
+    own.write_text(f"COMMS_BEARER_TOKEN={EDGE_COMMS}\nMORDECAI_PROXY_KEY={EDGE_PROXY}\n"
+                   f"UNRELATED=keep\n{one_key_line}")
+    credentials_data.ENV_FILES["mordecai"] = own
+    await core.upsert_mind(
+        mind_id=EDGE_ID, name="mordecai", gateway_url="http://mind.invalid:8420",
+        model="m", harness="dsh", registered_at=1.0, last_seen=1.0, owner="daniel")
+    await user_access.put_credential("mordecai", "daniel", EDGE_COMMS, role="mind")
+    return own
+
+
+@pytest.mark.parametrize("one_key_line", ["", "MIND_KEY=\n"], ids=["no line", "an empty line"])
+async def test_moving_an_edge_mind_writes_its_one_key_into_its_own_settings_file(
+        old_hive, tmp_path, one_key_line):
+    own = await _an_edge_mind_with_its_own_settings_file(tmp_path, one_key_line)
+
+    moved = await key_migration.move_mind("mordecai")
+
+    assert moved["mind"] == "mordecai"
+    assert credentials_data._read_env_value(own, "MIND_KEY") == EDGE_PROXY
+    assert (await _answers(old_hive, EDGE_PROXY))["comms"] == 200
+    assert (await _answers(old_hive, EDGE_COMMS))["comms"] in (401, 403)
+    # The lines he had are kept: undo and going back a release read them.
+    assert credentials_data._read_env_value(own, "COMMS_BEARER_TOKEN") == EDGE_COMMS
+    assert credentials_data._read_env_value(own, "UNRELATED") == "keep"
+    report = await key_migration.account()
+    assert {m["mind"]: m["state"] for m in report["minds"]}["mordecai"] == "moved"
+
+
+async def test_an_edge_mind_with_an_empty_one_key_line_is_reported_not_moved(old_hive, tmp_path):
+    await _an_edge_mind_with_its_own_settings_file(tmp_path, "MIND_KEY=\n")
+
+    report = await key_migration.account()
+
+    row = {m["mind"]: m for m in report["minds"]}["mordecai"]
+    assert row["state"] == "not moved" and not row["problems"]
