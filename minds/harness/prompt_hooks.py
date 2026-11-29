@@ -18,8 +18,19 @@ import json
 import shutil
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+
 #: Where the tracked copy is kept in this repository.
-SCRIPT = Path(__file__).resolve().parent / "prompt_hook_scripts" / "contextual_retrieval.py"
+SCRIPT = _HERE / "prompt_hook_scripts" / "contextual_retrieval.py"
+
+#: Every file a Claude or codex mind runs from its hooks folder for this:
+#: the per-message program, the notes a failed save leaves for it to show, and
+#: the after-turn save program that leaves them.
+FILES = {
+    "contextual_retrieval.py": SCRIPT,
+    "save_notes.py": _HERE / "prompt_hook_scripts" / "save_notes.py",
+    "auto_remember.sh": _HERE / "stop_hook_scripts" / "auto_remember.sh",
+}
 
 #: Where each kind of mind keeps its copy, under ``minds/<name>/``.
 LOCATIONS = {"claude": ".claude/hooks", "codex": ".codex/hooks"}
@@ -35,37 +46,50 @@ def target(mind_dir: Path, kind: str) -> Path:
     return Path(mind_dir) / LOCATIONS[kind] / "contextual_retrieval.py"
 
 
-def install(mind_dir: Path, kind: str) -> Path:
-    """Write the tracked copy into this mind's folder; the path written.
-
-    Replaces the mind's existing copy. What it replaces is first kept beside it
-    as ``contextual_retrieval.py.before-install`` (numbered if one is already
-    there), so nothing is lost.
-    """
-    out = target(mind_dir, kind)
+def _place(source: Path, out: Path) -> None:
+    """Copy one tracked file into place, keeping what it replaces: beside it as
+    ``<name>.before-install``, numbered if one is already there."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.is_file() and _digest(out) != _digest(SCRIPT):
+    if out.is_file() and _digest(out) != _digest(source):
         backup = out.with_name(out.name + ".before-install")
         n = 0
         while backup.exists():  # an earlier backup is never overwritten
             n += 1
             backup = out.with_name(f"{out.name}.before-install.{n}")
         shutil.copyfile(out, backup)
-    shutil.copyfile(SCRIPT, out)
+    shutil.copyfile(source, out)
     out.chmod(0o755)
+
+
+def install(mind_dir: Path, kind: str) -> Path:
+    """Write the tracked files into this mind's folder; the per-message
+    program's path.
+
+    Replaces the mind's existing copies. What each replaces is first kept
+    beside it as ``<name>.before-install`` (numbered if one is already there),
+    so nothing is lost.
+    """
+    out = target(mind_dir, kind)
+    for name, source in FILES.items():
+        _place(source, out.parent / name)
     return out
 
 
 def drifted(minds_dir: Path) -> list[str]:
-    """Every installed copy under ``minds_dir`` that is not the tracked one,
-    as ``<mind>/<kind>``. A mind with no copy is not listed: it has nothing
-    running that could be old."""
-    want = _digest(SCRIPT)
+    """Every mind whose installed copies are not the tracked ones, as
+    ``<mind>/<kind>``. A mind with none of the files is not listed: it has
+    nothing running that could be old. A mind with some of them but not all is:
+    what is missing is as old as what differs."""
+    wants = {name: _digest(src) for name, src in FILES.items()}
     found: list[str] = []
     for mind in sorted(Path(minds_dir).iterdir()):
         for kind in LOCATIONS:
-            copy = target(mind, kind)
-            if copy.is_file() and _digest(copy) != want:
+            folder = target(mind, kind).parent
+            present = {n: (folder / n) for n in FILES if (folder / n).is_file()}
+            if not present:
+                continue
+            if len(present) != len(FILES) or any(
+                    _digest(p) != wants[n] for n, p in present.items()):
                 found.append(f"{mind.name}/{kind}")
     return found
 
@@ -160,23 +184,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--install", action="store_true",
                     help="really replace the copies that differ")
     args = ap.parse_args(argv)
-    want = _digest(SCRIPT)
     changed = 0
     for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
         for kind in LOCATIONS:
             if not (mind / LOCATIONS[kind].split("/")[0]).is_dir():
                 continue
             copy = target(mind, kind)
-            if copy.is_file() and _digest(copy) == want:
+            folder = copy.parent
+            if all((folder / n).is_file() and _digest(folder / n) == _digest(src)
+                   for n, src in FILES.items()):
                 print(f"{mind.name} {kind}: already the tracked copy")
                 continue
             changed += 1
             if args.install:
                 install(mind, kind)
                 print(f"{mind.name} {kind}: installed (any old copy kept as "
-                      f"{copy.name}.before-install)")
+                      f"<name>.before-install)")
             else:
-                state = "would replace its copy" if copy.is_file() else "would add the copy"
+                state = ("would replace its copies" if copy.is_file()
+                         else "would add the copies")
                 print(f"{mind.name} {kind}: {state}")
     warning = _session_start_warning(args.minds_dir)
     if warning:

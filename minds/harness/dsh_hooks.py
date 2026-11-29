@@ -57,6 +57,7 @@ SCRIPTS = (
     "rotation_check.py",
     "rotation_fire.py",
     "contextual_retrieval.py",
+    "save_notes.py",
 )
 
 #: Where a mind container sees the minds folder.
