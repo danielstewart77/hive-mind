@@ -718,7 +718,7 @@ def test_the_install_command_and_the_drift_check_flag_a_mind_with_no_session_sta
     for d in (good, bad, once):
         d.mkdir(parents=True)
     (good / "settings.json").write_text(
-        pieces % ', "SessionStart": [{"hooks": [{"command": "x --session-start"}]}]')
+        pieces % ', "SessionStart": [{"hooks": [{"command": "bash x/contextual_retrieval.sh --session-start"}]}]')
     (bad / "settings.json").write_text(pieces % "")
     (once / "settings.json").write_text('{"hooks": {"UserPromptSubmit": []}}')
 
@@ -739,3 +739,43 @@ def test_a_marker_emptied_after_a_failed_clear_does_not_count_as_rules_delivered
         said = _standing(tmp_path, monkeypatch, store)
 
     assert "your behaviour rules" in said and "still stand" not in said
+
+
+def test_a_session_start_mentioned_only_in_an_unused_place_does_not_pass_the_check(tmp_path):
+    from minds.harness import prompt_hooks
+
+    pieces = {"UserPromptSubmit": [{"hooks": [{"command": "bash x/contextual_retrieval.sh --standing 0 2"}]}]}
+    wrong_event = {**pieces, "Stop": [{"hooks": [{"command": "bash x/contextual_retrieval.sh --session-start"}]}]}
+    right = {**pieces, "SessionStart": [{"hooks": [{"command": "bash x/contextual_retrieval.sh --session-start"}]}]}
+    for name, hooks in (("ada", wrong_event), ("bob", right)):
+        d = tmp_path / name / ".claude"
+        d.mkdir(parents=True)
+        (d / "settings.json").write_text(json.dumps({"note": "--session-start", "hooks": hooks}))
+
+    codex_ok = tmp_path / "cy" / ".codex"
+    codex_ok.mkdir(parents=True)
+    (codex_ok / "config.toml").write_text(
+        '[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\n'
+        'command = "bash x/contextual_retrieval.sh --standing 0 2"\n'
+        '# --session-start in a comment only\n')
+    codex_good = tmp_path / "di" / ".codex"
+    codex_good.mkdir(parents=True)
+    (codex_good / "config.toml").write_text(
+        '[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\n'
+        'command = "bash x/contextual_retrieval.sh --standing 0 2"\n'
+        '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\n'
+        'command = "bash x/contextual_retrieval.sh --session-start"\n')
+
+    assert prompt_hooks.missing_session_start(tmp_path) == ["ada/claude", "cy/codex"]
+
+
+def test_settings_that_cannot_be_read_are_named_by_the_check_not_skipped(tmp_path):
+    from minds.harness import prompt_hooks
+
+    d = tmp_path / "bob" / ".claude"
+    d.mkdir(parents=True)
+    (d / "settings.json").write_text("{ broken")
+
+    found = prompt_hooks.missing_session_start(tmp_path)
+
+    assert len(found) == 1 and found[0].startswith("bob/claude (its settings could not be read")

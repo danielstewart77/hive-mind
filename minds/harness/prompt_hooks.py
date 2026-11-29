@@ -14,6 +14,7 @@ an older copy can be seen. Neither starts, stops or restarts anything.
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 from pathlib import Path
 
@@ -69,12 +70,35 @@ def drifted(minds_dir: Path) -> list[str]:
     return found
 
 
+def _commands(path: Path, kind: str) -> tuple[set[str], str]:
+    """The ``SessionStart`` and ``UserPromptSubmit`` commands a mind's settings
+    really declare, read as settings: Claude's ``hooks`` section in its JSON,
+    codex's ``hooks`` tables in its TOML. Returns the two kinds of command and a
+    plain-words problem when the file cannot be read as settings."""
+    try:
+        if kind == "claude":
+            hooks = json.loads(path.read_text()).get("hooks") or {}
+        else:
+            import tomllib
+            hooks = tomllib.loads(path.read_text()).get("hooks") or {}
+    except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+        return set(), f"its settings could not be read ({type(exc).__name__})"
+    found: dict[str, set[str]] = {"SessionStart": set(), "UserPromptSubmit": set()}
+    for event in found:
+        for group in hooks.get(event) or []:
+            for hook in (group or {}).get("hooks") or []:
+                command = (hook or {}).get("command")
+                if isinstance(command, str):
+                    found[event].add(command)
+    return found, ""  # type: ignore[return-value]
+
+
 def missing_session_start(minds_dir: Path) -> list[str]:
     """Minds whose settings call the rules in pieces but carry no session-start
     entry, so a compacted conversation would lose its rules unseen. Read-only.
-    Claude minds keep this in ``.claude/settings.json``, codex minds in
-    ``.codex/config.toml``; either way the entry is the program's
-    ``--session-start`` argument."""
+    The entry must be a real ``SessionStart`` hook running the program with
+    ``--session-start``; a mention anywhere else does not count. A mind whose
+    settings cannot be read is listed too, with the reason."""
     found: list[str] = []
     for mind in sorted(Path(minds_dir).iterdir()):
         for kind, settings in (("claude", ".claude/settings.json"),
@@ -82,9 +106,17 @@ def missing_session_start(minds_dir: Path) -> list[str]:
             path = mind / settings
             if not path.is_file():
                 continue
-            text = path.read_text()
-            if "--standing" in text and "--session-start" not in text:
-                found.append(f"{mind.name}/{kind}")
+            hooks, problem = _commands(path, kind)
+            label = f"{mind.name}/{kind}"
+            if problem:
+                found.append(f"{label} ({problem})")
+                continue
+            pieces = any("contextual_retrieval" in c and "--standing" in c
+                         for c in hooks["UserPromptSubmit"])
+            started = any("contextual_retrieval" in c and "--session-start" in c
+                          for c in hooks["SessionStart"])
+            if pieces and not started:
+                found.append(label)
     return found
 
 
