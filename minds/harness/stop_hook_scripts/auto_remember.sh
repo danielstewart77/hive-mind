@@ -27,7 +27,7 @@ SESSION_ID=$(echo "$EVENT" | jq -r '.session_id // ""' 2>/dev/null)
 _note() { python3 "$HOOK_DIR/save_notes.py" write "$1" "$2" >/dev/null 2>&1 \
             || printf '%s\n' "$(date -u +%FT%TZ) a failed save could not be noted: $1: $2" \
                >> "${AUTO_REMEMBER_LOG_DIR:-${MIND_ROOT:-/tmp}/data/auto-remember}/hooks.log" 2>/dev/null; }
-[ -n "$SESSION_ID" ] && python3 "$HOOK_DIR/save_notes.py" clear "$SESSION_ID" >/dev/null 2>&1
+python3 "$HOOK_DIR/save_notes.py" clear "$SESSION_ID" >/dev/null 2>&1
 TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
 
 [ -z "$TRANSCRIPT_PATH" ] && exit 0
@@ -129,7 +129,11 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s' "$SOUL_RESP" > "$SOUL_RUN_DIR/graph-query.json"
         # A soul that could not be read is never written over: nothing below
         # runs, and the mind is told on its next message.
-        if [ $SOUL_READ_EXIT -ne 0 ] || [ $SOUL_PARSE_EXIT -ne 0 ]; then
+        # The store also refuses one name inside a normal answer: an entry that
+        # carries an error. That is a refusal, not an empty soul.
+        SOUL_ENTRY_ERROR=0
+        printf '%s' "$SOUL_RESP" | jq -e 'has("error") and (.error != null and .error != false and .error != "")' >/dev/null 2>&1 && SOUL_ENTRY_ERROR=1
+        if [ $SOUL_READ_EXIT -ne 0 ] || [ $SOUL_PARSE_EXIT -ne 0 ] || [ $SOUL_ENTRY_ERROR -ne 0 ]; then
             printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
                 --argjson ex "$SOUL_READ_EXIT" \
                 '{ts:$ts, session_id:$sid, status:"fail", reason:"soul-read", curl_exit:$ex}')" \

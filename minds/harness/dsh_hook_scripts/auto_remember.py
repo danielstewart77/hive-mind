@@ -171,6 +171,10 @@ def _one_person(lucent_url: str, bearer: str, name: str) -> bool:
     reply = hive.request("POST", f"{lucent_url}/graph/query", bearer,
                          {"names": [name], "depth": 1}, timeout=5)
     result = (reply.get("results") or [{}])[0]
+    if result.get("error"):
+        # The store refuses one name inside a normal answer. That is a refusal,
+        # not "no such person": the caller reports it.
+        raise RuntimeError("the memory store refused to look up the name")
     matches = result.get("matches") or [{}]
     return result.get("count") == 1 and (matches[0].get("properties") or {}).get("type") == "Person"
 

@@ -384,3 +384,108 @@ def test_the_install_command_puts_the_save_program_and_its_notes_beside_the_per_
         "contextual_retrieval.py", "save_notes.py", "auto_remember.sh"}
     (folder / "auto_remember.sh").write_text("# older\n")
     assert prompt_hooks.drifted(tmp_path) == ["bob/claude"]
+
+
+# --- review fixes ----------------------------------------------------------------
+
+def test_a_soul_the_store_refuses_by_name_inside_a_normal_answer_is_never_written_over(tmp_path):
+    refused = {"results": [{"entity": "Ada", "found": False, "count": 0, "matches": [],
+                            "error": "not allowed to read this entry"}]}
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (200, refused),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
+    assert "/graph/properties/merge" not in server.seen
+
+
+def test_the_dsh_program_treats_a_refused_name_as_a_failure_not_as_no_such_person(
+        tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("_ar2", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    person = {**NO_SAVE, "person": {"present": True, "name": "Dana", "prose": "likes tea",
+                                    "fits_schema": False, "reason": ""}}
+    refused = {"results": [{"entity": "Dana", "count": 0, "matches": [], "error": "refused"}]}
+    routes = {**WORKING, "/graph/query": (200, refused), "/v1/chat/completions": _chat(person),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        for k, v in _env(tmp_path, server).items():
+            monkeypatch.setenv(k, v)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("who the person is" in n["reason"] for n in notes)
+
+
+def test_the_shell_program_clears_the_notes_the_last_message_showed(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    assert save_notes.collect(folder, "conv1", "s-1")        # shown in session s-1
+    assert _notes(tmp_path)
+
+    with _Server({**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False)    # a normal turn end of s-1
+
+    assert _notes(tmp_path) == []
+
+
+def test_a_message_with_no_session_id_still_has_its_shown_notes_cleared(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    assert save_notes.collect(folder, "conv1", "")
+    assert save_notes.clear_shown(folder, "conv1", "") == ""
+    assert save_notes.collect(folder, "conv1", "") == ""
+
+
+def test_a_session_id_that_is_not_plain_letters_digits_hyphen_underscore_cannot_leave_the_notes_folder(
+        tmp_path):
+    save_notes = _save_note_module()
+    forged = "../../escaped"
+    assert save_notes.conversation_key({"HIVE_SESSION_ID": forged, "MIND_ID": "m1"}) == "install"
+    assert save_notes.conversation_key({"HIVE_SESSION_ID": "ok-id_1"}) == "ok-id_1"
+
+    env = {**os.environ, "HIVE_SESSION_ID": forged, "MIND_ID": "m1",
+           "AUTO_REMEMBER_LOG_DIR": str(tmp_path / "log")}
+    for var in ("ROTATION_SPAWN", "HIVEMIND_SCHEDULED_TASK"):
+        env.pop(var, None)
+    subprocess.run([sys.executable, str(CLAUDE_DIR / "save_notes.py"), "write", "kind", "why"],
+                   env=env, check=True, timeout=20)
+
+    assert not (tmp_path / "escaped").exists()
+    assert not list(tmp_path.glob("**/escaped*"))
+    assert list((tmp_path / "log" / "save-notes").glob("install.*.json"))
+
+
+def test_a_run_started_by_a_rotation_does_not_reach_the_store_at_all(tmp_path):
+    with _Server({**WORKING, "/ollama/structured": (500, {})}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, ROTATION_SPAWN="1")
+    assert server.seen == []
+
+
+def test_a_mind_with_no_identity_and_no_session_id_still_gets_the_no_identity_note(tmp_path):
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, MIND_ID="", HIVE_SESSION_ID="")
+    shared = list((tmp_path / "log" / "save-notes").glob("install.*.json"))
+    assert shared and "no identity" in json.loads(shared[0].read_text())["reason"]
+
+
+def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the_pinned_one():
+    """The notes module is kept in three places: here twice, and in the edge
+    repository (staged-hooks/shared/save_notes.py). The edge repository's test
+    pins the same digest. Changing this module means changing the digest in both
+    tests, in both repositories, together."""
+    import hashlib
+    a = (HARNESS / "prompt_hook_scripts" / "save_notes.py").read_bytes()
+    b = (HARNESS / "dsh_hook_scripts" / "save_notes.py").read_bytes()
+    assert a == b
+    assert hashlib.sha256(a).hexdigest() == "3ba2d6ed759ede7b2e4150b9e67b5c20494d3513f86fbecf01898c691b93b371", (
+        "the notes module changed: update PINNED in hive-edge-minds "
+        "tests/test_staged_rotation_save_failures.py and its staged-hooks/shared copy")

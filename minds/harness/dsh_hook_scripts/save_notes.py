@@ -39,19 +39,19 @@ def self_started(env: dict | None = None) -> bool:
     return any(env.get(name) for name in _SELF_STARTED)
 
 
-def conversation_key(env: dict | None = None) -> str | None:
+def conversation_key(env: dict | None = None) -> str:
     """Which conversation a note belongs to: the gateway's own id for it, which
-    survives a rotation. Where none is known, the install folder (``install``).
-    ``None`` when this is not a mind's run at all, such as someone's own
-    interactive session that shares a mind's settings folder: it neither
-    receives nor writes notes."""
+    survives a rotation. Where none is known (or it is not made only of letters,
+    digits, hyphen and underscore, so it could not be a real one and must never
+    become part of a file path), the install folder's shared key ``install``.
+    That shares notes between that mind's conversations, which only over-reports
+    a failed save; it never hides one, and a mind with no identity at all still
+    gets the note that says so."""
     env = os.environ if env is None else env
     named = (env.get("HIVE_SESSION_ID") or "").strip()
     if _KEY.fullmatch(named):
         return named
-    if (env.get("MIND_ID") or "").strip():
-        return "install"
-    return None
+    return "install"
 
 
 def now_iso() -> str:
@@ -156,7 +156,7 @@ def clear_shown(directory: Path, key: str, session_id: str) -> str:
         return ""
     except (OSError, ValueError):
         return "the record of which failed-save notes were shown could not be read"
-    if not isinstance(record, dict) or not session_id or record.get("session_id") != session_id:
+    if not isinstance(record, dict) or record.get("session_id") != session_id:
         return ""  # shown in another session: it stays, to be shown again
     problems = 0
     for name in record.get("files") or []:
@@ -233,8 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     if not args or self_started():
         return 0
     key = conversation_key()
-    if key is None:
-        return 0
     try:
         if args[0] == "write" and len(args) >= 3:
             write_note(notes_dir(), key, args[1], " ".join(args[2:]))
