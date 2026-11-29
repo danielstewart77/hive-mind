@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""UserPromptSubmit hook — inject standing rules + similarity-relevant memory + known-persons cue.
+
+Three unconditional reads from lucent on every user turn:
+
+1. ``/memory/list?tier=standing`` — every standing-tier row (filtered
+   client-side to this mind's UUID + the ``shared`` sentinel). These
+   are the always-on behavior rules; emitted as ``<standing-rules>``.
+2. ``POST /memory/retrieve`` (body, never a query string — a prompt
+   in a URL lands in Zeek's http.log and Loki verbatim) — top-3 similarity matches across the entire
+   hive corpus (no mind_id, no data_class filter), score>=0.50.
+   Emitted as ``<relevant-memory>``.
+3. ``POST /graph/query`` (body) carrying every candidate name in the
+   prompt at once —
+   for each name that resolves to exactly one Person node, pull
+   scalar properties and the list of edge types present (no targets).
+   Emitted as ``<known-persons>`` cue so the agent knows what KG data
+   is available without dumping the full one-hop subgraph.
+
+All blocks concatenated into a single ``systemMessage`` payload.
+Short timeouts, unconditional, never blocking the message. A fetch that fails is
+named in a notice that comes first, in this same message; nothing else is
+swallowed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+
+_MIND_NAME = os.environ.get("MIND_NAME", "")
+MIND_ROOT = (
+    os.environ.get("MIND_ROOT")
+    or (f"/usr/src/app/minds/{_MIND_NAME}" if _MIND_NAME else "/usr/src/app")
+)
+
+# ---------------------------------------------------------------------------
+# A fetch that fails is never silent. It is told to the mind, in this same
+# message, in plain words. An honest empty answer is not a failure.
+# ---------------------------------------------------------------------------
+
+#: What the notice calls each of the three fetches.
+RULES = "your behaviour rules"
+SEARCH = "the memory search against the user's message"
+PEOPLE = "the lookup of the people the message names"
+
+#: The most of the store's own words one reason may carry.
+_REASON_CAP = 200
+
+#: The whole program gives up and reports before the harness stops it for being
+#: slow. The harness allows this long; the three fetches could add up to more.
+HARNESS_LIMIT_SECONDS = 5
+DEADLINE_SECONDS = 4
+
+
+class Failed(Exception):
+    """A fetch that did not give an answer; the message is the reason."""
+
+
+class Budget:
+    """What is left of the program's own time, so it reports before it is
+    stopped. Time is injected so a test drives it."""
+
+    def __init__(self, seconds: float, clock=None):
+        import time as _time
+        self._clock = clock or _time.monotonic
+        self._end = self._clock() + seconds
+
+    def left(self) -> float:
+        return self._end - self._clock()
+
+    def timeout(self, wanted: float) -> float:
+        left = self.left()
+        if left <= 0:
+            raise Failed("the program ran out of its own time before it could ask")
+        return min(wanted, left)
+
+
+def _reason(exc: BaseException, bearer: str = "") -> str:
+    """Why a request failed, in words a person can act on. Never a key."""
+    import socket
+    import urllib.error
+    if isinstance(exc, Failed):
+        text = str(exc)
+    elif isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            body = json.loads(exc.read(2000).decode())
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+        except Exception:
+            detail = ""
+        if exc.code in (401, 403):
+            text = f"the memory store refused this mind's key ({exc.code})"
+        else:
+            text = f"the memory store answered with an error ({exc.code})"
+        if detail:
+            text += f": {' '.join(detail.split())}"
+    elif isinstance(exc, (socket.timeout, TimeoutError)) or (
+            isinstance(exc, urllib.error.URLError)
+            and isinstance(exc.reason, (socket.timeout, TimeoutError))):
+        text = "the memory store did not answer in time"
+    elif isinstance(exc, urllib.error.URLError):
+        text = "the memory store could not be reached"
+    elif isinstance(exc, ValueError):
+        text = "the memory store sent an answer that could not be read"
+    else:
+        text = f"the fetch failed unexpectedly ({type(exc).__name__})"
+    if bearer:
+        text = text.replace(bearer, "")
+    return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
+
+
+def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
+                limit: int | None = None):
+    """The decoded JSON answer of one request, or ``Failed`` with the reason."""
+    try:
+        wait = budget.timeout(timeout) if budget else timeout
+        with urllib.request.urlopen(req, timeout=wait) as resp:
+            raw = resp.read(limit) if limit else resp.read()
+        return json.loads(raw.decode())
+    except Failed:
+        raise
+    except Exception as exc:
+        raise Failed(_reason(exc, bearer)) from exc
+
+
+def failure_notice(failures: dict[str, str]) -> str:
+    """The short plain-words notice that goes first in the message's context."""
+    lines = ["<memory-read-failure>",
+             "On this message the hive could not fetch part of what it adds to "
+             "your context:"]
+    lines += [f"- {what}: {why}" for what, why in failures.items()]
+    lines.append("Nothing is added for those. This is a fault, not how things are "
+                 "meant to be. Say so to the user in your reply so it can be fixed.")
+    lines.append("</memory-read-failure>")
+    return "\n".join(lines)
+
+
+# Capitalized tokens that are common English words / pronouns / sentence-starters,
+# never actual person names worth a KG round-trip.
+_NAME_STOPWORDS = {
+    "I", "I'd", "I'll", "I'm", "I've", "It", "It's", "Its", "He", "She", "They",
+    "We", "You", "Your", "My", "Me", "Mine", "His", "Her", "Their", "Our",
+    "A", "An", "The", "Yes", "No", "OK", "Okay", "Now", "Then", "And", "But",
+    "Or", "If", "So", "What", "When", "Where", "Why", "How", "Who", "Which",
+    "This", "That", "These", "Those", "Here", "There", "Today", "Tomorrow",
+    "Yesterday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+    "Saturday", "Sunday",
+}
+
+
+# The hook treats every capitalised word as a candidate, so a pasted file or
+# a block of log lines yields hundreds. They go to lucent in one request, and
+# the ceiling matches the route's so the two cannot disagree about which
+# prompts are answerable. Candidates dedupe case-insensitively because the
+# store matches COLLATE NOCASE: "Claude" and "CLAUDE" are one lookup, and
+# counting them separately would spend the ceiling on the same query twice.
+_MAX_CANDIDATES = 256
+
+# A name longer than the route will look up is dropped here rather than sent.
+# The route answers it as its own refusal, but there is no reason to spend a
+# slot in the request on a token that cannot be a name — a pasted sequence or
+# a long generated identifier tokenises into one.
+_MAX_NAME_CHARS = 200
+
+# A batch answer is bounded here as well as by the ceiling on what is asked:
+# the route traverses as deep as it is told to, and an unbounded read inside a
+# hook that gates prompt submission is a pane frozen with nothing on screen.
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _candidate_names(prompt: str) -> tuple[list[str], int]:
+    """Extract capitalized words that might be person first names.
+
+    Heuristic: any word starting with an uppercase letter, stripped of
+    surrounding punctuation, minus the stopword list. Sentence-initial
+    caps are still included — we'd rather pay a few extra KG lookups
+    than miss a name at the start of a turn. False positives drop out
+    when a name resolves to something other than exactly one Person.
+
+    Returns the candidates and the number of distinct further candidates the
+    ceiling excluded, so the caller can say the list is partial. Over the
+    ceiling the kept ones come from both ends of the prompt, not the first
+    N in token order.
+    """
+    if not prompt:
+        return [], 0
+    tokens = re.findall(r"[A-Za-z][A-Za-z'\-]*", prompt)
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    dropped = 0
+    for tok in tokens:
+        if not tok or not tok[0].isupper():
+            continue
+        if tok in _NAME_STOPWORDS:
+            continue
+        if len(tok) > _MAX_NAME_CHARS:
+            continue
+        key = tok.lower()
+        if key in seen_set:
+            continue
+        seen.append(tok)
+        seen_set.add(key)
+    if len(seen) <= _MAX_CANDIDATES:
+        return seen, 0
+    # A prompt over the ceiling is a paste with a question at one end of it,
+    # and the question carries the names the turn is actually about. Keeping
+    # the first N in token order drops exactly those when the paste comes
+    # first: measured live, a pasted module followed by "what did Maurice
+    # say" lost Maurice and kept a name that happened to appear early inside
+    # the paste. Both ends survive instead.
+    head = _MAX_CANDIDATES // 2
+    tail = _MAX_CANDIDATES - head
+    return seen[:head] + seen[-tail:], len(seen) - _MAX_CANDIDATES
+
+
+def _query_persons(
+    lucent_url: str, auth: dict[str, str], names: list[str],
+    budget: "Budget | None" = None,
+) -> dict[str, dict]:
+    """Resolve every candidate name in one request; keep the lone Persons.
+
+    A name is kept when it resolves to exactly one node and that node is a
+    Person. A miss, an ambiguous name, an Organization — all drop out, which
+    is what makes the capitalised-word heuristic safe to be greedy with.
+
+    The names travel in the body. On a query string they landed verbatim in
+    Zeek's http.log, in uvicorn's access log and in Loki, where the sentinel
+    read the hive's own people back as network events.
+    """
+    if not names:
+        return {}
+    payload = json.dumps({"names": names}).encode()
+    headers = dict(auth)
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"{lucent_url}/graph/query", data=payload, headers=headers, method="POST"
+    )
+    # Bounded: one name at depth 1 is a few KB, but the route will traverse as
+    # deep as it is asked to, and an unbounded read on a prompt-gating hook is
+    # a frozen pane with nothing on screen.
+    body = _fetch_json(req, 5, budget, limit=_MAX_RESPONSE_BYTES)
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise Failed("the memory store sent an answer that could not be read")
+    kept: dict[str, dict] = {}
+    for entry in body.get("results") or []:
+        if not isinstance(entry, dict) or entry.get("count") != 1:
+            continue
+        matches = entry.get("matches") or []
+        if len(matches) != 1:
+            continue
+        props = matches[0].get("properties") or {}
+        if props.get("type") != "Person":
+            continue
+        kept[entry.get("entity") or ""] = matches[0]
+    return kept
+
+
+def _load_env() -> None:
+    env_path = os.path.join(MIND_ROOT, ".env")
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+def _read_event() -> dict:
+    try:
+        raw = sys.stdin.read()
+        return json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return {}
+
+
+def _extract_prompt(event: dict) -> str:
+    """Pull the user prompt out of the hook event. Harness shape varies."""
+    for key in ("userMessage", "user_prompt", "prompt", "message"):
+        v = event.get(key)
+        if isinstance(v, str) and v.strip():
+            return v
+    tool_input = event.get("tool_input") or {}
+    if isinstance(tool_input, dict):
+        for key in ("userMessage", "user_prompt", "prompt"):
+            v = tool_input.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+    return ""
+
+
+def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
+              k: int, min_score: float,
+              budget: "Budget | None" = None) -> list[dict]:
+    payload = json.dumps({
+        "query": query,
+        "k": k,
+        "min_score": min_score,
+    }).encode()
+    url = f"{lucent_url}/memory/retrieve"
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={**auth, "Content-Type": "application/json"},
+        method="POST",
+    )
+    body = _fetch_json(req, 2, budget)
+    memories = body.get("memories") if isinstance(body, dict) else None
+    if not isinstance(memories, list):
+        raise Failed("the memory store sent an answer that could not be read")
+    return memories
+
+
+def _load_standing(lucent_url: str, auth: dict[str, str], *,
+                   mind_id: str, budget: "Budget | None" = None) -> list[dict]:
+    """Pull all standing-tier rows for this mind + the ``shared`` sentinel."""
+    params = urllib.parse.urlencode({"tier": "standing", "limit": 100})
+    url = f"{lucent_url}/memory/list?{params}"
+    req = urllib.request.Request(url, headers=auth, method="GET")
+    body = _fetch_json(req, 2, budget)
+    entries = body.get("entries") if isinstance(body, dict) else None
+    if not isinstance(entries, list):
+        raise Failed("the memory store sent an answer that could not be read")
+    keep = {mind_id, "shared"} if mind_id else {"shared"}
+    return [e for e in entries if e.get("mind_id") in keep]
+
+
+def _bullets(rows: list[dict]) -> str:
+    return "\n".join(
+        f"- {(r.get('content') or '').strip()}"
+        for r in rows
+        if (r.get("content") or "").strip()
+    )
+
+
+_PERSON_HIDE_KEYS = {
+    "name", "type", "superseded", "created_at", "updated_at",
+}
+
+
+def _format_person(match: dict) -> str:
+    props = match.get("properties") or {}
+    name = props.get("name") or props.get("first_name") or "?"
+    prop_pairs = [
+        f"{k}={v}"
+        for k, v in props.items()
+        if k not in _PERSON_HIDE_KEYS and v not in (None, "", False)
+    ]
+    prop_pairs.sort()
+    edge_types = sorted({
+        via.get("type")
+        for conn in (match.get("connections") or [])
+        for via in (conn.get("via") or [])
+        if via.get("type")
+    })
+    prop_str = ", ".join(prop_pairs) if prop_pairs else "(none)"
+    edge_str = ", ".join(edge_types) if edge_types else "(none)"
+    return (
+        f"- {name} (Person)\n"
+        f"  properties: {prop_str}\n"
+        f"  edges_available: {edge_str}"
+    )
+
+
+def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
+                         budget: "Budget | None" = None) -> str:
+    """Render one entry per person the prompt named, each person once.
+
+    Dedupe is by node name: a turn naming someone by both first and last name
+    resolves both to the same node, and rendering them separately is how the
+    same person used to arrive in the cue two and three times over.
+
+    A prompt past the candidate ceiling says so. The cue is a claim about who
+    the prompt mentioned, and one that quietly covers the first 256 words is
+    a claim it cannot support — silently, on exactly the pasted-document
+    prompts most likely to name someone.
+    """
+    candidates, dropped = _candidate_names(prompt)
+    if not candidates:
+        return ""
+    resolved = _query_persons(lucent_url, auth, candidates, budget)
+    seen_nodes: set[str] = set()
+    rendered: list[str] = []
+    for name in candidates:
+        match = resolved.get(name)
+        if match is None:
+            continue
+        node_name = (match.get("properties") or {}).get("name") or name
+        if node_name in seen_nodes:
+            continue
+        seen_nodes.add(node_name)
+        rendered.append(_format_person(match))
+    if dropped:
+        rendered.append(
+            f"({dropped} further capitalised words in this prompt were not "
+            f"looked up — the prompt is past the candidate ceiling)"
+        )
+    if not rendered:
+        return ""
+    return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
+
+
+def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
+    """The blocks this message gets, with a notice first for any fetch that failed.
+
+    An honest empty answer (no rules, no relevant memory, nobody named) adds
+    nothing and is not a failure. A fetch that cannot be made, is refused, is
+    slow or sends something unreadable is named, each on its own, and the
+    message still goes through.
+    """
+    if not prompt or not prompt.strip():
+        return ""
+
+    budget = budget or Budget(DEADLINE_SECONDS)
+    _load_env()
+    lucent_url = os.environ.get("LUCENT_URL", "http://hive-lucent:8424")
+    bearer = os.environ.get("LUCENT_BEARER_TOKEN", "")
+    mind_id = os.environ.get("MIND_ID", "")
+    failures: dict[str, str] = {}
+
+    if not bearer:
+        why = "this mind has no key to present to the memory store"
+        return failure_notice({RULES: why, SEARCH: why, PEOPLE: why})
+    auth = {"Authorization": f"Bearer {bearer}"}
+
+    standing_bullets = memory_bullets = persons_block = ""
+    try:
+        standing_bullets = _bullets(
+            _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget))
+        if not mind_id:
+            failures[RULES] = ("this mind has no identity set, so only the rules "
+                               "shared by every mind were looked for, not its own")
+    except Failed as exc:
+        failures[RULES] = str(exc)
+
+    k = 3
+    try:
+        memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
+                             budget=budget)
+        memories.sort(key=lambda m: -(m.get("score") or 0.0))
+        memory_bullets = _bullets(memories[:k])
+    except Failed as exc:
+        failures[SEARCH] = str(exc)
+
+    try:
+        persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
+    except Failed as exc:
+        failures[PEOPLE] = str(exc)
+
+    blocks = []
+    if failures:
+        blocks.append(failure_notice(failures))
+    if standing_bullets:
+        blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
+    if persons_block:
+        blocks.append(persons_block)
+    if memory_bullets:
+        blocks.append(f"<relevant-memory>\n{memory_bullets}\n</relevant-memory>")
+    return "\n\n".join(blocks)
+
+
+def main() -> None:
+    event = _read_event()
+    injection = format_injection(_extract_prompt(event))
+    if injection:
+        sys.stdout.write(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": injection,
+            }
+        }))
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
