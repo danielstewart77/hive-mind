@@ -117,6 +117,19 @@ def _reason(exc: BaseException, bearer: str = "") -> str:
     return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
 
 
+def _bound_next_read(resp, budget: "Budget | None") -> None:
+    """Make the next wait for bytes last no longer than the time left, so one
+    read cannot outlast the total limit by waiting out its own timeout."""
+    if budget is None:
+        return
+    left = budget.left()
+    if left <= 0:
+        raise Failed("the memory store did not finish answering in time")
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        sock.settimeout(left)
+
+
 def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
     """The answer's bytes, checking the program's total time between reads, so
     a store that sends a few bytes at a time cannot hold the message for ever."""
@@ -128,6 +141,7 @@ def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
         want = 4096 if limit is None else min(4096, limit - total)
         if want <= 0:
             break
+        _bound_next_read(resp, budget)
         chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
         if not chunk:
             break
@@ -300,7 +314,7 @@ def _read_event() -> dict:
 def _extract_prompt(event: dict) -> str:
     """Pull the user prompt out of the hook event. Harness shape varies; a
     shape with no place a prompt could be is an error, not an empty prompt."""
-    keys = ("userMessage", "user_prompt", "prompt", "message") if False else ("user_prompt", "prompt", "message")
+    keys = ("user_prompt", "prompt", "message")
     seen = False
     for key in keys:
         if key in event:
@@ -310,7 +324,7 @@ def _extract_prompt(event: dict) -> str:
                 return v
     tool_input = event.get("tool_input")
     if isinstance(tool_input, dict):
-        for key in keys[:-1] if False else ("user_prompt", "prompt"):
+        for key in ("user_prompt", "prompt"):
             if key in tool_input:
                 seen = True
                 v = tool_input[key]
@@ -529,9 +543,15 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
 
 
 def _unexpected_notice(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+    for name in ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN",
+                 "HIVE_TOOLS_TOKEN"):
+        secret = os.environ.get(name, "")
+        if secret:
+            text = text.replace(secret, "")
+    text = text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
     return failure_notice({"the per-message program as a whole":
-                           f"it stopped on an unexpected error ({type(exc).__name__}): "
-                           f"{' '.join(str(exc).split())[:_REASON_CAP]}"})
+                           f"it stopped on an unexpected error ({text})"})
 
 
 def _emit(injection: str) -> None:

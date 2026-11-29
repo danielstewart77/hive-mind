@@ -114,6 +114,19 @@ def _reason(exc: BaseException, bearer: str = "") -> str:
     return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
 
 
+def _bound_next_read(resp, budget: "Budget | None") -> None:
+    """Make the next wait for bytes last no longer than the time left, so one
+    read cannot outlast the total limit by waiting out its own timeout."""
+    if budget is None:
+        return
+    left = budget.left()
+    if left <= 0:
+        raise Failed("the memory store did not finish answering in time")
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        sock.settimeout(left)
+
+
 def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
     """The answer's bytes, checking the program's total time between reads, so
     a store that sends a few bytes at a time cannot hold the message for ever."""
@@ -125,6 +138,7 @@ def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
         want = 4096 if limit is None else min(4096, limit - total)
         if want <= 0:
             break
+        _bound_next_read(resp, budget)
         chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
         if not chunk:
             break
@@ -306,7 +320,7 @@ def _read_event() -> dict:
 def _extract_prompt(event: dict) -> str:
     """Pull the user prompt out of the hook event. Harness shape varies; a
     shape with no place a prompt could be is an error, not an empty prompt."""
-    keys = ("userMessage", "user_prompt", "prompt", "message") if True else ("user_prompt", "prompt", "message")
+    keys = ("userMessage", "user_prompt", "prompt", "message")
     seen = False
     for key in keys:
         if key in event:
@@ -316,7 +330,7 @@ def _extract_prompt(event: dict) -> str:
                 return v
     tool_input = event.get("tool_input")
     if isinstance(tool_input, dict):
-        for key in keys[:-1] if True else ("user_prompt", "prompt"):
+        for key in ("userMessage", "user_prompt", "prompt"):
             if key in tool_input:
                 seen = True
                 v = tool_input[key]
@@ -511,6 +525,41 @@ def _standing_chunks(rows: list[dict]) -> list[str]:
     return chunks
 
 
+def _rules_delivered_in_session(session_id: str) -> bool:
+    """Whether any piece of the rules was delivered in this session, whichever
+    piece is asking, so every piece words a failure the same way."""
+    try:
+        return any(n.startswith(f"{session_id}.") for n in os.listdir(_state_dir()))
+    except OSError:
+        return False
+
+
+#: A marker older than this belongs to a session long over. A removed marker
+#: costs, at worst, the rules being sent once more, never a rule missing.
+MARKER_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _clear_old_markers(now: float | None = None) -> str:
+    """Remove markers not touched for ``MARKER_MAX_AGE_SECONDS``; the problem,
+    in words, if one could not be removed, else an empty string."""
+    import time as _time
+    now = _time.time() if now is None else now
+    failed = 0
+    try:
+        names = os.listdir(_state_dir())
+    except OSError:
+        return ""
+    for name in names:
+        path = os.path.join(_state_dir(), name)
+        try:
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}\.\d+", name) and os.path.isfile(path) \
+                    and now - os.path.getmtime(path) > MARKER_MAX_AGE_SECONDS:
+                os.remove(path)
+        except OSError:
+            failed += 1
+    return (f"{failed} old marker file(s) could not be removed" if failed else "")
+
+
 def format_standing(event: dict, slot: int, slots: int, *,
                     budget: "Budget | None" = None) -> str:
     """Piece ``slot`` of ``slots`` of the behaviour rules, once per session.
@@ -532,7 +581,8 @@ def format_standing(event: dict, slot: int, slots: int, *,
     budget = budget or Budget(DEADLINE_SECONDS)
     lucent_url, bearer, auth, mind_id = _setup()
     if not bearer:
-        return _no_key_notice(RULES)
+        # One notice per message: the first piece speaks for all of them.
+        return _no_key_notice(RULES) if slot == 0 else ""
     session_id = str(event.get("session_id") or "")
     usable = bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id))
     state = os.path.join(_state_dir(), f"{session_id}.{slot}") if usable else ""
@@ -540,12 +590,14 @@ def format_standing(event: dict, slot: int, slots: int, *,
     try:
         rows = _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget)
     except Exception as exc:  # noqa: BLE001
+        if slot != 0:
+            return ""  # one notice per message, from the first piece
         why = _reason(exc, bearer)
-        if state and os.path.exists(state):
+        if usable and _rules_delivered_in_session(session_id):
             why += ("; the rules delivered earlier in this session still stand "
                     "but could not be re-checked on this message")
         return failure_notice({RULES: why})
-    if not mind_id:
+    if not mind_id and slot == 0:
         notes[RULES] = ("this mind has no identity set, so only the rules shared "
                         "by every mind were looked for, not its own")
     chunks = _standing_chunks(rows)
@@ -567,6 +619,9 @@ def format_standing(event: dict, slot: int, slots: int, *,
         if body:
             try:
                 os.makedirs(_state_dir(), exist_ok=True)
+                cleanup = _clear_old_markers()
+                if cleanup:
+                    notes["the folder of old rule markers"] = cleanup
                 with open(state, "w") as fh:
                     fh.write(digest)
             except OSError as exc:
@@ -618,9 +673,15 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
 
 
 def _unexpected_notice(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+    for name in ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN",
+                 "HIVE_TOOLS_TOKEN"):
+        secret = os.environ.get(name, "")
+        if secret:
+            text = text.replace(secret, "")
+    text = text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
     return failure_notice({"the per-message program as a whole":
-                           f"it stopped on an unexpected error ({type(exc).__name__}): "
-                           f"{' '.join(str(exc).split())[:_REASON_CAP]}"})
+                           f"it stopped on an unexpected error ({text})"})
 
 
 def _emit(injection: str) -> None:

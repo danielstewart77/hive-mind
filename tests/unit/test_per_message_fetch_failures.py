@@ -256,7 +256,11 @@ def test_a_store_that_drips_its_answer_is_given_up_on_at_the_total_limit(hook, m
         def readable(self):
             return True
 
+        reads = 0
+
         def read1(self, n=-1):
+            type(self).reads += 1
+            assert type(self).reads < 50, "the program kept reading past its total limit"
             now["t"] += 1.0
             return b"x"
 
@@ -453,3 +457,171 @@ def test_the_install_command_changes_nothing_unless_asked_and_says_it_replaces(t
     done = run("--install")
     assert done.returncode == 0, done.stderr
     assert old.read_bytes() == prompt_hooks.SCRIPT.read_bytes()
+
+
+def test_a_store_that_sends_a_byte_then_stalls_is_given_up_on_at_the_total_limit(tmp_path):
+    """A real socket: one byte arrives, then nothing. The program must report
+    within its total limit, not wait out the read's own, longer, timeout."""
+    import socket
+    import time as _t
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    stop = threading.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        held = []
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            c.settimeout(1)
+            try:
+                c.recv(65536)
+                c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[")
+            except OSError:
+                pass
+            held.append(c)  # then say nothing
+    threading.Thread(target=serve, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.getsockname()[1]}"
+    started = _t.monotonic()
+    try:
+        proc = _run_program([], json.dumps({"prompt": "hello there"}),
+                            {"LUCENT_URL": url, "LUCENT_URL_SELF": url}, tmp_path, timeout=15)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the program was still waiting for the stalled store after 15 seconds")
+    finally:
+        stop.set()
+        srv.close()
+    took = _t.monotonic() - started
+
+    assert took < 6, took
+    assert "did not" in _context(proc) and "in time" in _context(proc)
+
+
+def test_a_key_inside_an_unexpected_errors_text_never_reaches_the_notice(tmp_path, monkeypatch):
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("_c2", CLAUDE_COPY)
+    mod = iu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setenv("LUCENT_BEARER_TOKEN", KEY)
+
+    notice = mod._unexpected_notice(RuntimeError(f"it broke with {KEY} inside"))
+
+    assert "it broke with" in notice and KEY not in notice
+
+
+def _three_pieces(tmp_path, store, session="s1"):
+    env = {"LUCENT_URL": store.url, "LUCENT_URL_SELF": store.url}
+    return [_context(_run_program(["--standing", str(i), "3"],
+                                  json.dumps({"prompt": "hi", "session_id": session}),
+                                  env, tmp_path)) for i in range(3)]
+
+
+def test_a_failed_rules_fetch_gives_one_notice_per_message_not_one_per_piece(tmp_path):
+    with _Store({**WORKING, "/memory/list": (500, {})}) as store:
+        outs = _three_pieces(tmp_path, store)
+
+    assert sum("your behaviour rules" in o for o in outs) == 1
+
+
+def test_a_missing_key_gives_one_notice_per_message_not_one_per_piece(tmp_path):
+    outs = [_context(_run_program(["--standing", str(i), "3"],
+                                  json.dumps({"prompt": "hi", "session_id": "s1"}),
+                                  {"LUCENT_BEARER_TOKEN": "", "MIND_ROOT": str(tmp_path)}, tmp_path))
+            for i in range(3)]
+
+    assert sum("no key to present" in o for o in outs) == 1
+
+
+def test_every_piece_words_a_late_rules_failure_from_what_was_delivered(tmp_path):
+    """Only the first piece held a rule, so only it has a marker; the wording
+    must still say the rules stand, whichever piece reports."""
+    with _Store({**WORKING, "/memory/list": (200, _rules(1))}) as store:
+        _three_pieces(tmp_path, store)
+        store.routes["/memory/list"] = (500, {})
+        outs = _three_pieces(tmp_path, store)
+
+    said = [o for o in outs if o]
+    assert len(said) == 1 and "still stand but could not be re-checked" in said[0]
+
+
+def test_markers_of_long_finished_sessions_are_removed_and_current_ones_kept(tmp_path):
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("_c3", CLAUDE_COPY)
+    mod = iu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    state = tmp_path / "markers"
+    state.mkdir()
+    old, fresh, other = state / "oldsession.0", state / "newsession.0", state / "notes.txt"
+    for f in (old, fresh, other):
+        f.write_text("x")
+    long_ago = 1_000_000.0
+    os.utime(old, (long_ago, long_ago))
+    os.environ["STANDING_STATE_DIR"] = str(state)
+    try:
+        problem = mod._clear_old_markers()
+    finally:
+        del os.environ["STANDING_STATE_DIR"]
+
+    assert not old.exists() and fresh.exists() and other.exists() and problem == ""
+
+
+def test_a_second_install_keeps_the_first_backup(tmp_path):
+    from minds.harness import prompt_hooks
+
+    mind = tmp_path / "bob"
+    old = mind / ".claude" / "hooks" / "contextual_retrieval.py"
+    old.parent.mkdir(parents=True)
+    old.write_text("# the very first copy\n")
+    prompt_hooks.install(mind, "claude")
+    old.write_text("# a copy made after\n")
+    prompt_hooks.install(mind, "claude")
+
+    backups = sorted(p.read_text() for p in old.parent.glob("contextual_retrieval.py.before-install*"))
+    assert backups == ["# a copy made after\n", "# the very first copy\n"]
+
+
+def test_a_byte_arriving_just_before_the_limit_does_not_buy_a_whole_new_wait(hook):
+    """Real socket and real clock: the answer starts 0.8 seconds into a one
+    second total, then stalls. Each read's own timeout is the full second, so
+    only a read bounded by the time left stops the wait near the limit."""
+    import socket
+    import time as _t
+    import urllib.request
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    stop = threading.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        held = []
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            c.settimeout(1)
+            try:
+                c.recv(65536)
+                c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
+                _t.sleep(0.8)
+                c.sendall(b"[")
+            except OSError:
+                pass
+            held.append(c)
+    threading.Thread(target=serve, daemon=True).start()
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.getsockname()[1]}/x")
+    budget = hook.Budget(1.0)
+    started = _t.monotonic()
+    try:
+        with pytest.raises(hook.Failed):
+            hook._fetch_json(req, 5, budget)
+    finally:
+        stop.set()
+        srv.close()
+
+    assert _t.monotonic() - started < 1.5

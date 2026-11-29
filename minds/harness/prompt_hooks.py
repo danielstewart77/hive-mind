@@ -38,12 +38,18 @@ def install(mind_dir: Path, kind: str) -> Path:
     """Write the tracked copy into this mind's folder; the path written.
 
     Replaces the mind's existing copy. What it replaces is first kept beside it
-    as ``contextual_retrieval.py.before-install``, so nothing is lost.
+    as ``contextual_retrieval.py.before-install`` (numbered if one is already
+    there), so nothing is lost.
     """
     out = target(mind_dir, kind)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.is_file() and _digest(out) != _digest(SCRIPT):
-        shutil.copyfile(out, out.with_name(out.name + ".before-install"))
+        backup = out.with_name(out.name + ".before-install")
+        n = 0
+        while backup.exists():  # an earlier backup is never overwritten
+            n += 1
+            backup = out.with_name(f"{out.name}.before-install.{n}")
+        shutil.copyfile(out, backup)
     shutil.copyfile(SCRIPT, out)
     out.chmod(0o755)
     return out
