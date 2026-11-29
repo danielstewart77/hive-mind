@@ -61,8 +61,13 @@ async def record_gateway(hive_data, p):
         if existing is not None:
             if existing["revoked_at"] is None and existing["ends_at"] is None:
                 # Entered already, by this install, the upgrade step or by
-                # hand: left exactly as it is, whatever its value.
-                done[key] = "kept"
+                # hand: left exactly as it is, whatever its value. But said
+                # plainly when it is not the key the gateway presents, since
+                # the memory store would then refuse the gateway.
+                matches = await broker_ops.holder_of_digest(sha) == key
+                done[key] = "kept" if matches else (
+                    "kept, but its key is not the one the gateway presents: the "
+                    "memory store will refuse the gateway until they match")
                 continue
             error = (f"the record of keys already holds {key!r} but cut off; it was not "
                      "replaced. Restore or replace it on the console.")

@@ -45,13 +45,15 @@ def _compose() -> str:
 
 def test_a_database_that_cannot_be_read_still_starts_the_session_and_names_the_lost_summary(
         comms_db):
-    # No pool is open, so the real read fails the way a database that is
-    # down does.
+    # The pool closed, so the real read fails the way a database that is down
+    # does (an earlier test in the run may have left one open).
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
     prompt = _compose()
 
     assert "<memory-read-failure>" in prompt
-    assert "summary of the conversation before this one" in prompt
-    assert "could not be read" in prompt and "first reply" in prompt
+    assert "the notes handed on from the previous session: the hive's database could not be read" in prompt
+    assert "first reply" in prompt
 
 
 def test_a_damaged_stored_summary_is_named_not_passed_on_as_if_it_were_one(comms_db):
@@ -66,9 +68,9 @@ def test_a_damaged_stored_summary_is_named_not_passed_on_as_if_it_were_one(comms
 
     prompt = asyncio.run(scenario())
 
-    assert "summary of the conversation before this one" in prompt
-    assert "damaged" in prompt
-    assert "<session-memory>" not in prompt
+    assert "the notes handed on from the previous session" in prompt and "damaged" in prompt
+    # What is left of it still reaches the mind, after the notice.
+    assert "half a rec" in prompt
 
 
 def test_a_readable_summary_arrives_with_no_error_text(comms_db):
@@ -82,3 +84,31 @@ def test_a_readable_summary_arrives_with_no_error_text(comms_db):
             await close_manager(mgr)
 
     assert asyncio.run(scenario()) == "<session-memory>\n## Summary\nDid stuff.\n</session-memory>"
+
+
+def test_older_plain_text_notes_that_start_with_a_bracket_still_load(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed("[Summary] older text")
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    assert asyncio.run(scenario()) == "<session-memory>\n[Summary] older text\n</session-memory>"
+
+
+def test_a_failed_lookup_of_the_chat_is_told_to_the_mind_not_carried_on_quietly(comms_db):
+    """The real routing lookup, on a database that cannot answer."""
+    from comms.sessions import SessionManager
+
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
+    routing = asyncio.run(SessionManager()._routing_for({"id": "s", "surface": "x", "surface_id": "1"}))
+    prompt = asyncio.run(bl.compose_prompt_blocks(
+        mind_id="ada", mind_name="Ada", client_ref=routing["client_ref"]))
+
+    assert routing["client_ref"] == ""
+    assert "the notes handed on from the previous session" in prompt
+    assert "could not look up which chat" in prompt
