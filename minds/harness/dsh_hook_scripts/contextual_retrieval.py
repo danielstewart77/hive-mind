@@ -542,6 +542,28 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     return "\n\n".join(blocks)
 
 
+def _save_notes_notice(event: dict) -> str:
+    """What a failed memory save after an earlier turn left for this message.
+    Exactly one per-message entry calls this. A run the machinery started for
+    itself, or one that is not a mind's own, neither shows nor clears notes.
+    Whatever goes wrong here is itself named, never swallowed."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import save_notes
+        if save_notes.self_started():
+            return ""
+        key = save_notes.conversation_key()
+        if key is None:
+            return ""
+        return save_notes.collect(save_notes.notes_dir(), key,
+                                  str(event.get("session_id") or ""))
+    except Exception as exc:  # noqa: BLE001 - named in the message's context
+        return failure_notice({"the check for memories that failed to save after "
+                               "an earlier turn": f"it could not be made "
+                               f"({type(exc).__name__}), so a failed save may have "
+                               "gone unreported"})
+
+
 def _unexpected_notice(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
     for name in ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN",
@@ -568,7 +590,9 @@ def main() -> None:
     """Whatever goes wrong, the message goes through with the fault named in
     its context; the program never ends on an error nobody sees."""
     try:
-        injection = format_injection(_extract_prompt(_read_event()))
+        event = _read_event()
+        injection = format_injection(_extract_prompt(event))
+        injection = "\n\n".join(x for x in (_save_notes_notice(event), injection) if x)
     except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
         if isinstance(exc, SystemExit):
             raise

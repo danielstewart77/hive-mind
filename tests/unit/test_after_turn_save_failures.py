@@ -1,0 +1,523 @@
+"""A memory save that fails after a turn is told to the mind on its next message,
+and is never recorded as nothing worth saving (story 951).
+
+Every program under test is the real tracked file, run for real: the after-turn
+save (the shell program, and the dsh Python one) against a local HTTP server
+standing in for the memory store and the judging model, the one place the
+process stops being ours; and the per-message programs, run as processes, whose
+output is what the mind receives.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HARNESS = ROOT / "minds" / "harness"
+CLAUDE_DIR = HARNESS / "prompt_hook_scripts"
+DSH_DIR = HARNESS / "dsh_hook_scripts"
+SHELL = HARNESS / "stop_hook_scripts" / "auto_remember.sh"
+KEY = "a-key-that-must-never-appear"
+
+NO_SAVE = {"feedback": {"present": False, "content": "", "reason": "routine"},
+           "person": {"present": False, "name": "", "prose": "", "fits_schema": False, "reason": ""},
+           "tech": {"present": False, "data_class": "", "prose": "", "fits_schema": False, "reason": ""},
+           "self": {"present": False, "reason": ""}}
+SAVE_TECH = {**NO_SAVE, "tech": {"present": True, "data_class": "current-state",
+                                 "prose": "the hive runs on one host", "fits_schema": False, "reason": ""}}
+
+
+class _Server:
+    """Routes answer ``(status, body)``; every path asked is recorded."""
+
+    def __init__(self, routes):
+        self.routes, self.seen = routes, []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def _go(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                path = self.path.split("?")[0]
+                outer.seen.append(path)
+                status, body = outer.routes.get(path, (200, {}))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = _go
+
+            def log_message(self, *a):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *a):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _verdict_route(verdict):
+    return (200, verdict)
+
+
+def _chat(verdict):
+    return (200, {"choices": [{"message": {"content": json.dumps(verdict)}}]})
+
+
+def _transcript(tmp_path: Path) -> Path:
+    path = tmp_path / "t.jsonl"
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": "my secret words about gardens"}}) + "\n" +
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "an answer"}]}}) + "\n")
+    return path
+
+
+def _env(tmp_path, server, **extra):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MIND_KEY", "LUCENT_BEARER_TOKEN", "HIVE_TOOLS_TOKEN", "MIND_ID",
+                        "MIND_NAME", "HIVE_SESSION_ID", "ROTATION_SPAWN",
+                        "HIVEMIND_SCHEDULED_TASK", "MIND_PROXY_KEY", "DSH_API_KEY")}
+    env.update({"MIND_ID": "m1", "MIND_NAME": "ada", "MIND_ROOT": str(tmp_path / "mind"),
+                "HIVE_SESSION_ID": "conv1", "AUTO_REMEMBER_LOG_DIR": str(tmp_path / "log"),
+                "LUCENT_URL": server.url, "LUCENT_URL_SELF": server.url,
+                "LUCENT_BEARER_TOKEN": KEY, "HIVE_TOOLS_URL": server.url,
+                "HIVE_TOOLS_TOKEN": KEY, "SPECS_DIR": str(tmp_path / "specs"),
+                "INFERENCE_PROXY_URL": server.url, "MIND_PROXY_KEY": KEY,
+                "HIVE_CLASSIFIER_MODEL": "judge"})
+    env.update(extra)
+    (tmp_path / "mind").mkdir(exist_ok=True)
+    (tmp_path / "specs").mkdir(exist_ok=True)
+    (tmp_path / "specs" / "feedback.md").write_text("spec")
+    return env
+
+
+def _notes(tmp_path):
+    folder = tmp_path / "log" / "save-notes"
+    return sorted(p for p in folder.glob("conv1.*.json")) if folder.is_dir() else []
+
+
+def _run_shell(tmp_path, server, wait_for_note=True, **extra):
+    hooks = tmp_path / "hooks"
+    hooks.mkdir(exist_ok=True)
+    shutil.copy(SHELL, hooks / "auto_remember.sh")
+    shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
+    env = _env(tmp_path, server, **extra)
+    event = json.dumps({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    subprocess.run(["bash", str(hooks / "auto_remember.sh")], input=event, text=True,
+                   env=env, timeout=30, capture_output=True)
+    end = time.time() + 15
+    while time.time() < end:
+        if _notes(tmp_path) or not wait_for_note:
+            break
+        time.sleep(0.1)
+    time.sleep(0.5 if not wait_for_note else 0.2)
+
+
+def _per_message(copy_dir, args, tmp_path, server, event=None, **extra):
+    env = _env(tmp_path, server, **extra)
+    env["STANDING_STATE_DIR"] = str(tmp_path / "state")
+    proc = subprocess.run([sys.executable, str(copy_dir / "contextual_retrieval.py"), *args],
+                          input=json.dumps(event or {"prompt": "hello there", "session_id": "s-2"}),
+                          capture_output=True, text=True, env=env, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"] if proc.stdout else ""
+
+
+WORKING = {"/memory/list": (200, {"entries": []}), "/memory/retrieve": (200, {"memories": []}),
+           "/graph/query": (200, {"results": [{"entity": "Ada", "found": False, "count": 0,
+                                               "matches": []}]}),
+           "/graph/schema": (200, {"types": [], "edges": []})}
+
+
+def _save_note_module():
+    spec = importlib.util.spec_from_file_location("_sn", CLAUDE_DIR / "save_notes.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# --- the after-turn program: a failed save leaves a note -------------------------
+
+def test_a_refused_memory_save_leaves_a_note_naming_what_and_why_not_the_turns_words(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (403, {"detail": "no"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert len(notes) == 1
+    assert "about the system" in notes[0]["kind"] and "refused" in notes[0]["reason"]
+    assert notes[0]["at"].endswith("Z")
+    assert "gardens" not in json.dumps(notes) and KEY not in json.dumps(notes)
+
+
+def test_a_judging_model_that_errors_is_a_failure_note_never_nothing_worth_saving(tmp_path):
+    routes = {**WORKING, "/ollama/structured": (500, {"detail": "boom"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "judges what is worth saving" in notes[0]["reason"]
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert '"status":"fail"' in runs and '"status":"discard"' not in runs
+
+
+def test_an_answer_that_is_not_a_verdict_is_a_failure_not_nothing_worth_saving(tmp_path):
+    routes = {**WORKING, "/ollama/structured": (200, {"error": "model overloaded"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    assert _notes(tmp_path)
+    assert '"status":"discard"' not in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+def test_a_store_that_says_saved_but_names_nothing_is_a_failure(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "named nothing" in notes[0]["reason"]
+
+
+def test_a_mind_with_no_identity_leaves_a_note_instead_of_dying_unseen(tmp_path):
+    with _Server({**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}) as server:
+        _run_shell(tmp_path, server, MIND_ID="")
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "no identity" in notes[0]["reason"]
+
+
+def test_a_failed_save_keeps_its_evidence_and_a_good_one_does_not(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (500, {})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+    assert list((tmp_path / "log" / "runs").glob("*"))
+
+    good = tmp_path / "good"
+    good.mkdir()
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        _run_shell(good, server, wait_for_note=False)
+    assert not _notes(good)
+    assert not list((good / "log" / "runs").glob("*"))
+
+
+def test_a_soul_that_could_not_be_read_is_never_written_over_and_is_told(tmp_path):
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (500, {"detail": "down"}),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
+    assert "/graph/properties/merge" not in server.seen
+
+
+def test_a_soul_that_was_read_and_found_nothing_may_still_be_added_to(tmp_path):
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (200, {"results": [{"entity": "Ada", "found": False,
+                                                              "count": 0, "matches": []}]}),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False)
+        time.sleep(1.5)
+
+    assert "/graph/properties/merge" in server.seen
+
+
+def test_the_dsh_program_notes_a_judge_error_and_a_failed_write_too(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("_ar", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    routes = {**WORKING, "/v1/chat/completions": (500, {}), "/memory/store": (500, {})}
+    with _Server(routes) as server:
+        env = _env(tmp_path, server)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+        judge_notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+        server.routes["/v1/chat/completions"] = _chat(SAVE_TECH)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("judges" in n["reason"] for n in judge_notes)
+    assert len(notes) == 2 and "about the system" in notes[1]["kind"]
+    assert '"status": "discard"' not in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+# --- the per-message programs show the note --------------------------------------
+
+@pytest.mark.parametrize("copy_dir", [CLAUDE_DIR, DSH_DIR], ids=["claude-codex", "dsh"])
+def test_a_note_is_in_the_context_of_the_next_message_and_only_the_notes_of_that_conversation(
+        tmp_path, copy_dir):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system",
+                          "the memory store could not be reached")
+    save_notes.write_note(folder, "another", "a memory about a person", "OTHER-CONVERSATION")
+    with _Server(WORKING) as server:
+        context = _per_message(copy_dir, ["--memory"] if copy_dir == CLAUDE_DIR else [],
+                               tmp_path, server)
+
+    assert context.startswith("<memory-save-failure>")
+    assert "a memory about the system" in context and "could not be reached" in context
+    assert "Say so to the user" in context
+    assert "OTHER-CONVERSATION" not in context
+
+
+@pytest.mark.parametrize("copy_dir", [CLAUDE_DIR, DSH_DIR], ids=["claude-codex", "dsh"])
+def test_when_saves_work_nothing_is_added_to_the_context(tmp_path, copy_dir):
+    with _Server(WORKING) as server:
+        context = _per_message(copy_dir, ["--memory"] if copy_dir == CLAUDE_DIR else [],
+                               tmp_path, server)
+
+    assert "memory-save-failure" not in context
+
+
+@pytest.mark.parametrize("flag", ["ROTATION_SPAWN", "HIVEMIND_SCHEDULED_TASK"])
+def test_a_run_the_machinery_starts_for_itself_neither_shows_nor_writes_a_note(tmp_path, flag):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    with _Server(WORKING) as server:
+        context = _per_message(CLAUDE_DIR, ["--memory"], tmp_path, server, **{flag: "1"})
+    assert "memory-save-failure" not in context
+    assert len(list(folder.glob("conv1.*.json"))) == 1       # not spent
+
+    routes = {**WORKING, "/ollama/structured": (500, {})}
+    other = tmp_path / "second"
+    other.mkdir()
+    with _Server(routes) as server:
+        _run_shell(other, server, wait_for_note=False, **{flag: "1"})
+    assert not _notes(other)
+
+
+def test_many_waiting_notes_are_given_as_a_count_with_the_earliest_time_and_latest_reason(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    for i in range(8):
+        save_notes.write_note(folder, "conv1", "a memory about the system", f"reason number {i}",
+                              when=f"2026-11-29T1{i}:00:00Z")
+    with _Server(WORKING) as server:
+        context = _per_message(CLAUDE_DIR, ["--memory"], tmp_path, server)
+
+    assert "8 memory saves" in context
+    assert "the earliest at 10:00 UTC on 2026-11-29" in context
+    assert "reason number 7" in context and "reason number 0" not in context
+
+
+def test_a_note_survives_until_the_turn_that_showed_it_ended_then_goes(tmp_path):
+    """Shown in one message; the after-turn program of that same session clears it.
+    A rotation gives a new session: the note is shown again, not lost."""
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+
+    first = save_notes.collect(folder, "conv1", "session-A")
+    again = save_notes.collect(folder, "conv1", "session-A")     # turn never ended: still there
+    assert first and again
+
+    assert save_notes.clear_shown(folder, "conv1", "session-B") == ""    # another session
+    assert save_notes.collect(folder, "conv1", "session-B")              # shown again there
+
+    assert save_notes.clear_shown(folder, "conv1", "session-B") == ""
+    assert save_notes.collect(folder, "conv1", "session-B") == ""
+
+
+def test_a_note_that_cannot_be_read_is_reported_once_and_set_aside(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    folder.mkdir(parents=True)
+    (folder / "conv1.00000000000000000001.aaaa.json").write_text("{ broken")
+
+    said = save_notes.collect(folder, "conv1", "s")
+    after = save_notes.collect(folder, "conv1", "s")
+
+    assert "could not be read and was set aside" in said
+    assert after == ""
+
+
+def test_a_key_in_a_reason_never_reaches_a_note(tmp_path, monkeypatch):
+    save_notes = _save_note_module()
+    monkeypatch.setenv("MIND_KEY", KEY)
+    folder = tmp_path / "log" / "save-notes"
+
+    path = save_notes.write_note(folder, "conv1", "a memory", f"it failed with {KEY} inside")
+
+    assert KEY not in path.read_text()
+
+
+def test_the_install_command_puts_the_save_program_and_its_notes_beside_the_per_message_one(tmp_path):
+    from minds.harness import prompt_hooks
+
+    mind = tmp_path / "bob"
+    prompt_hooks.install(mind, "claude")
+    folder = mind / ".claude" / "hooks"
+
+    assert {p.name for p in folder.iterdir()} >= {
+        "contextual_retrieval.py", "save_notes.py", "auto_remember.sh"}
+    (folder / "auto_remember.sh").write_text("# older\n")
+    assert prompt_hooks.drifted(tmp_path) == ["bob/claude"]
+
+
+# --- review fixes ----------------------------------------------------------------
+
+def test_a_soul_the_store_refuses_by_name_inside_a_normal_answer_is_never_written_over(tmp_path):
+    refused = {"results": [{"entity": "Ada", "found": False, "count": 0, "matches": [],
+                            "error": "not allowed to read this entry"}]}
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (200, refused),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
+    assert "/graph/properties/merge" not in server.seen
+
+
+def test_the_dsh_program_treats_a_refused_name_as_a_failure_not_as_no_such_person(
+        tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("_ar2", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    person = {**NO_SAVE, "person": {"present": True, "name": "Dana", "prose": "likes tea",
+                                    "fits_schema": False, "reason": ""}}
+    refused = {"results": [{"entity": "Dana", "count": 0, "matches": [], "error": "refused"}]}
+    routes = {**WORKING, "/graph/query": (200, refused), "/v1/chat/completions": _chat(person),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        for k, v in _env(tmp_path, server).items():
+            monkeypatch.setenv(k, v)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("who the person is" in n["reason"] for n in notes)
+
+
+def test_the_shell_program_clears_the_notes_the_last_message_showed(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    assert save_notes.collect(folder, "conv1", "s-1")        # shown in session s-1
+    assert _notes(tmp_path)
+
+    with _Server({**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False)    # a normal turn end of s-1
+
+    assert _notes(tmp_path) == []
+
+
+def test_a_message_with_no_session_id_still_has_its_shown_notes_cleared(tmp_path):
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    assert save_notes.collect(folder, "conv1", "")
+    assert save_notes.clear_shown(folder, "conv1", "") == ""
+    assert save_notes.collect(folder, "conv1", "") == ""
+
+
+def test_a_session_id_that_is_not_plain_letters_digits_hyphen_underscore_cannot_leave_the_notes_folder(
+        tmp_path):
+    save_notes = _save_note_module()
+    forged = "../../escaped"
+    assert save_notes.conversation_key({"HIVE_SESSION_ID": forged, "MIND_ID": "m1"}) == "install"
+    assert save_notes.conversation_key({"HIVE_SESSION_ID": "ok-id_1"}) == "ok-id_1"
+
+    env = {**os.environ, "HIVE_SESSION_ID": forged, "MIND_ID": "m1",
+           "AUTO_REMEMBER_LOG_DIR": str(tmp_path / "log")}
+    for var in ("ROTATION_SPAWN", "HIVEMIND_SCHEDULED_TASK"):
+        env.pop(var, None)
+    subprocess.run([sys.executable, str(CLAUDE_DIR / "save_notes.py"), "write", "kind", "why"],
+                   env=env, check=True, timeout=20)
+
+    assert not (tmp_path / "escaped").exists()
+    assert not list(tmp_path.glob("**/escaped*"))
+    assert list((tmp_path / "log" / "save-notes").glob("install.*.json"))
+
+
+def test_a_run_started_by_a_rotation_does_not_reach_the_store_at_all(tmp_path):
+    with _Server({**WORKING, "/ollama/structured": (500, {})}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, ROTATION_SPAWN="1")
+    assert server.seen == []
+
+
+def test_a_mind_with_no_identity_and_no_session_id_still_gets_the_no_identity_note(tmp_path):
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, MIND_ID="", HIVE_SESSION_ID="")
+    shared = list((tmp_path / "log" / "save-notes").glob("install.*.json"))
+    assert shared and "no identity" in json.loads(shared[0].read_text())["reason"]
+
+
+def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the_pinned_one():
+    """The notes module is kept in three places: here twice, and in the edge
+    repository (staged-hooks/shared/save_notes.py). The edge repository's test
+    pins the same digest. Changing this module means changing the digest in both
+    tests, in both repositories, together."""
+    import hashlib
+    a = (HARNESS / "prompt_hook_scripts" / "save_notes.py").read_bytes()
+    b = (HARNESS / "dsh_hook_scripts" / "save_notes.py").read_bytes()
+    assert a == b
+    assert hashlib.sha256(a).hexdigest() == "3ba2d6ed759ede7b2e4150b9e67b5c20494d3513f86fbecf01898c691b93b371", (
+        "the notes module changed: update PINNED in hive-edge-minds "
+        "tests/test_staged_rotation_save_failures.py and its staged-hooks/shared copy")
+
+
+@pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
+def test_a_soul_entry_that_is_not_a_proper_object_is_never_written_over(tmp_path, entry):
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (200, {"results": [entry]}),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
+    assert "/graph/properties/merge" not in server.seen
+
+
+@pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
+def test_the_dsh_program_refuses_a_malformed_person_entry_and_says_so(tmp_path, monkeypatch, entry):
+    spec = importlib.util.spec_from_file_location("_ar3", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    person = {**NO_SAVE, "person": {"present": True, "name": "Dana", "prose": "likes tea",
+                                    "fits_schema": False, "reason": ""}}
+    routes = {**WORKING, "/graph/query": (200, {"results": [entry]}),
+              "/v1/chat/completions": _chat(person), "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        for k, v in _env(tmp_path, server).items():
+            monkeypatch.setenv(k, v)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("who the person is" in n["reason"] for n in notes)

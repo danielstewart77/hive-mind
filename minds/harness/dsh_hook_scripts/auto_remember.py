@@ -39,8 +39,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dsh_transcript  # noqa: E402
 import hive_mind_env as hive  # noqa: E402
+import save_notes  # noqa: E402
 
 NAME = "auto_remember"
+
+#: What a note calls each kind of memory that was not saved.
+KIND_FEEDBACK = "a memory of a preference or correction"
+KIND_PERSON = "a memory about a person"
+KIND_TECH = "a memory about the system"
+KIND_TURN = "the memory of the last turn"
+_BRANCH_KIND = {"feedback": KIND_FEEDBACK, "person": KIND_PERSON, "tech": KIND_TECH}
+
+
+def _note(kind: str, reason: str) -> None:
+    """Leave a note for the mind's next message. This run is detached and cannot
+    speak in its own turn. A note that cannot be left is logged, the one place
+    left to say so."""
+    if save_notes.self_started():
+        return
+    key = save_notes.conversation_key()
+    if key is None:
+        return
+    try:
+        save_notes.write_note(save_notes.notes_dir(), key, kind, reason)
+    except OSError as exc:
+        hive.log(NAME, f"a failed save could not be noted ({type(exc).__name__}): "
+                       f"{kind}: {reason}")
 
 SCHEMA = {
     "type": "object",
@@ -124,11 +148,13 @@ def last_exchange(entries: list[dict]) -> tuple[str, str]:
     return user, assistant
 
 
-def _schema_block(lucent_url: str, bearer: str) -> str:
+def _schema_block(lucent_url: str, bearer: str) -> tuple[str, str]:
+    """The shape of the memory store for the judging prompt, and the reason it
+    could not be had (empty when it could)."""
     try:
         schema = hive.request("GET", f"{lucent_url}/graph/schema", bearer, timeout=5)
-    except Exception:  # noqa: BLE001 — classify without it rather than not at all
-        return ""
+    except Exception as exc:  # noqa: BLE001 - judge without it, and say so
+        return "", save_notes.why(exc)
     types = "\n".join(
         f"- {t.get('name')} ({t.get('kind')}) "
         f"required={','.join((t.get('schema') or {}).get('required') or [])} "
@@ -138,13 +164,19 @@ def _schema_block(lucent_url: str, bearer: str) -> str:
         f"- {e.get('name')} "
         + " | ".join(f"{p.get('from')}→{p.get('to')}" for p in e.get("endpoints") or [])
         for e in schema.get("edges") or [])
-    return f"Node types:\n{types}\n\nEdge types:\n{edges}"
+    return f"Node types:\n{types}\n\nEdge types:\n{edges}", ""
 
 
 def _one_person(lucent_url: str, bearer: str, name: str) -> bool:
     reply = hive.request("POST", f"{lucent_url}/graph/query", bearer,
                          {"names": [name], "depth": 1}, timeout=5)
     result = (reply.get("results") or [{}])[0]
+    if not isinstance(result, dict) or not result:
+        raise RuntimeError("the memory store gave an entry that is not usable")
+    if result.get("error"):
+        # The store refuses one name inside a normal answer. That is a refusal,
+        # not "no such person": the caller reports it.
+        raise RuntimeError("the memory store refused to look up the name")
     matches = result.get("matches") or [{}]
     return result.get("count") == 1 and (matches[0].get("properties") or {}).get("type") == "Person"
 
@@ -194,6 +226,23 @@ def _record(**fields: object) -> None:
         pass
 
 
+def _clear_shown_notes(event: dict) -> None:
+    """A turn ended normally: the failed-save notes its message showed are done
+    with. A problem clearing them is logged, the one place left to say so."""
+    if save_notes.self_started():
+        return
+    key = save_notes.conversation_key()
+    if key is None:
+        return
+    try:
+        problem = save_notes.clear_shown(save_notes.notes_dir(), key,
+                                         str(event.get("session_id") or ""))
+    except Exception as exc:  # noqa: BLE001
+        problem = f"clearing failed-save notes failed ({type(exc).__name__})"
+    if problem:
+        hive.log(NAME, problem)
+
+
 def capture(event: dict) -> list[str]:
     """Classify this turn and store what applies; the stored entry ids."""
     sid = str(event.get("session_id") or "")
@@ -202,7 +251,8 @@ def capture(event: dict) -> list[str]:
         return []
     path = dsh_transcript.resolve(event)
     if path is None:
-        _record(session_id=sid, status="skip", reason="unreadable-transcript")
+        _record(session_id=sid, status="fail", reason="unreadable-transcript")
+        _note(KIND_TURN, "the record of the turn could not be read")
         return []
     entries = []
     for line in path.read_text(errors="replace").splitlines():
@@ -220,25 +270,47 @@ def capture(event: dict) -> list[str]:
     proxy_url, proxy_key = hive.proxy()
     model = os.environ.get("HIVE_CLASSIFIER_MODEL", "").strip()
     lucent_url, bearer = hive.lucent()
-    if not (mind_id and proxy_url and proxy_key and model and lucent_url):
-        _record(session_id=sid, status="skip", reason="no-classifier-or-memory")
+    missing = [name for name, have in (
+        ("this mind has no identity set", mind_id),
+        ("this mind has no address for the inference proxy", proxy_url),
+        ("this mind has no key for the inference proxy", proxy_key),
+        ("no model is named for judging what to save", model),
+        ("this mind has no address for the memory store", lucent_url)) if not have]
+    if missing:
+        _record(session_id=sid, status="fail", reason="no-classifier-or-memory",
+                missing=missing)
+        _note(KIND_TURN, "; ".join(missing))
         return []
     try:
         spec = (specs_dir() / "feedback.md").read_text()
     except OSError:
         spec = ""
+    schema_block, schema_problem = _schema_block(lucent_url, bearer)
+    if schema_problem:
+        _note(KIND_TURN, f"the memory store's shape could not be fetched "
+                         f"({schema_problem}), so the judging of this turn ran without it")
     prompt = PROMPT.format(turn=f"## User\n{user}\n\n## Assistant\n{assistant}\n",
-                           spec=spec, schema=_schema_block(lucent_url, bearer))
+                           spec=spec, schema=schema_block)
     try:
         verdict = classify(proxy_url, proxy_key, model, prompt)
     except Exception as exc:  # noqa: BLE001
         _record(session_id=sid, status="fail", reason="classifier", error=str(exc))
+        # Never "nothing worth saving": the judge did not answer.
+        _note(KIND_TURN, "the model that judges what is worth saving gave no usable "
+                         f"answer ({save_notes.why(exc)})")
         return []
 
+    failed = False
+
     def resolves(name: str) -> bool:
+        nonlocal failed
         try:
             return _one_person(lucent_url, bearer, name)
-        except Exception:  # noqa: BLE001 — an unreachable graph is not a match
+        except Exception as exc:  # noqa: BLE001 - not a match, and not silent either
+            failed = True
+            _record(session_id=sid, status="fail", reason="graph-unreachable", branch="person")
+            _note(KIND_PERSON, "the memory store could not say who the person is "
+                               f"({save_notes.why(exc)})")
             return False
 
     stored = []
@@ -250,12 +322,21 @@ def capture(event: dict) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             _record(session_id=sid, status="fail", reason="lucent-write", branch=branch,
                     error=str(exc))
+            failed = True
+            _note(_BRANCH_KIND.get(branch, KIND_TURN), save_notes.why(exc))
             continue
         entry = reply.get("id") or reply.get("existing_id") or ""
+        if not entry:
+            # Said "saved" but named nothing that was saved: a failure.
+            _record(session_id=sid, status="fail", reason="no-entry-id", branch=branch)
+            failed = True
+            _note(_BRANCH_KIND.get(branch, KIND_TURN),
+                  "the memory store said it saved it but named nothing that was saved")
+            continue
         _record(session_id=sid, status="pass", branch=branch, data_class=data_class,
                 entry_id=entry, deduped=bool(reply.get("deduped")))
         stored.append(str(entry))
-    if not stored:
+    if not stored and not failed:
         _record(session_id=sid, status="discard",
                 reason=(verdict.get("feedback") or {}).get("reason") or "")
     return stored
@@ -268,13 +349,15 @@ def main() -> None:
         return
     if not isinstance(event, dict) or not event.get("transcript_path"):
         return
+    hive.load_env()
+    _clear_shown_notes(event)
     if not hive.detach():
         return
     try:
-        hive.load_env()
         capture(event)
     except Exception as exc:  # noqa: BLE001 — a hook never fails the turn
         hive.log(NAME, f"exception: {exc!r}")
+        _note(KIND_TURN, f"the save stopped on an unexpected error ({type(exc).__name__})")
     os._exit(0)
 
 
