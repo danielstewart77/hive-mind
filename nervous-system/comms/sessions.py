@@ -677,6 +677,8 @@ class SessionManager:
     ARM_COMPOSITION_SECONDS = 15 * 60
 
     def __init__(self):
+        # Last name seen per mind, so a read failure does not lose it.
+        self._known_mind_names: dict[str, str] = {}
         self._procs: dict[str, Any] = {}  # Process (Ada/CLI) or dict (Nagatha/SDK)
         self._mind_ids: dict[str, str] = {}  # session_id -> mind_id
         self._rc_procs: dict[str, asyncio.subprocess.Process] = {}  # RC subprocesses
@@ -4266,6 +4268,8 @@ class SessionManager:
             mind_row = await self._get_mind_row(mind_id)
             if not (mind_row or {}).get("name"):
                 unresolved = "this mind's own record names no mind"
+            else:
+                self._known_mind_names[mind_id] = mind_row["name"]
         except ValueError:
             mind_row, unresolved = None, "this mind has no record in the hive"
         except Exception as exc:
@@ -4277,7 +4281,10 @@ class SessionManager:
             mind_id=mind_id,
             # Never the identifier standing in for a name: a lookup under it
             # finds nothing and says nothing, and a switch set by name misses.
-            mind_name=(mind_row or {}).get("name") or "",
+            # When the record cannot be had now, the name last seen for this
+            # mind stands in, so a switch set by name still matches.
+            mind_name=((mind_row or {}).get("name")
+                       or self._known_mind_names.get(mind_id, "")),
             client_ref=client_ref,
             max_bytes=max_bytes,
             argv_bound=(True if harness is None

@@ -201,3 +201,26 @@ def test_a_mind_record_that_names_no_mind_is_named_in_the_opening_prompt(comms_d
     prompt = _compose_with_record({"id": "some-mind-id", "name": ""})
 
     assert "own record names no mind" in prompt and "not looked for" in prompt
+
+
+def test_a_soul_switched_off_by_name_stays_off_when_the_record_later_cannot_be_read(
+        comms_db, monkeypatch):
+    monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "bob=soul")
+
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            async def good(_id):
+                return {"id": "some-mind-id", "name": "bob"}
+
+            async def bad(_id):
+                raise OSError("disk gone")
+            mgr._get_mind_row = good
+            await mgr._compose_soul("some-mind-id", None)
+            mgr._get_mind_row = bad
+            return await mgr._compose_soul("some-mind-id", None)
+        finally:
+            await close_manager(mgr)
+    prompt = asyncio.run(scenario())
+
+    assert "your soul" not in prompt
