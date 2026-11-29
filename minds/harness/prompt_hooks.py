@@ -69,6 +69,20 @@ def drifted(minds_dir: Path) -> list[str]:
     return found
 
 
+SETTINGS_NOTES = """\
+Settings each Claude mind needs (the operator edits them; this command does not):
+  UserPromptSubmit, one entry per piece of the rules, then the memory entry:
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 0 2
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 1 2
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --memory
+  SessionStart, so rules lost when the conversation is compacted or cleared go
+  out again on the next message (the program reads the event's source field;
+  its exact shape is assumed from Claude Code's own program text and is not
+  confirmed on this host):
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --session-start
+Without these, a mind keeps the older behaviour: every rule on every message."""
+
+
 def main(argv: list[str] | None = None) -> int:
     """The command the operator runs. A dry run unless ``--install`` is given."""
     import argparse
@@ -104,8 +118,11 @@ def main(argv: list[str] | None = None) -> int:
                 state = "would replace its copy" if copy.is_file() else "would add the copy"
                 print(f"{mind.name} {kind}: {state}")
     if not args.install:
+        print(SETTINGS_NOTES)
         print(f"Dry run: nothing changed. {changed} to do. Installing replaces "
               "each existing copy (a backup is kept). Run again with --install.")
+    if args.install:
+        print(SETTINGS_NOTES)
     return 0
 
 

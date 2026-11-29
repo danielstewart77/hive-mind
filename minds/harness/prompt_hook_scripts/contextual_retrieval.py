@@ -560,6 +560,77 @@ def _clear_old_markers(now: float | None = None) -> str:
     return (f"{failed} old marker file(s) could not be removed" if failed else "")
 
 
+#: What a session-start event's ``source`` says about the context the mind has.
+#: After either of these the conversation the rules were said in is gone.
+CONTEXT_LOST_SOURCES = ("compact", "clear")
+CONTEXT_KEPT_SOURCES = ("startup", "resume")
+
+
+def session_started(event: dict) -> str:
+    """What to tell the mind when a session starts or restarts; '' for nothing.
+
+    When the context was compacted or cleared, the rules said earlier in this
+    session are no longer in it, so this session's markers are cleared and the
+    next message sends the rules again. Where this cannot be told (no usable
+    session id, or no recognised source) or the clearing fails, the mind is
+    told in plain words; the rules are then still sent, as far as can be made
+    certain, and the mind is told where that cannot.
+    """
+    source = event.get("source")
+    session_id = str(event.get("session_id") or "")
+    usable = bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id))
+    if source in CONTEXT_KEPT_SOURCES:
+        return ""
+    if source not in CONTEXT_LOST_SOURCES:
+        unknown = ("the session-start event named no source this program knows, "
+                   "so it cannot tell whether the rules were lost")
+        if not usable:
+            return failure_notice({"the check on whether the rules are still in "
+                                   "your context": unknown + "; this session has no "
+                                   "usable id, so the rules are sent on every message"})
+        return _forget_all(session_id, unknown)
+    if not usable:
+        return failure_notice({"the rules already sent": (
+            "the context was cut down but this session has no usable id, so "
+            "the rules are sent on every message")})
+    return _forget_all(session_id, "")
+
+
+def _forget_all(session_id: str, why: str) -> str:
+    """Make the next message send the rules again, and say plainly if that
+    could not be made certain. ``why`` is a reason to tell the mind even when
+    the clearing works."""
+    problems: list[str] = []
+    try:
+        names = [n for n in os.listdir(_state_dir()) if n.startswith(f"{session_id}.")]
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        names = []
+        problems.append(f"the markers could not be listed ({type(exc).__name__})")
+    for name in names:
+        path = os.path.join(_state_dir(), name)
+        try:
+            os.remove(path)
+        except OSError:
+            try:  # cannot remove: make it match no rule set
+                with open(path, "w") as fh:
+                    fh.write("cleared")
+            except OSError as exc:
+                problems.append(f"the marker {name} could neither be removed nor "
+                                f"emptied ({type(exc).__name__})")
+    notes: dict[str, str] = {}
+    if why:
+        notes["the check on whether the rules are still in your context"] = (
+            why + "; the rules are sent again on the next message")
+    if problems:
+        notes["the rules already sent"] = (
+            "after the context was cut down the markers could not all be cleared: "
+            + "; ".join(problems) + ". The rules may not be sent again, so treat "
+            "your behaviour rules as possibly missing")
+    return failure_notice(notes) if notes else ""
+
+
 def format_standing(event: dict, slot: int, slots: int, *,
                     budget: "Budget | None" = None) -> str:
     """Piece ``slot`` of ``slots`` of the behaviour rules, once per session.
@@ -684,11 +755,11 @@ def _unexpected_notice(exc: BaseException) -> str:
                            f"it stopped on an unexpected error ({text})"})
 
 
-def _emit(injection: str) -> None:
+def _emit(injection: str, event_name: str = "UserPromptSubmit") -> None:
     if injection:
         sys.stdout.write(json.dumps({
             "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
+                "hookEventName": event_name,
                 "additionalContext": injection,
             }
         }))
@@ -699,12 +770,18 @@ def main() -> None:
     its context; the program never ends on an error nobody sees.
 
     ``--standing SLOT SLOTS`` sends one piece of the rules once per session;
-    ``--memory`` sends the memories and people; no argument sends everything.
+    ``--session-start`` runs on a session-start event and, when the context was
+    compacted or cleared, makes the rules go out again; ``--memory`` sends the
+    memories and people; no argument sends everything.
     """
+    event_name = "UserPromptSubmit"
     try:
         event = _read_event()
         args = sys.argv[1:]
-        if args[:1] == ["--standing"]:
+        if args[:1] == ["--session-start"]:
+            event_name = "SessionStart"
+            injection = session_started(event)
+        elif args[:1] == ["--standing"]:
             _extract_prompt(event)
             injection = format_standing(event, int(args[1]), int(args[2]))
         elif args[:1] == ["--memory"]:
@@ -715,7 +792,7 @@ def main() -> None:
         if isinstance(exc, SystemExit):
             raise
         injection = _unexpected_notice(exc)
-    _emit(injection)
+    _emit(injection, event_name)
     sys.exit(0)
 
 

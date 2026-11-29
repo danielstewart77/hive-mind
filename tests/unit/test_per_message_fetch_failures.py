@@ -625,3 +625,71 @@ def test_a_byte_arriving_just_before_the_limit_does_not_buy_a_whole_new_wait(hoo
         srv.close()
 
     assert _t.monotonic() - started < 1.5
+
+
+def _session_start(tmp_path, source, session="abc123", env=None, args=("--session-start",)):
+    event = {"session_id": session, "hook_event_name": "SessionStart"}
+    if source is not None:
+        event["source"] = source
+    return _run_program(list(args), json.dumps(event), env or {}, tmp_path)
+
+
+def test_after_a_compaction_the_rules_go_out_again_on_the_next_message(tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        first = _standing(tmp_path, monkeypatch, store)
+        skipped = _standing(tmp_path, monkeypatch, store)
+        proc = _session_start(tmp_path, "compact")
+        again = _standing(tmp_path, monkeypatch, store)
+        other = _standing(tmp_path, monkeypatch, store, session="another")
+        still = _standing(tmp_path, monkeypatch, store, session="another")
+
+    assert "rule 0" in first and skipped == ""
+    assert proc.returncode == 0 and proc.stdout == ""
+    assert "rule 0" in again
+    assert "rule 0" in other and still == ""
+
+
+def test_a_session_start_that_is_not_a_compaction_leaves_the_rules_as_delivered(tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        _standing(tmp_path, monkeypatch, store)
+        for source in ("startup", "resume"):
+            assert _session_start(tmp_path, source).stdout == ""
+        after = _standing(tmp_path, monkeypatch, store)
+
+    assert after == ""
+
+
+def test_a_session_start_whose_source_is_not_known_is_named_and_the_rules_go_out_again(
+        tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        _standing(tmp_path, monkeypatch, store)
+        said = _context(_session_start(tmp_path, None))
+        again = _standing(tmp_path, monkeypatch, store)
+
+    assert "cannot tell whether the rules were lost" in said
+    assert "rule 0" in again
+
+
+def test_a_compaction_in_a_session_with_no_usable_id_is_named(tmp_path):
+    said = _context(_session_start(tmp_path, "compact", session="../bad"))
+
+    assert "no usable id" in said
+
+
+def test_markers_that_cannot_be_cleared_after_a_compaction_are_named(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    marker = state / "abc123.0"
+    marker.mkdir()          # neither removable as a file nor writable as one
+    (marker / "keep").write_text("x")
+
+    said = _context(_session_start(tmp_path, "compact"))
+
+    assert "could neither be removed nor emptied" in said and "possibly missing" in said
+
+
+def test_the_install_command_says_what_settings_a_mind_needs_for_the_session_start(tmp_path):
+    out = subprocess.run([sys.executable, "-m", "minds.harness.prompt_hooks",
+                          "--minds-dir", str(tmp_path)], capture_output=True, text=True, cwd=ROOT)
+
+    assert "--session-start" in out.stdout and "--standing 0 2" in out.stdout
