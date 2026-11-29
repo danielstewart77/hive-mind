@@ -693,3 +693,49 @@ def test_the_install_command_says_what_settings_a_mind_needs_for_the_session_sta
                           "--minds-dir", str(tmp_path)], capture_output=True, text=True, cwd=ROOT)
 
     assert "--session-start" in out.stdout and "--standing 0 2" in out.stdout
+
+
+def test_a_forked_session_gets_no_false_notice_and_its_own_rules_on_its_first_message(
+        tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        _standing(tmp_path, monkeypatch, store, session="parent")
+        proc = _session_start(tmp_path, "fork", session="child")
+        first = _standing(tmp_path, monkeypatch, store, session="child")
+        parent_again = _standing(tmp_path, monkeypatch, store, session="parent")
+
+    assert proc.returncode == 0 and proc.stdout == ""
+    assert "rule 0" in first and parent_again == ""
+
+
+def test_the_install_command_and_the_drift_check_flag_a_mind_with_no_session_start_entry(tmp_path):
+    from minds.harness import prompt_hooks
+
+    pieces = ('{"hooks": {"UserPromptSubmit": [{"hooks": [{"command": '
+              '"bash x/contextual_retrieval.sh --standing 0 2"}]}]%s}}')
+    good = tmp_path / "ada" / ".claude"
+    bad = tmp_path / "bob" / ".claude"
+    once = tmp_path / "cy" / ".claude"
+    for d in (good, bad, once):
+        d.mkdir(parents=True)
+    (good / "settings.json").write_text(
+        pieces % ', "SessionStart": [{"hooks": [{"command": "x --session-start"}]}]')
+    (bad / "settings.json").write_text(pieces % "")
+    (once / "settings.json").write_text('{"hooks": {"UserPromptSubmit": []}}')
+
+    assert prompt_hooks.missing_session_start(tmp_path) == ["bob/claude"]
+    out = subprocess.run([sys.executable, "-m", "minds.harness.prompt_hooks",
+                          "--minds-dir", str(tmp_path)], capture_output=True, text=True, cwd=ROOT)
+    assert "WARNING" in out.stdout and "bob/claude" in out.stdout
+    assert "ada/claude" not in out.stdout.split("Settings each")[0]
+
+
+def test_a_marker_emptied_after_a_failed_clear_does_not_count_as_rules_delivered(
+        tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(1))}) as store:
+        _standing(tmp_path, monkeypatch, store)
+        marker = tmp_path / "state" / "abc123.0"
+        marker.write_text("cleared")           # what a failed removal leaves
+        store.routes["/memory/list"] = (500, {})
+        said = _standing(tmp_path, monkeypatch, store)
+
+    assert "your behaviour rules" in said and "still stand" not in said

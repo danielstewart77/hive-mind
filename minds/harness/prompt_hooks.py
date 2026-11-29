@@ -69,6 +69,35 @@ def drifted(minds_dir: Path) -> list[str]:
     return found
 
 
+def missing_session_start(minds_dir: Path) -> list[str]:
+    """Minds whose settings call the rules in pieces but carry no session-start
+    entry, so a compacted conversation would lose its rules unseen. Read-only.
+    Claude minds keep this in ``.claude/settings.json``, codex minds in
+    ``.codex/config.toml``; either way the entry is the program's
+    ``--session-start`` argument."""
+    found: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        for kind, settings in (("claude", ".claude/settings.json"),
+                               ("codex", ".codex/config.toml")):
+            path = mind / settings
+            if not path.is_file():
+                continue
+            text = path.read_text()
+            if "--standing" in text and "--session-start" not in text:
+                found.append(f"{mind.name}/{kind}")
+    return found
+
+
+def _session_start_warning(minds_dir: Path) -> str:
+    bad = missing_session_start(minds_dir)
+    if not bad:
+        return ""
+    return ("WARNING: these minds send their rules in pieces but have no "
+            "session-start entry, so if their conversation is compacted the rules "
+            "are lost and nobody is told: " + ", ".join(bad) +
+            ". Add the session-start entry below to their settings.")
+
+
 SETTINGS_NOTES = """\
 Settings each Claude mind needs (the operator edits them; this command does not):
   UserPromptSubmit, one entry per piece of the rules, then the memory entry:
@@ -117,6 +146,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 state = "would replace its copy" if copy.is_file() else "would add the copy"
                 print(f"{mind.name} {kind}: {state}")
+    warning = _session_start_warning(args.minds_dir)
+    if warning:
+        print(warning)
     if not args.install:
         print(SETTINGS_NOTES)
         print(f"Dry run: nothing changed. {changed} to do. Installing replaces "

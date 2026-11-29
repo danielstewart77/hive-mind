@@ -525,11 +525,25 @@ def _standing_chunks(rows: list[dict]) -> list[str]:
     return chunks
 
 
+#: What a marker holds once it could not be removed and was emptied instead.
+CLEARED = "cleared"
+
+
 def _rules_delivered_in_session(session_id: str) -> bool:
     """Whether any piece of the rules was delivered in this session, whichever
     piece is asking, so every piece words a failure the same way."""
     try:
-        return any(n.startswith(f"{session_id}.") for n in os.listdir(_state_dir()))
+        for n in os.listdir(_state_dir()):
+            if not n.startswith(f"{session_id}."):
+                continue
+            try:
+                with open(os.path.join(_state_dir(), n)) as fh:
+                    if fh.read().strip() == CLEARED:  # emptied: not delivered
+                        continue
+            except OSError:
+                continue
+            return True
+        return False
     except OSError:
         return False
 
@@ -563,7 +577,9 @@ def _clear_old_markers(now: float | None = None) -> str:
 #: What a session-start event's ``source`` says about the context the mind has.
 #: After either of these the conversation the rules were said in is gone.
 CONTEXT_LOST_SOURCES = ("compact", "clear")
-CONTEXT_KEPT_SOURCES = ("startup", "resume")
+#: A fork has a new session id and so no markers of its own: its first message
+#: sends the rules, and there is nothing to clear.
+CONTEXT_KEPT_SOURCES = ("startup", "resume", "fork")
 
 
 def session_started(event: dict) -> str:
@@ -615,7 +631,7 @@ def _forget_all(session_id: str, why: str) -> str:
         except OSError:
             try:  # cannot remove: make it match no rule set
                 with open(path, "w") as fh:
-                    fh.write("cleared")
+                    fh.write(CLEARED)
             except OSError as exc:
                 problems.append(f"the marker {name} could neither be removed nor "
                                 f"emptied ({type(exc).__name__})")
