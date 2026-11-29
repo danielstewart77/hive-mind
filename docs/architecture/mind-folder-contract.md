@@ -122,7 +122,7 @@ Surfaces (Telegram, Discord, web) reach a mind's backend through
 `hive-comms` rather than the mind container directly:
 `HIVE_MIND_SERVER_URL=http://hive-comms:8424`. `comms` is registered as
 the broker's mind-resolution layer; it composes `system_prompt_blocks`
-(soul + standing + decay-weighted recent + session-memory
+(soul + decay-weighted recent + session-memory
 carry-forward) and ships them to each mind in the dispatch payload.
 See [`per-mind-hooks.md`](per-mind-hooks.md) and the upstream NS
 [`session-prompt-composition.md`](../../nervous-system/docs/session-prompt-composition.md)

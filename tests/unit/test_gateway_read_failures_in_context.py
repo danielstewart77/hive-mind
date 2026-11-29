@@ -121,3 +121,41 @@ def test_the_stores_own_words_are_cut_so_a_notice_stays_short(monkeypatch):
         prompt = _compose(monkeypatch, store)
 
     assert "x" * 201 not in prompt and "x" * 150 in prompt
+
+
+def test_a_soul_not_recorded_is_told_in_its_own_words_not_as_a_failed_read(monkeypatch):
+    body = {"results": [{"entity": "Bob", "found": False, "count": 0, "matches": []}]}
+    with _Store(soul_body=body) as store:
+        prompt = _compose(monkeypatch, store)
+
+    assert "no soul is recorded for this mind" in prompt
+    assert "could not read it" not in prompt
+    assert "found this missing" in prompt
+
+
+def test_an_unreadable_mind_record_is_named_and_the_soul_is_not_looked_up_under_a_made_up_name(
+        monkeypatch):
+    from comms import bootstrap_loader as bl
+    with _Store() as store:
+        monkeypatch.setattr(bl, "LUCENT_URL", store.url)
+        monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF_FILE", "/nonexistent")
+        monkeypatch.delenv("HIVE_PROMPT_BLOCKS_OFF", raising=False)
+        prompt = asyncio.run(bl.compose_prompt_blocks(
+            mind_id="b9f2", mind_name="", client_ref=None,
+            mind_unresolved="this mind's own record could not be read (OSError)"))
+
+    assert "not looked for" in prompt and "own record could not be read" in prompt
+    assert "I am Bob" not in prompt
+    assert "the newest memories" not in prompt
+
+
+def test_a_soul_switched_off_on_purpose_gets_no_notice(monkeypatch):
+    from comms import bootstrap_loader as bl
+    with _Store() as store:
+        monkeypatch.setattr(bl, "LUCENT_URL", store.url)
+        monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "b9f2=soul")
+        prompt = asyncio.run(bl.compose_prompt_blocks(
+            mind_id="b9f2", mind_name="", client_ref=None,
+            mind_unresolved="this mind has no record in the hive"))
+
+    assert "memory-read-failure" not in prompt

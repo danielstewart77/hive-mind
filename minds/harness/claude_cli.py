@@ -8,7 +8,7 @@ Owns the Claude CLI subprocesses for the mind's sessions. An Ollama-backed
 mind is the same harness with ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_AUTH_TOKEN``
 set in ``runtime.yaml``'s ``env`` block.
 
-The system prompt is composed by hive-comms (soul, standing rules,
+The system prompt is composed by hive-comms (soul,
 decay-weighted recent memory, session-memory carry-forward) and shipped as
 ``system_prompt_blocks`` in the spawn payload — this module composes nothing
 locally.

@@ -4261,17 +4261,28 @@ class SessionManager:
         caller that does not name one is held to the ceiling, which is the
         safe side of the choice."""
         from comms import bootstrap_loader  # noqa: PLC0415
+        unresolved = ""
         try:
             mind_row = await self._get_mind_row(mind_id)
-        except Exception:
+            if not (mind_row or {}).get("name"):
+                unresolved = "this mind's own record names no mind"
+        except ValueError:
+            mind_row, unresolved = None, "this mind has no record in the hive"
+        except Exception as exc:
+            log.exception("mind record read failed for %s", mind_id)
             mind_row = None
+            unresolved = ("this mind's own record could not be read "
+                          f"({type(exc).__name__})")
         return await bootstrap_loader.compose_prompt_blocks(
             mind_id=mind_id,
-            mind_name=(mind_row or {}).get("name") or mind_id,
+            # Never the identifier standing in for a name: a lookup under it
+            # finds nothing and says nothing, and a switch set by name misses.
+            mind_name=(mind_row or {}).get("name") or "",
             client_ref=client_ref,
             max_bytes=max_bytes,
             argv_bound=(True if harness is None
                         else harness_is_argv_bound(harness)),
+            mind_unresolved=unresolved,
         )
 
     async def _had_turns(self, session_id: str) -> bool:

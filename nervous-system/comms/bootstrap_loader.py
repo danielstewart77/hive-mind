@@ -96,6 +96,11 @@ class ReadFailed(Exception):
         self.partial = partial
 
 
+class NotRecorded(ReadFailed):
+    """The read worked and found that nothing is recorded. Not a failed read,
+    and told in its own words: nothing here is broken in the reading."""
+
+
 class LostReference(str):
     """An empty client reference whose lookup failed. It behaves as the empty
     string everywhere it travels; the composer reads ``failure`` off it so the
@@ -231,13 +236,13 @@ def _fetch_soul(mind_id: str, mind_name: str) -> str:
                          + _short(results[0]["error"]))
     first = results[0] if results and isinstance(results[0], dict) else {}
     if not first.get("found"):
-        raise ReadFailed("the memory store has no soul under this mind's name")
+        raise NotRecorded("no soul is recorded for this mind")
     matches = first.get("matches")
     props = (matches[0].get("properties") if isinstance(matches, list) and matches
              and isinstance(matches[0], dict) else None) or {}
     soul_values = props.get("soul_values") if isinstance(props, dict) else None
     if not isinstance(soul_values, list) or not soul_values:
-        raise ReadFailed("the mind's entry in the memory store holds no soul")
+        raise NotRecorded("no soul is recorded for this mind")
     return "\n".join(["<soul>"] + [str(v) for v in soul_values] + ["</soul>"])
 
 
@@ -342,6 +347,7 @@ async def compose_prompt_blocks(
     client_ref: str | None,
     max_bytes: int | None = None,
     argv_bound: bool = True,
+    mind_unresolved: str = "",
 ) -> str:
     """Build the full system-prompt content for a new session.
 
@@ -380,18 +386,28 @@ async def compose_prompt_blocks(
                  mind_name, ", ".join(sorted(off)))
 
     failures: list[str] = []
+    missing: list[str] = []
     partial_summary = ""
 
     def _failed(what: str, exc: Exception) -> None:
         # Never swallowed: whatever went wrong is named, in words.
-        if isinstance(exc, ReadFailed):
+        if isinstance(exc, NotRecorded):
+            missing.append(f"{what}: {exc}")
+        elif isinstance(exc, ReadFailed):
             failures.append(f"{what}: {exc}")
         else:
             log.exception("reading %s failed", what)
             failures.append(f"{what}: the read failed unexpectedly ({type(exc).__name__})")
 
     try:
-        soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+        if mind_unresolved and "soul" not in off:
+            # The mind's own record could not be had, so its name is not known
+            # and the soul is not looked up under a made-up one.
+            soul = ""
+            failures.append(
+                f"your soul (who you are): not looked for, because {mind_unresolved}")
+        else:
+            soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
     except Exception as exc:
         soul = ""
         _failed("your soul (who you are)", exc)
@@ -416,9 +432,9 @@ async def compose_prompt_blocks(
         if shown:
             # Said only when it is true: not when the history is withheld.
             failures[-1] += "; what is left of it follows"
-    if failures:
+    if failures or missing:
         # First in the prompt, and counted before the room the rest has.
-        blocks.insert(0, _failure_notice(failures))
+        blocks.insert(0, _failure_notice(failures, missing))
     if partial_summary and "session-memory" not in off:
         session_memory = f"<session-memory>\n{partial_summary}\n</session-memory>"
     if recent:
@@ -463,13 +479,18 @@ NEWEST_MEMORIES = "the newest memories loaded when this session opened"
 SUMMARY = "the notes handed on from the previous session"
 
 
-def _failure_notice(failures: list[str]) -> str:
-    """What the mind is told when the hive could not read part of what it
-    starts a session with. Plain words, each missing thing named with why."""
-    lines = ["<memory-read-failure>",
-             "This session started without part of what it should have, because "
-             "the hive could not read it when this session opened:"]
-    lines += [f"- {f}" for f in failures]
+def _failure_notice(failures: list[str], missing: list[str] = ()) -> str:
+    """What the mind is told when part of what it starts a session with is not
+    there. Plain words; a read that failed and a thing that is simply not
+    recorded are told differently, each named with why."""
+    lines = ["<memory-read-failure>"]
+    if failures:
+        lines.append("This session started without part of what it should have, "
+                     "because the hive could not read it when this session opened:")
+        lines += [f"- {f}" for f in failures]
+    if missing:
+        lines.append("The hive read what it should have and found this missing:")
+        lines += [f"- {f}" for f in missing]
     lines.append("This concerns only what is loaded once when a session opens; "
                  "your own memory search on each message is a separate thing that "
                  "this notice does not concern.")

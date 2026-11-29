@@ -157,3 +157,19 @@ def test_the_notice_says_it_does_not_concern_the_per_message_search_and_names_no
     assert "this notice does not concern" in prompt
     assert "not affected" not in prompt
     assert "behaviour rule" not in prompt and "behavior rule" not in prompt
+
+
+def test_a_mind_whose_own_record_cannot_be_read_is_named_in_the_opening_prompt(comms_db):
+    """The real gateway path: composing for a mind the registry does not hold."""
+    from comms.sessions import SessionManager
+
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            return await mgr._compose_soul("no-such-mind-id", None)
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "no record in the hive" in prompt and "not looked for" in prompt

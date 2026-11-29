@@ -34,7 +34,6 @@ separated by blank lines. Empty blocks are dropped.
 | Block | Source | Cap | Wrapping tag |
 |---|---|---|---|
 | Soul | lucent KG — `Mind` node `soul_values`, scoped by the mind's UUID | no cap | `<soul>…</soul>` |
-| Standing rules | lucent vector store — `tier=standing`, union of this mind's UUID and `mind_id="shared"` | 2000 chars (~500 tokens) | `<standing-rules>…</standing-rules>` |
 | Decay-weighted recent | lucent vector store — `GET /memory/recent-decayed?mind_id=<uuid>&limit=20` | 6000 chars (~1500 tokens) | `<recent-memory>…</recent-memory>` |
 | Session-memory carry-forward | comms's `session_memory` SQLite table — latest row for `(mind_id, client_ref)` | n/a | `<session-memory>…</session-memory>` |
 
@@ -50,23 +49,13 @@ authoritative identity content for the mind. The KG row is updated by
 the soul self-reflect branch of the Stop hook (see capture pipeline in
 `memory-system-design.md`).
 
-### Standing rules
+### Behaviour rules are not composed here
 
-Standing rules are durable behavioural instructions written through the
-`/always-remember` skill. The composer fetches two scopes:
-
-1. `mind_id=<this mind's UUID>` — the mind's own per-self rules.
-2. `mind_id="shared"` — universal house-style rules that apply to every
-   mind.
-
-Both queries hit `GET /memory/list?mind_id=<scope>&tier=standing&limit=100`.
-Results are de-duplicated by entry id and rendered as flat bullets
-inside `<standing-rules>…</standing-rules>`.
-
-The standing tier is guarded server-side: any `POST /memory/store` with
-`tier=standing` must carry `source=always-remember` or the write is
-rejected. The classifier never writes to standing; only the
-user-invoked skill does.
+The gateway does not fetch behaviour rules, and does not search memories against
+the user's message. Both are done by the mind's own per-message program, with the
+mind's own key. The gateway loads only what a session needs once, when it opens
+or rotates: the soul, the mind's twenty newest memories (weighted by age, no
+search, no user message) and the notes handed on from the previous session.
 
 ### Decay-weighted recent
 
@@ -164,3 +153,11 @@ the same value is read from `/data/prompt_blocks_off` inside the container
 (`nervous-system/data/prompt_blocks_off` on the host), entries separated by
 commas or newlines, at every compose — so writing or deleting that file takes
 effect at the mind's next spawn or rotation with no restart.
+
+## When a read fails or finds nothing
+
+The session still starts. A `<memory-read-failure>` block comes first in the
+opening context. A read that failed is named with the real reason; something the
+read found missing (no soul recorded for the mind) is told in its own words; the
+mind's own record not being readable is named, and the soul is then not looked
+for under a made-up name. When every read works, nothing is added.
