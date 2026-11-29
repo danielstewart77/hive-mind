@@ -160,15 +160,3 @@ def test_a_soul_switched_off_on_purpose_gets_no_notice(monkeypatch):
 
     assert "memory-read-failure" not in prompt
 
-
-def test_a_soul_switched_off_by_mind_name_still_gets_no_notice_when_the_record_is_unreadable(
-        monkeypatch):
-    from comms import bootstrap_loader as bl
-    with _Store() as store:
-        monkeypatch.setattr(bl, "LUCENT_URL", store.url)
-        monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "bob=soul")
-        prompt = asyncio.run(bl.compose_prompt_blocks(
-            mind_id="bob", mind_name="", client_ref=None,
-            mind_unresolved="this mind's own record could not be read (OSError)"))
-
-    assert "memory-read-failure" not in prompt

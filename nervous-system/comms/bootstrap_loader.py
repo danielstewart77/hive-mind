@@ -380,9 +380,7 @@ async def compose_prompt_blocks(
         max_bytes = _UNBOUNDED
 
     blocks: list[str] = []
-    # A switch set by name still matches when the name could not be resolved:
-    # the identifier is only ever matched against switches, never looked up.
-    off = _blocks_off(mind_id, mind_name or mind_id)
+    off = _blocks_off(mind_id, mind_name)
     if off:
         log.info("prompt blocks withheld from %s by HIVE_PROMPT_BLOCKS_OFF: %s",
                  mind_name, ", ".join(sorted(off)))
