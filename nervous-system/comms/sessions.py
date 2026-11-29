@@ -677,6 +677,11 @@ class SessionManager:
     ARM_COMPOSITION_SECONDS = 15 * 60
 
     def __init__(self):
+        # Last name seen per mind, so a read failure does not lose it.
+        #: What is wrong with the remembered-names file, in words, until a save
+        #: works again; told to every mind whose session opens meanwhile.
+        self._names_file_problem: str = ""
+        self._known_mind_names: dict[str, str] = self._load_known_mind_names()
         self._procs: dict[str, Any] = {}  # Process (Ada/CLI) or dict (Nagatha/SDK)
         self._mind_ids: dict[str, str] = {}  # session_id -> mind_id
         self._rc_procs: dict[str, asyncio.subprocess.Process] = {}  # RC subprocesses
@@ -1286,11 +1291,16 @@ class SessionManager:
         # Graph is authoritative; MIND.md soul_seed is one-time bootstrap only
         soul_file = None
 
+        # A new conversation remembers the mind's name too, and carries the
+        # notice when the remembered names cannot be kept.
+        if mind_row.get("name"):
+            self._remember_mind_name(mind_id, mind_row["name"])
         system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
             mind_id=mind_id,
             mind_name=mind_name,
             client_ref=client_ref,
             argv_bound=harness_is_argv_bound(harness),
+            extra_failures=self._names_file_failures(),
         )
 
         await self._spawn(
@@ -4261,18 +4271,83 @@ class SessionManager:
         caller that does not name one is held to the ceiling, which is the
         safe side of the choice."""
         from comms import bootstrap_loader  # noqa: PLC0415
+        unresolved = ""
         try:
             mind_row = await self._get_mind_row(mind_id)
-        except Exception:
+            if not (mind_row or {}).get("name"):
+                unresolved = "this mind's own record names no mind"
+            else:
+                self._remember_mind_name(mind_id, mind_row["name"])
+        except ValueError:
+            mind_row, unresolved = None, "this mind has no record in the hive"
+        except Exception as exc:
+            log.exception("mind record read failed for %s", mind_id)
             mind_row = None
+            unresolved = ("this mind's own record could not be read "
+                          f"({type(exc).__name__})")
         return await bootstrap_loader.compose_prompt_blocks(
             mind_id=mind_id,
-            mind_name=(mind_row or {}).get("name") or mind_id,
+            # Never the identifier standing in for a name: a lookup under it
+            # finds nothing and says nothing, and a switch set by name misses.
+            # When the record cannot be had now, the name last seen for this
+            # mind stands in, so a switch set by name still matches.
+            mind_name=((mind_row or {}).get("name")
+                       or self._known_mind_names.get(mind_id, "")),
             client_ref=client_ref,
             max_bytes=max_bytes,
             argv_bound=(True if harness is None
                         else harness_is_argv_bound(harness)),
+            mind_unresolved=unresolved,
+            extra_failures=self._names_file_failures(),
         )
+
+    _NAMES_PROBLEM = ("the hive's saved record of this mind's name %s, so a soul "
+                      "switched off by mind name cannot be relied on after a gateway "
+                      "restart; if one was set for this mind, its soul may show "
+                      "when it should not")
+
+    def _names_file_failures(self) -> list[tuple[str, str]]:
+        return ([("the remembered name for this mind", self._names_file_problem)]
+                if self._names_file_problem else [])
+
+    @staticmethod
+    def _mind_names_file() -> Path:
+        return Path(os.environ.get("HIVE_MIND_NAMES_FILE", "/data/mind_names.json"))
+
+    def _load_known_mind_names(self) -> dict[str, str]:
+        """The last name seen for each mind, kept across a gateway restart so a
+        switch set by name still matches when a mind's record cannot be read at
+        the first start. A file that is absent is a first run; one that cannot
+        be read is logged, never ignored quietly."""
+        path = self._mind_names_file()
+        try:
+            data = json.loads(path.read_text())
+            return {str(k): str(v) for k, v in data.items()}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            log.exception("the remembered mind names could not be read from %s", path)
+            self._names_file_problem = self._NAMES_PROBLEM % (
+                f"could not be read ({type(exc).__name__})")
+            return {}
+
+    def _remember_mind_name(self, mind_id: str, name: str) -> None:
+        """Refresh the name on every good read (so a rename is followed) and
+        write it down when it changed."""
+        if self._known_mind_names.get(mind_id) == name and not self._names_file_problem:
+            return
+        self._known_mind_names[mind_id] = name
+        path = self._mind_names_file()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._known_mind_names))
+            tmp.replace(path)
+            self._names_file_problem = ""
+        except Exception as exc:
+            log.exception("the remembered mind names could not be written to %s", path)
+            self._names_file_problem = self._NAMES_PROBLEM % (
+                f"could not be saved ({type(exc).__name__})")
 
     async def _had_turns(self, session_id: str) -> bool:
         """Whether this session's ledger holds a turn a mind took.
