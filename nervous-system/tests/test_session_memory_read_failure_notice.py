@@ -173,3 +173,31 @@ def test_a_mind_whose_own_record_cannot_be_read_is_named_in_the_opening_prompt(c
     prompt = asyncio.run(scenario())
 
     assert "no record in the hive" in prompt and "not looked for" in prompt
+
+
+def _compose_with_record(record):
+    """The real gateway path, with the mind's own record answering as given."""
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            async def row(_mind_id):
+                if isinstance(record, Exception):
+                    raise record
+                return record
+            mgr._get_mind_row = row
+            return await mgr._compose_soul("some-mind-id", None)
+        finally:
+            await close_manager(mgr)
+    return asyncio.run(scenario())
+
+
+def test_a_mind_record_that_fails_to_read_is_named_with_the_kind_of_error(comms_db):
+    prompt = _compose_with_record(OSError("disk gone"))
+
+    assert "own record could not be read (OSError)" in prompt and "not looked for" in prompt
+
+
+def test_a_mind_record_that_names_no_mind_is_named_in_the_opening_prompt(comms_db):
+    prompt = _compose_with_record({"id": "some-mind-id", "name": ""})
+
+    assert "own record names no mind" in prompt and "not looked for" in prompt
