@@ -5405,8 +5405,14 @@ class SessionManager:
                 if binding["client_ref"]:
                     client_ref = binding["client_ref"]
                     break
-        except Exception:
+        except Exception as exc:
             log.exception("client_ref lookup failed for session=%s", session.get("id"))
+            # Not carried on quietly: the opening prompt is told the notes from
+            # the previous session could not be looked for.
+            from comms.bootstrap_loader import LostReference  # noqa: PLC0415
+            client_ref = LostReference(
+                "the hive could not look up which chat this conversation belongs "
+                f"to, so the notes could not be looked for ({type(exc).__name__})")
         return {"surface": surface, "surface_id": surface_id, "client_ref": client_ref}
 
     async def get_session_turns(self, session_id: str) -> list[dict]:

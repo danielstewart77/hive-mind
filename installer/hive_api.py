@@ -44,6 +44,47 @@ def held_by(holder):
     return (f"that value is already held by {holder!r}; "
             "a credential belongs to one holder")
 
+async def record_gateway(hive_data, p):
+    """The gateway's own memory-store entry in the one record of keys.
+
+    The memory store recognises a key only from `core.credentials`, so a
+    service entered anywhere else is refused. An entry already there for the
+    holder is kept as it is, whatever its value (a hand entry stays valid); a
+    missing one is written. Nothing here touches a mind's key.
+    """
+    from hive_data import broker_ops, core
+    done, error = {}, None
+    for holder, token in p["holders"].items():
+        key = holder.strip().lower()
+        sha = digest(token)
+        existing = await core.get_credential(key)
+        if existing is not None:
+            if existing["revoked_at"] is None and existing["ends_at"] is None:
+                # Entered already, by this install, the upgrade step or by
+                # hand: left exactly as it is, whatever its value. But said
+                # plainly when it is not the key the gateway presents, since
+                # the memory store would then refuse the gateway.
+                matches = await broker_ops.holder_of_digest(sha) == key
+                done[key] = "kept" if matches else (
+                    "kept, but its key is not the one the gateway presents: the "
+                    "memory store will refuse the gateway until they match")
+                continue
+            error = (f"the record of keys already holds {key!r} but cut off; it was not "
+                     "replaced. Restore or replace it on the console.")
+            break
+        clash = await broker_ops.holder_of_digest(sha)
+        if clash is not None:
+            error = held_by(clash)
+            break
+        try:
+            await core.upsert_credential(holder=key, username=p["username"], role="service",
+                                         token_sha=sha, created_at=time.time(), revoked_at=None)
+        except hive_data.Conflict:
+            error = held_by(await broker_ops.holder_of_digest(sha) or "another holder")
+            break
+        done[key] = "minted"
+    return {"done": done, "error": error}
+
 async def mint(hive_data, p):
     from hive_data import broker_ops, core, graph
     done, error = {}, None
@@ -131,7 +172,7 @@ async def main():
     await hive_data.connect()
     try:
         op = PAYLOAD["op"]
-        return await {"mint": mint, "mind": register_mind, "tools": tools_key}[op](
+        return await {"mint": mint, "mind": register_mind, "tools": tools_key, "gateway": record_gateway}[op](
             hive_data, PAYLOAD["args"])
     finally:
         await hive_data.close()
@@ -170,6 +211,21 @@ def mint(sh, dsn: str, image: str, store: str, holders: dict[str, str], username
                 on_minted(holder)
     if out.get("error"):
         raise StepFailed(f"{store}: {out['error']}")
+    return done
+
+
+def record_gateway(sh, dsn: str, image: str, holders: dict[str, str], username: str,
+                   on_minted=None) -> dict[str, str]:
+    """Enter the gateway in the one record of keys, where the memory store
+    reads. Never replaces; a holder already entered with this value is kept."""
+    out = apply(sh, dsn, "gateway", image, holders=holders, username=username)
+    done = out.get("done") or {}
+    if on_minted is not None:
+        for holder, state in done.items():
+            if state == "minted":
+                on_minted(holder)
+    if out.get("error"):
+        raise StepFailed(f"the record of keys: {out['error']}")
     return done
 
 

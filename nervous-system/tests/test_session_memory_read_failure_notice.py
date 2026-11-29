@@ -1,0 +1,159 @@
+"""A rotated session whose carry-forward summary cannot be read still starts,
+with the failure named in plain words in its context; a readable one adds no
+error text. The soul and recent-memory reads are set to answer nothing so only
+the summary is under test; the summary read is the real one, on the scratch
+database."""
+# ruff: noqa: F811 - pytest fixtures are imported, then named as parameters
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from comms_pg_fixture import (  # noqa: F401 - fixtures
+    close_manager,
+    comms_db,
+    execute,
+    make_manager,
+    register_mind,
+    scratch_dsn,
+)
+from comms import bootstrap_loader as bl
+
+
+@pytest.fixture(autouse=True)
+def _other_reads_answer_nothing(monkeypatch):
+    monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF_FILE", "/nonexistent")
+    monkeypatch.delenv("HIVE_PROMPT_BLOCKS_OFF", raising=False)
+    monkeypatch.setattr(bl, "_fetch_soul", lambda *_: "")
+    monkeypatch.setattr(bl, "_fetch_recent_memory", lambda *_: "")
+
+
+async def _seed(body: str) -> None:
+    await register_mind("ada", name="Ada")
+    await execute(
+        "INSERT INTO core.session_memory (mind_id, mind_name, client_ref, "
+        "conversation_id, body, created_at) VALUES ('ada', 'Ada', 'cr', 'sid', $1, $2)",
+        body, 1_800_000_000.0)
+
+
+def _compose() -> str:
+    return asyncio.run(bl.compose_prompt_blocks(
+        mind_id="ada", mind_name="Ada", client_ref="cr"))
+
+
+def test_a_database_that_cannot_be_read_still_starts_the_session_and_names_the_lost_summary(
+        comms_db):
+    # The pool closed, so the real read fails the way a database that is down
+    # does (an earlier test in the run may have left one open).
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
+    prompt = _compose()
+
+    assert "<memory-read-failure>" in prompt
+    assert "the notes handed on from the previous session: the hive's database could not be read" in prompt
+    assert "first reply" in prompt
+
+
+def test_a_damaged_stored_summary_is_named_not_passed_on_as_if_it_were_one(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed('{"carry_forward": "## Summary\\nhalf a rec')
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "the notes handed on from the previous session" in prompt and "damaged" in prompt
+    # What is left of it still reaches the mind, after the notice.
+    assert "half a rec" in prompt
+
+
+def test_a_readable_summary_arrives_with_no_error_text(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed(json.dumps({"carry_forward": "## Summary\nDid stuff."}))
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    assert asyncio.run(scenario()) == "<session-memory>\n## Summary\nDid stuff.\n</session-memory>"
+
+
+def test_older_plain_text_notes_that_start_with_a_bracket_still_load(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed("[Summary] older text")
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    assert asyncio.run(scenario()) == "<session-memory>\n[Summary] older text\n</session-memory>"
+
+
+def test_a_failed_lookup_of_the_chat_is_told_to_the_mind_not_carried_on_quietly(comms_db):
+    """The real routing lookup, on a database that cannot answer."""
+    from comms.sessions import SessionManager
+
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
+    routing = asyncio.run(SessionManager()._routing_for({"id": "s", "surface": "x", "surface_id": "1"}))
+    prompt = asyncio.run(bl.compose_prompt_blocks(
+        mind_id="ada", mind_name="Ada", client_ref=routing["client_ref"]))
+
+    assert routing["client_ref"] == ""
+    assert "the notes handed on from the previous session" in prompt
+    assert "could not look up which chat" in prompt
+
+
+def test_damage_is_caught_whichever_key_the_stored_summary_opens_with(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed('{"summary": "half a sum')
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "the notes handed on from the previous session" in prompt and "damaged" in prompt
+
+
+def test_when_the_history_is_withheld_the_notice_does_not_claim_the_rest_follows(
+        comms_db, monkeypatch):
+    monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "ada=session-memory")
+
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed('{"carry_forward": "## Summary\\nhalf a rec')
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "damaged" in prompt
+    assert "follows" not in prompt and "half a rec" not in prompt
+
+
+def test_the_notice_says_it_does_not_concern_the_per_message_search_and_names_no_rules(
+        comms_db):
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
+    prompt = _compose()
+
+    assert "this notice does not concern" in prompt
+    assert "not affected" not in prompt
+    assert "behaviour rule" not in prompt and "behavior rule" not in prompt

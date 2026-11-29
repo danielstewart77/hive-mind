@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 import requests
@@ -77,7 +78,61 @@ def _truncate(text: str, max_chars: int) -> str:
     return f"{head}\n…"
 
 
-def _get(path: str, params: dict[str, Any]) -> Any | None:
+#: The most of a store's own words the mind is shown for one failure.
+REASON_CAP = 200
+
+
+def _short(text: object) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= REASON_CAP else text[:REASON_CAP].rstrip() + "…"
+
+
+class ReadFailed(Exception):
+    """A read that did not give an answer, with the reason in words a person
+    can act on. ``partial`` is whatever could still be read of it, if any."""
+
+    def __init__(self, message: str, partial: str = ""):
+        super().__init__(message)
+        self.partial = partial
+
+
+class LostReference(str):
+    """An empty client reference whose lookup failed. It behaves as the empty
+    string everywhere it travels; the composer reads ``failure`` off it so the
+    loss is told to the mind and not carried on as if nothing happened."""
+
+    failure = ""
+
+    def __new__(cls, failure: str):
+        obj = super().__new__(cls, "")
+        obj.failure = failure
+        return obj
+
+
+def _why(exc: Exception) -> str:
+    """The real reason a read failed, in plain words."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        try:
+            detail = exc.response.json().get("detail")
+        except Exception:
+            detail = None
+        detail = _short(detail) if detail else ""
+        if code in (401, 403):
+            return (f"the memory store refused the gateway's access ({code}"
+                    + (f": {detail}" if detail else "")
+                    + "); the gateway's own key is not accepted there")
+        if code == 503:
+            return "the memory store could not decide who was asking" + (f" ({detail})" if detail else "")
+        return f"the memory store answered with an error ({code})" + (f": {detail}" if detail else "")
+    if isinstance(exc, requests.Timeout):
+        return "the memory store did not answer in time"
+    if isinstance(exc, requests.ConnectionError):
+        return "the memory store could not be reached"
+    return f"the read failed ({type(exc).__name__})"
+
+
+def _get(path: str, params: dict[str, Any]) -> Any:
     try:
         resp = requests.get(
             f"{LUCENT_URL}{path}",
@@ -87,12 +142,12 @@ def _get(path: str, params: dict[str, Any]) -> Any | None:
         )
         resp.raise_for_status()
         return resp.json()
-    except Exception:
+    except Exception as exc:
         log.exception("lucent %s failed (params=%s)", path, params)
-        return None
+        raise ReadFailed(_why(exc)) from exc
 
 
-def _post(path: str, body: dict[str, Any]) -> Any | None:
+def _post(path: str, body: dict[str, Any]) -> Any:
     """POST a body to lucent. Used where the payload is a name or a prompt.
 
     A name on a query string lands verbatim in Zeek's http.log, in uvicorn's
@@ -107,9 +162,9 @@ def _post(path: str, body: dict[str, Any]) -> Any | None:
         )
         resp.raise_for_status()
         return resp.json()
-    except Exception:
+    except Exception as exc:
         log.exception("lucent %s failed", path)
-        return None
+        raise ReadFailed(_why(exc)) from exc
 
 
 #: The blocks ``HIVE_PROMPT_BLOCKS_OFF`` can name.
@@ -167,25 +222,36 @@ def _fetch_soul(mind_id: str, mind_name: str) -> str:
     """Query the KG for the Mind node's soul_values; format as <soul> block."""
     entity_name = mind_name.capitalize()
     body = _post("/graph/query", {"names": [entity_name], "depth": 1})
-    results = (body or {}).get("results") or []
-    if not results or not results[0].get("found"):
-        return ""
-    matches = results[0].get("matches") or []
-    if not matches:
-        return ""
-    soul_values = (matches[0].get("properties") or {}).get("soul_values") or []
-    if not soul_values:
-        return ""
-    return "\n".join(["<soul>"] + list(soul_values) + ["</soul>"])
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        raise ReadFailed("the memory store answered the soul lookup with something unexpected")
+    if results and isinstance(results[0], dict) and results[0].get("error"):
+        # The route answers 200 and puts a refusal about the name in the entry.
+        raise ReadFailed("the memory store could not look the soul up: "
+                         + _short(results[0]["error"]))
+    first = results[0] if results and isinstance(results[0], dict) else {}
+    if not first.get("found"):
+        raise ReadFailed("the memory store has no soul under this mind's name")
+    matches = first.get("matches")
+    props = (matches[0].get("properties") if isinstance(matches, list) and matches
+             and isinstance(matches[0], dict) else None) or {}
+    soul_values = props.get("soul_values") if isinstance(props, dict) else None
+    if not isinstance(soul_values, list) or not soul_values:
+        raise ReadFailed("the mind's entry in the memory store holds no soul")
+    return "\n".join(["<soul>"] + [str(v) for v in soul_values] + ["</soul>"])
 
 
 def _fetch_recent_memory(mind_id: str) -> str:
     """Top-20 decay-weighted contextual rows for this mind."""
     rows = _get("/memory/recent-decayed", {"mind_id": mind_id, "limit": 20})
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list):
+        raise ReadFailed("the memory store answered with something that is not a list of memories")
+    if not rows:
         return ""
     parts: list[str] = []
     for row in rows:
+        if not isinstance(row, dict):
+            raise ReadFailed("the memory store answered with a memory it could not make sense of")
         cls = row.get("data_class", "?")
         content = (row.get("content") or "").strip().replace("\n", " ")
         score = row.get("score", 0.0)
@@ -200,9 +266,10 @@ async def _fetch_session_memory(*, mind_id: str, client_ref: str | None) -> str:
         return ""
     try:
         row = await core.latest_session_memory(mind_id=mind_id, client_ref=client_ref)
-    except Exception:
+    except Exception as exc:
         log.exception("session_memory read failed (mind_id=%s, client_ref=%s)", mind_id, client_ref)
-        return ""
+        raise ReadFailed(
+            f"the hive's database could not be read ({type(exc).__name__})") from exc
     if not row or not row["body"]:
         return ""
     raw_body = row["body"]
@@ -228,8 +295,16 @@ async def _fetch_session_memory(*, mind_id: str, client_ref: str | None) -> str:
                 if cont_block:
                     blocks.append(cont_block)
                 return "\n\n".join(blocks)
-    except (ValueError, TypeError):
-        pass
+    except (ValueError, TypeError) as exc:
+        if re.match(r'\s*\{\s*"', raw_body):
+            # Opens like the structured summary (an object with a named key,
+            # whichever key comes first) but cannot be read as one. Older
+            # plain-text summaries, brackets included, are fine.
+            log.error("session_memory body is not readable (mind_id=%s, client_ref=%s)",
+                      mind_id, client_ref)
+            raise ReadFailed(
+                "it is stored damaged and could not be read as it should be",
+                partial=raw_body) from exc
     return f"<session-memory>\n{raw_body}\n</session-memory>"
 
 
@@ -304,11 +379,48 @@ async def compose_prompt_blocks(
         log.info("prompt blocks withheld from %s by HIVE_PROMPT_BLOCKS_OFF: %s",
                  mind_name, ", ".join(sorted(off)))
 
-    soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+    failures: list[str] = []
+    partial_summary = ""
+
+    def _failed(what: str, exc: Exception) -> None:
+        # Never swallowed: whatever went wrong is named, in words.
+        if isinstance(exc, ReadFailed):
+            failures.append(f"{what}: {exc}")
+        else:
+            log.exception("reading %s failed", what)
+            failures.append(f"{what}: the read failed unexpectedly ({type(exc).__name__})")
+
+    try:
+        soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+    except Exception as exc:
+        soul = ""
+        _failed("your soul (who you are)", exc)
     if soul:
         blocks.append(soul)
 
-    recent = "" if "recent-memory" in off else _fetch_recent_memory(mind_id)
+    try:
+        recent = "" if "recent-memory" in off else _fetch_recent_memory(mind_id)
+    except Exception as exc:
+        recent = ""
+        _failed(NEWEST_MEMORIES, exc)
+    lost = getattr(client_ref, "failure", "")
+    if lost:
+        failures.append(f"{SUMMARY}: {lost}")
+    try:
+        session_memory = await _fetch_session_memory(mind_id=mind_id, client_ref=client_ref)
+    except Exception as exc:
+        session_memory = ""
+        partial_summary = getattr(exc, "partial", "")
+        shown = bool(partial_summary) and "session-memory" not in off
+        _failed(SUMMARY, exc)
+        if shown:
+            # Said only when it is true: not when the history is withheld.
+            failures[-1] += "; what is left of it follows"
+    if failures:
+        # First in the prompt, and counted before the room the rest has.
+        blocks.insert(0, _failure_notice(failures))
+    if partial_summary and "session-memory" not in off:
+        session_memory = f"<session-memory>\n{partial_summary}\n</session-memory>"
     if recent:
         # Recent memory gives way only once session memory has nothing
         # left to give: it keeps its head, where the strongest rows are.
@@ -317,7 +429,6 @@ async def compose_prompt_blocks(
     if recent:
         blocks.append(recent)
 
-    session_memory = await _fetch_session_memory(mind_id=mind_id, client_ref=client_ref)
     if session_memory and "session-memory" in off:
         # The carry-forward is history and is what the switch withholds. A
         # turn the user sent and nobody answered is not: it still arrives.
@@ -343,6 +454,29 @@ async def compose_prompt_blocks(
             size, max_bytes, len(soul.encode("utf-8")),
         )
     return composed
+
+
+#: What the notice calls the two things the gateway loads once, when a session
+#: opens. The second is not the mind's per-message memory search, which is the
+#: mind's own and which the notice says is unaffected.
+NEWEST_MEMORIES = "the newest memories loaded when this session opened"
+SUMMARY = "the notes handed on from the previous session"
+
+
+def _failure_notice(failures: list[str]) -> str:
+    """What the mind is told when the hive could not read part of what it
+    starts a session with. Plain words, each missing thing named with why."""
+    lines = ["<memory-read-failure>",
+             "This session started without part of what it should have, because "
+             "the hive could not read it when this session opened:"]
+    lines += [f"- {f}" for f in failures]
+    lines.append("This concerns only what is loaded once when a session opens; "
+                 "your own memory search on each message is a separate thing that "
+                 "this notice does not concern.")
+    lines.append("This is a fault, not how things are meant to be. Say so to the "
+                 "user in your first reply so it can be fixed.")
+    lines.append("</memory-read-failure>")
+    return "\n".join(lines)
 
 
 RECENT_MEMORY_TRIMMED = "\n[less relevant recent memory trimmed to fit the model]\n</recent-memory>"

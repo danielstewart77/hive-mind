@@ -1,7 +1,7 @@
 # Session Prompt Composition
 
 `hive-comms` owns the construction of every mind's session system prompt.
-When a session is created, `comms` assembles four data blocks from
+When a session is created, `comms` assembles its data blocks from
 lucent (and from its own `session_memory` table), concatenates them into
 a single string, and ships that string to the mind's backend in the
 dispatch payload. The mind passes it through to its harness without
@@ -17,11 +17,16 @@ The composer lives at `comms/bootstrap_loader.py::compose_prompt_blocks`.
 session — first session, rotation, or otherwise — and passes the result
 into the spawn payload.
 
-The composer is best-effort: every fetch has a short timeout (5s) and
-swallows exceptions. A missing block degrades the prompt but never
-blocks session spawn.
+The composer is best-effort: every fetch has a short timeout (5s). A read of the soul or
+the recent memories that fails never blocks session spawn, but it is no longer
+silent: a `<memory-read-failure>` block, first in the prompt, names what is
+missing (the soul, "the newest memories loaded when this session opened", or
+"the notes handed on from the previous session") and the real reason, says the
+mind's own per-message memory search is a separate thing and unaffected, and
+tells the mind to say so in its first reply. When every read works nothing is
+added. The gateway reads no behaviour rules and does no per-message search.
 
-## The four blocks
+## The blocks
 
 The composed prompt is the concatenation of these blocks, in order,
 separated by blank lines. Empty blocks are dropped.
