@@ -25,6 +25,9 @@ def test_the_credentials_step_mints_for_the_services_that_hold_one_and_never_ask
     minted = []
     monkeypatch.setattr(steps.hive_api, "mint", lambda sh, dsn, image, store, wanted, admin, **kw:
                         minted.append((store, sorted(wanted))) or {h: "minted" for h in wanted})
+    recorded = []
+    monkeypatch.setattr(steps.hive_api, "record_gateway", lambda sh, dsn, image, holders, user, **kw:
+                        recorded.append(sorted(holders)) or {h: "minted" for h in holders})
     monkeypatch.setattr(ctx, "hive_db", lambda: ("postgresql://x", "image"))
     monkeypatch.setattr(ctx, "env", lambda: {
         compose.token_var(store.upper(), h): "value-0123456789"
@@ -32,13 +35,15 @@ def test_the_credentials_step_mints_for_the_services_that_hold_one_and_never_ask
 
     done = steps.mint_credentials(ctx)
 
-    assert set(done) == {"comms", "lucent"}
+    assert set(done) == {"comms", "lucent", "record"}
     assert "tools" not in done
     # Nothing was run in a container: no `exec ... generate_token`.
     assert ctx.sh.calls == []
     # The gateway: no service holder at all; the memory store: comms and the console.
     assert ("comms", []) in minted
     assert ("lucent", sorted([compose.COMMS, compose.CONSOLE])) in minted
+    # The gateway alone is entered in the one record the memory store reads.
+    assert recorded == [[compose.COMMS]]
 
 
 def test_the_sites_and_the_tools_hold_no_gateway_key_and_no_tools_token_and_the_tools_are_told_the_sites_address(tmp_path):

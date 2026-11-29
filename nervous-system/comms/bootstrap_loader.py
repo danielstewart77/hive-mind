@@ -77,7 +77,35 @@ def _truncate(text: str, max_chars: int) -> str:
     return f"{head}\n…"
 
 
-def _get(path: str, params: dict[str, Any]) -> Any | None:
+class ReadFailed(Exception):
+    """A read of the memory store that did not give an answer, with the reason
+    in words a person can act on."""
+
+
+def _why(exc: Exception) -> str:
+    """The real reason a read failed, in plain words."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        try:
+            detail = exc.response.json().get("detail")
+        except Exception:
+            detail = None
+        detail = str(detail).strip()[:200] if detail else ""
+        if code in (401, 403):
+            return (f"the memory store refused the gateway's access ({code}"
+                    + (f": {detail}" if detail else "")
+                    + "); the gateway's own key is not accepted there")
+        if code == 503:
+            return "the memory store could not decide who was asking" + (f" ({detail})" if detail else "")
+        return f"the memory store answered with an error ({code})" + (f": {detail}" if detail else "")
+    if isinstance(exc, requests.Timeout):
+        return "the memory store did not answer in time"
+    if isinstance(exc, requests.ConnectionError):
+        return "the memory store could not be reached"
+    return f"the read failed ({type(exc).__name__})"
+
+
+def _get(path: str, params: dict[str, Any]) -> Any:
     try:
         resp = requests.get(
             f"{LUCENT_URL}{path}",
@@ -87,12 +115,12 @@ def _get(path: str, params: dict[str, Any]) -> Any | None:
         )
         resp.raise_for_status()
         return resp.json()
-    except Exception:
+    except Exception as exc:
         log.exception("lucent %s failed (params=%s)", path, params)
-        return None
+        raise ReadFailed(_why(exc)) from exc
 
 
-def _post(path: str, body: dict[str, Any]) -> Any | None:
+def _post(path: str, body: dict[str, Any]) -> Any:
     """POST a body to lucent. Used where the payload is a name or a prompt.
 
     A name on a query string lands verbatim in Zeek's http.log, in uvicorn's
@@ -107,9 +135,9 @@ def _post(path: str, body: dict[str, Any]) -> Any | None:
         )
         resp.raise_for_status()
         return resp.json()
-    except Exception:
+    except Exception as exc:
         log.exception("lucent %s failed", path)
-        return None
+        raise ReadFailed(_why(exc)) from exc
 
 
 #: The blocks ``HIVE_PROMPT_BLOCKS_OFF`` can name.
@@ -168,6 +196,9 @@ def _fetch_soul(mind_id: str, mind_name: str) -> str:
     entity_name = mind_name.capitalize()
     body = _post("/graph/query", {"names": [entity_name], "depth": 1})
     results = (body or {}).get("results") or []
+    if results and results[0].get("error"):
+        # The route answers 200 and puts a refusal about the name in the entry.
+        raise ReadFailed(f"the memory store could not look the soul up: {results[0]['error']}")
     if not results or not results[0].get("found"):
         return ""
     matches = results[0].get("matches") or []
@@ -182,7 +213,9 @@ def _fetch_soul(mind_id: str, mind_name: str) -> str:
 def _fetch_recent_memory(mind_id: str) -> str:
     """Top-20 decay-weighted contextual rows for this mind."""
     rows = _get("/memory/recent-decayed", {"mind_id": mind_id, "limit": 20})
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list):
+        raise ReadFailed("the memory store answered with something that is not a list of memories")
+    if not rows:
         return ""
     parts: list[str] = []
     for row in rows:
@@ -304,11 +337,23 @@ async def compose_prompt_blocks(
         log.info("prompt blocks withheld from %s by HIVE_PROMPT_BLOCKS_OFF: %s",
                  mind_name, ", ".join(sorted(off)))
 
-    soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+    failures: list[str] = []
+    try:
+        soul = "" if "soul" in off else _fetch_soul(mind_id, mind_name)
+    except ReadFailed as exc:
+        soul = ""
+        failures.append(f"your soul (who you are): {exc}")
     if soul:
         blocks.append(soul)
 
-    recent = "" if "recent-memory" in off else _fetch_recent_memory(mind_id)
+    try:
+        recent = "" if "recent-memory" in off else _fetch_recent_memory(mind_id)
+    except ReadFailed as exc:
+        recent = ""
+        failures.append(f"your recent memories: {exc}")
+    if failures:
+        # First in the prompt, and counted before the room the rest has.
+        blocks.insert(0, _failure_notice(failures))
     if recent:
         # Recent memory gives way only once session memory has nothing
         # left to give: it keeps its head, where the strongest rows are.
@@ -343,6 +388,19 @@ async def compose_prompt_blocks(
             size, max_bytes, len(soul.encode("utf-8")),
         )
     return composed
+
+
+def _failure_notice(failures: list[str]) -> str:
+    """What the mind is told when the hive could not read part of what it
+    starts a session with. Plain words, each missing thing named with why."""
+    lines = ["<memory-read-failure>",
+             "This session started without part of what it should have, because "
+             "the hive could not read it:"]
+    lines += [f"- {f}" for f in failures]
+    lines.append("This is a fault, not how things are meant to be. Say so to the "
+                 "user in your first reply so it can be fixed.")
+    lines.append("</memory-read-failure>")
+    return "\n".join(lines)
 
 
 RECENT_MEMORY_TRIMMED = "\n[less relevant recent memory trimmed to fit the model]\n</recent-memory>"

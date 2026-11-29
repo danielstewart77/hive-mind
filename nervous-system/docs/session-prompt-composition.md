@@ -17,9 +17,12 @@ The composer lives at `comms/bootstrap_loader.py::compose_prompt_blocks`.
 session — first session, rotation, or otherwise — and passes the result
 into the spawn payload.
 
-The composer is best-effort: every fetch has a short timeout (5s) and
-swallows exceptions. A missing block degrades the prompt but never
-blocks session spawn.
+The composer is best-effort: every fetch has a short timeout (5s). A read of the soul or
+the recent memories that fails never blocks session spawn, but it is no longer
+silent: a `<memory-read-failure>` block, first in the prompt, names what is
+missing and the real reason, and tells the mind to say so in its first reply.
+When every read works nothing is added. Standing (behaviour) rules are not
+read here at all; the mind's own per-turn hook injects them.
 
 ## The four blocks
 

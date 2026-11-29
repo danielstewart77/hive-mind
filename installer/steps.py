@@ -779,7 +779,16 @@ def mint_credentials(ctx: Ctx):
         done[store] = hive_api.mint(ctx.sh, dsn, image, store, wanted, admin,
                                     role=hive_api.SERVICE,
                                     on_minted=lambda h, s=store: _record_minted(ctx, s, [h]))
+    # The memory store reads the one record of keys, not its own old table:
+    # the gateway is entered there too, with the value it already presents.
+    gateway = {h: v for h, v in wanted_lucent(env, holders).items() if h == compose.COMMS}
+    if gateway:
+        done["record"] = hive_api.record_gateway(ctx.sh, dsn, image, gateway, admin)
     return done
+
+
+def wanted_lucent(env: dict, holders: dict) -> dict[str, str]:
+    return {h: env[compose.token_var("LUCENT", h)] for h in holders["lucent"]}
 
 
 def _register_mind_with_tools(ctx: Ctx, mind: str, key: str) -> None:
