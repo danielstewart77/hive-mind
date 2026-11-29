@@ -117,13 +117,32 @@ def _reason(exc: BaseException, bearer: str = "") -> str:
     return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
 
 
+def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
+    """The answer's bytes, checking the program's total time between reads, so
+    a store that sends a few bytes at a time cannot hold the message for ever."""
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        if budget is not None and budget.left() <= 0:
+            raise Failed("the memory store did not finish answering in time")
+        want = 4096 if limit is None else min(4096, limit - total)
+        if want <= 0:
+            break
+        chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+        if not chunk:
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    return b"".join(parts)
+
+
 def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
                 limit: int | None = None):
     """The decoded JSON answer of one request, or ``Failed`` with the reason."""
     try:
         wait = budget.timeout(timeout) if budget else timeout
         with urllib.request.urlopen(req, timeout=wait) as resp:
-            raw = resp.read(limit) if limit else resp.read()
+            raw = _read_body(resp, budget, limit)
         return json.loads(raw.decode())
     except Failed:
         raise
@@ -268,25 +287,37 @@ def _load_env() -> None:
 
 
 def _read_event() -> dict:
-    try:
-        raw = sys.stdin.read()
-        return json.loads(raw) if raw.strip() else {}
-    except Exception:
-        return {}
+    """The hook event. One that cannot be read is an error, not an empty one."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        raise ValueError("the hook was handed no event at all")
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("the hook event is not a record")
+    return event
 
 
 def _extract_prompt(event: dict) -> str:
-    """Pull the user prompt out of the hook event. Harness shape varies."""
-    for key in ("user_prompt", "prompt", "message"):
-        v = event.get(key)
-        if isinstance(v, str) and v.strip():
-            return v
-    tool_input = event.get("tool_input") or {}
-    if isinstance(tool_input, dict):
-        for key in ("user_prompt", "prompt"):
-            v = tool_input.get(key)
+    """Pull the user prompt out of the hook event. Harness shape varies; a
+    shape with no place a prompt could be is an error, not an empty prompt."""
+    keys = ("userMessage", "user_prompt", "prompt", "message") if False else ("user_prompt", "prompt", "message")
+    seen = False
+    for key in keys:
+        if key in event:
+            seen = True
+            v = event[key]
             if isinstance(v, str) and v.strip():
                 return v
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict):
+        for key in keys[:-1] if False else ("user_prompt", "prompt"):
+            if key in tool_input:
+                seen = True
+                v = tool_input[key]
+                if isinstance(v, str) and v.strip():
+                    return v
+    if not seen:
+        raise ValueError("the hook event has no place a message could be in")
     return ""
 
 
@@ -468,8 +499,8 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
         if not mind_id:
             failures[RULES] = ("this mind has no identity set, so only the rules "
                                "shared by every mind were looked for, not its own")
-    except Failed as exc:
-        failures[RULES] = str(exc)
+    except Exception as exc:
+        failures[RULES] = _reason(exc, bearer)
 
     k = 5
     try:
@@ -477,13 +508,13 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
                              mind_id=mind_id, budget=budget)
         # Hybrid endpoint pre-orders by bucket; preserve that order for clarity.
         memory_bullets = _bullets_debug(memories[:k])
-    except Failed as exc:
-        failures[SEARCH] = str(exc)
+    except Exception as exc:
+        failures[SEARCH] = _reason(exc, bearer)
 
     try:
         persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
-    except Failed as exc:
-        failures[PEOPLE] = str(exc)
+    except Exception as exc:
+        failures[PEOPLE] = _reason(exc, bearer)
 
     blocks = []
     if failures:
@@ -497,9 +528,13 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     return "\n\n".join(blocks)
 
 
-def main() -> None:
-    event = _read_event()
-    injection = format_injection(_extract_prompt(event))
+def _unexpected_notice(exc: BaseException) -> str:
+    return failure_notice({"the per-message program as a whole":
+                           f"it stopped on an unexpected error ({type(exc).__name__}): "
+                           f"{' '.join(str(exc).split())[:_REASON_CAP]}"})
+
+
+def _emit(injection: str) -> None:
     if injection:
         sys.stdout.write(json.dumps({
             "hookSpecificOutput": {
@@ -507,6 +542,18 @@ def main() -> None:
                 "additionalContext": injection,
             }
         }))
+
+
+def main() -> None:
+    """Whatever goes wrong, the message goes through with the fault named in
+    its context; the program never ends on an error nobody sees."""
+    try:
+        injection = format_injection(_extract_prompt(_read_event()))
+    except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
+        if isinstance(exc, SystemExit):
+            raise
+        injection = _unexpected_notice(exc)
+    _emit(injection)
     sys.exit(0)
 
 

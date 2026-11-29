@@ -192,3 +192,264 @@ def test_the_installed_copies_that_differ_from_the_tracked_one_are_named(tmp_pat
     (old / ".codex" / "hooks" / "contextual_retrieval.py").write_text("# an older copy\n")
 
     assert prompt_hooks.drifted(tmp_path) == ["bob/codex"]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes and the once-per-session rules
+# ---------------------------------------------------------------------------
+
+import subprocess
+
+CLAUDE_COPY = COPIES["claude-codex"]
+
+
+def _run_program(args, stdin, env_extra, tmp_path, timeout=30):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MIND_KEY", "LUCENT_BEARER_TOKEN", "MIND_ID", "SESSION")}
+    env.update({"MIND_ROOT": str(tmp_path), "MIND_ID": "m1",
+                "LUCENT_BEARER_TOKEN": KEY,
+                "STANDING_STATE_DIR": str(tmp_path / "state")})
+    env.update(env_extra)
+    return subprocess.run([sys.executable, str(CLAUDE_COPY), *args], input=stdin,
+                          capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def _context(proc):
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"] if proc.stdout else ""
+
+
+def test_a_store_answer_holding_something_that_is_not_a_record_is_named_not_a_crash(
+        hook, monkeypatch):
+    routes = {**WORKING, "/memory/list": (200, {"entries": ["not a record"]})}
+    with _Store(routes) as store:
+        context = _run(hook, monkeypatch, store)
+
+    assert "your behaviour rules" in context and "unexpectedly" in context
+
+
+def test_the_program_run_as_a_whole_names_any_unexpected_error_and_still_exits_cleanly(tmp_path):
+    proc = _run_program([], json.dumps({"prompt": "hi"}),
+                        {"LUCENT_URL": "http://127.0.0.1:9", "MIND_ROOT": "/nonexistent"}, tmp_path)
+    assert "could not be reached" in _context(proc)
+
+    proc = _run_program(["--standing", "x", "2"], json.dumps({"prompt": "hi"}), {}, tmp_path)
+    assert "unexpected error" in _context(proc) and "ValueError" in _context(proc)
+
+
+def test_an_event_in_a_shape_with_no_place_for_a_message_is_named_not_met_with_silence(tmp_path):
+    proc = _run_program([], json.dumps({"something_else": 1}), {}, tmp_path)
+
+    assert "no place a message could be" in _context(proc)
+
+    proc = _run_program([], "not json at all", {}, tmp_path)
+    assert "unexpected error" in _context(proc)
+
+
+def test_a_store_that_drips_its_answer_is_given_up_on_at_the_total_limit(hook, monkeypatch):
+    """The clock is injected and each read of the body advances it: the answer
+    never ends, and the program must stop at the total limit with a notice."""
+    import io
+    now = {"t": 0.0}
+
+    class Dripping(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def read1(self, n=-1):
+            now["t"] += 1.0
+            return b"x"
+
+        def read(self, n=-1):
+            return self.read1(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(hook.urllib.request, "urlopen", lambda req, timeout=None: Dripping())
+    monkeypatch.setenv("LUCENT_URL", "http://x")
+    monkeypatch.setenv("LUCENT_URL_SELF", "http://x")
+    budget = hook.Budget(4, clock=lambda: now["t"])
+
+    context = hook.format_injection("hello there", budget=budget)
+
+    assert "did not finish answering in time" in context
+    assert now["t"] < 20
+
+
+def _settings_limits():
+    # Mind settings are not tracked: in a worktree they are in the main checkout.
+    minds = ROOT / "minds"
+    if not list(minds.glob("*/.claude/settings.json")):
+        main = Path(subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT,
+                                   capture_output=True, text=True).stdout.strip())
+        minds = (ROOT / main).resolve().parent / "minds"
+    out = {"claude": set(), "codex": set()}
+    for f in minds.glob("*/.claude/settings.json"):
+        for group in json.loads(f.read_text()).get("hooks", {}).get("UserPromptSubmit", []):
+            for h in group.get("hooks", []):
+                if "contextual_retrieval" in h.get("command", ""):
+                    out["claude"].add(h.get("timeout"))
+    import re
+    for f in minds.glob("*/.codex/config.toml"):
+        text = f.read_text()
+        for m in re.finditer(r'contextual_retrieval[^\n]*\n(?:timeout = (\d+))?', text):
+            out["codex"].add(int(m.group(1)) if m.group(1) else None)
+    return out
+
+
+def test_the_programs_ceiling_matches_the_limit_the_real_settings_give_it():
+    from minds.harness import dsh_hooks
+    dsh_limit = dict(
+        (script, t) for group in dsh_hooks.EVENTS["UserPromptSubmit"] for script, t in group
+    )["contextual_retrieval.py"]
+    dsh = importlib.util.spec_from_file_location("_d", COPIES["dsh"])
+    sys.path.insert(0, str(COPIES["dsh"].parent))
+    dm = importlib.util.module_from_spec(dsh)
+    dsh.loader.exec_module(dm)
+    assert dm.HARNESS_LIMIT_SECONDS == dsh_limit
+    assert dm.DEADLINE_SECONDS < dsh_limit
+
+    limits = _settings_limits()
+    if not (limits["claude"] or limits["codex"]):
+        pytest.skip("no mind settings in this checkout to compare with")
+    claude = importlib.util.spec_from_file_location("_c", CLAUDE_COPY)
+    cm = importlib.util.module_from_spec(claude)
+    claude.loader.exec_module(cm)
+    for found in (limits["claude"] | limits["codex"]):
+        if found is None:
+            continue  # no limit set: the harness's own, longer, default applies
+        assert cm.HARNESS_LIMIT_SECONDS <= found
+    assert cm.DEADLINE_SECONDS < cm.HARNESS_LIMIT_SECONDS
+
+
+def _rules(n, size=100):
+    return {"entries": [{"content": f"rule {i} " + "x" * size, "mind_id": "m1"}
+                        for i in range(n)]}
+
+
+def _standing(tmp_path, monkeypatch, store, session="abc123", slot=0, slots=2):
+    env = {"LUCENT_URL": store.url, "LUCENT_URL_SELF": store.url}
+    return _context(_run_program(["--standing", str(slot), str(slots)],
+                                 json.dumps({"prompt": "hi", "session_id": session}),
+                                 env, tmp_path))
+
+
+def test_the_rules_are_sent_on_a_sessions_first_message_and_not_on_the_next(tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(3))}) as store:
+        first = _standing(tmp_path, monkeypatch, store)
+        second = _standing(tmp_path, monkeypatch, store)
+        other = _standing(tmp_path, monkeypatch, store, session="another")
+
+    assert "rule 0" in first and "rule 2" in first
+    assert second == ""
+    assert "rule 0" in other
+
+
+def test_rules_changed_during_a_session_go_out_again_on_the_next_message(tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        _standing(tmp_path, monkeypatch, store)
+        store.routes["/memory/list"] = (200, {"entries": _rules(2)["entries"] + [
+            {"content": "a brand new rule", "mind_id": "m1"}]})
+        again = _standing(tmp_path, monkeypatch, store)
+
+    assert "a brand new rule" in again
+
+
+def test_with_no_usable_session_id_the_rules_are_sent_every_message(tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        a = _standing(tmp_path, monkeypatch, store, session="../bad id")
+        b = _standing(tmp_path, monkeypatch, store, session="../bad id")
+
+    assert "rule 0" in a and "rule 0" in b
+
+
+def test_a_rule_set_too_big_for_one_piece_is_split_and_the_last_piece_carries_the_rest(
+        tmp_path, monkeypatch):
+    big = {"entries": [{"content": f"rule {i} " + "x" * 4000, "mind_id": "m1"} for i in range(5)]}
+    with _Store({**WORKING, "/memory/list": (200, big)}) as store:
+        first = _standing(tmp_path, monkeypatch, store, slot=0, slots=2)
+        last = _standing(tmp_path, monkeypatch, store, slot=1, slots=2)
+
+    assert "part 1 of 2" in first and "rule 4" not in first
+    assert "rule 4" in last and len(first) < 10000
+
+
+def test_a_marker_that_cannot_be_written_is_named_and_the_rules_are_still_sent(tmp_path, monkeypatch):
+    blocker = tmp_path / "state"
+    blocker.write_text("a file where the folder should be")
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        context = _standing(tmp_path, monkeypatch, store)
+
+    assert "could not be written" in context and "rule 0" in context
+
+
+def test_a_marker_that_cannot_be_read_is_named_and_the_rules_are_resent(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "abc123.0").mkdir()  # reading a folder as a file fails
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        context = _standing(tmp_path, monkeypatch, store)
+
+    assert "could not be read" in context and "rule 0" in context
+
+
+def test_a_failed_rules_fetch_after_rules_were_delivered_says_they_could_not_be_rechecked(
+        tmp_path, monkeypatch):
+    with _Store({**WORKING, "/memory/list": (200, _rules(2))}) as store:
+        _standing(tmp_path, monkeypatch, store)
+        store.routes["/memory/list"] = (500, {"detail": "down"})
+        context = _standing(tmp_path, monkeypatch, store)
+        fresh = _standing(tmp_path, monkeypatch, store, session="newsession")
+
+    assert "still stand but could not be re-checked" in context
+    assert "could not be re-checked" not in fresh and "your behaviour rules" in fresh
+
+
+def test_the_memory_entry_names_a_failed_search_without_touching_the_rules(tmp_path):
+    with _Store({**WORKING, "/memory/retrieve": (500, {})}) as store:
+        env = {"LUCENT_URL": store.url, "LUCENT_URL_SELF": store.url}
+        context = _context(_run_program(["--memory"], json.dumps({"prompt": "hi"}), env, tmp_path))
+
+    assert "memory search" in context and "your behaviour rules" not in context
+    assert "/memory/list" not in store.seen
+
+
+def test_install_replaces_an_existing_copy_and_keeps_what_it_replaced(tmp_path):
+    from minds.harness import prompt_hooks
+
+    mind = tmp_path / "bob"
+    old = mind / ".claude" / "hooks" / "contextual_retrieval.py"
+    old.parent.mkdir(parents=True)
+    old.write_text("# the copy that was there\n")
+
+    prompt_hooks.install(mind, "claude")
+
+    assert old.read_bytes() == prompt_hooks.SCRIPT.read_bytes()
+    assert (old.parent / "contextual_retrieval.py.before-install").read_text() == \
+        "# the copy that was there\n"
+
+
+def test_the_install_command_changes_nothing_unless_asked_and_says_it_replaces(tmp_path):
+    from minds.harness import prompt_hooks
+
+    old = tmp_path / "bob" / ".claude" / "hooks" / "contextual_retrieval.py"
+    old.parent.mkdir(parents=True)
+    old.write_text("# older\n")
+
+    def run(*extra):
+        return subprocess.run([sys.executable, "-m", "minds.harness.prompt_hooks",
+                               "--minds-dir", str(tmp_path), *extra],
+                              capture_output=True, text=True, cwd=ROOT)
+
+    dry = run()
+    assert dry.returncode == 0, dry.stderr
+    assert old.read_text() == "# older\n"
+    assert "Dry run" in dry.stdout and "replaces" in dry.stdout and "bob claude: would replace" in dry.stdout
+
+    done = run("--install")
+    assert done.returncode == 0, done.stderr
+    assert old.read_bytes() == prompt_hooks.SCRIPT.read_bytes()

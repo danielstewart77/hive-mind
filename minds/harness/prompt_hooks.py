@@ -35,9 +35,15 @@ def target(mind_dir: Path, kind: str) -> Path:
 
 
 def install(mind_dir: Path, kind: str) -> Path:
-    """Write the tracked copy into this mind's folder; the path written."""
+    """Write the tracked copy into this mind's folder; the path written.
+
+    Replaces the mind's existing copy. What it replaces is first kept beside it
+    as ``contextual_retrieval.py.before-install``, so nothing is lost.
+    """
     out = target(mind_dir, kind)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if out.is_file() and _digest(out) != _digest(SCRIPT):
+        shutil.copyfile(out, out.with_name(out.name + ".before-install"))
     shutil.copyfile(SCRIPT, out)
     out.chmod(0o755)
     return out
@@ -55,3 +61,47 @@ def drifted(minds_dir: Path) -> list[str]:
             if copy.is_file() and _digest(copy) != want:
                 found.append(f"{mind.name}/{kind}")
     return found
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The command the operator runs. A dry run unless ``--install`` is given."""
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="prompt_hooks",
+        description="Show, or install, the tracked per-message program for "
+                    "Claude and codex minds. Shows by default; changes nothing "
+                    "unless --install is given. Installing REPLACES a mind's "
+                    "existing copy; the replaced file is kept beside it as "
+                    "contextual_retrieval.py.before-install. It never starts, "
+                    "stops or restarts anything.")
+    ap.add_argument("--minds-dir", type=Path, required=True,
+                    help="the folder holding one folder per mind")
+    ap.add_argument("--install", action="store_true",
+                    help="really replace the copies that differ")
+    args = ap.parse_args(argv)
+    want = _digest(SCRIPT)
+    changed = 0
+    for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
+        for kind in LOCATIONS:
+            if not (mind / LOCATIONS[kind].split("/")[0]).is_dir():
+                continue
+            copy = target(mind, kind)
+            if copy.is_file() and _digest(copy) == want:
+                print(f"{mind.name} {kind}: already the tracked copy")
+                continue
+            changed += 1
+            if args.install:
+                install(mind, kind)
+                print(f"{mind.name} {kind}: installed (any old copy kept as "
+                      f"{copy.name}.before-install)")
+            else:
+                state = "would replace its copy" if copy.is_file() else "would add the copy"
+                print(f"{mind.name} {kind}: {state}")
+    if not args.install:
+        print(f"Dry run: nothing changed. {changed} to do. Installing replaces "
+              "each existing copy (a backup is kept). Run again with --install.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

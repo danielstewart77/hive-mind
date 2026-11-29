@@ -114,13 +114,32 @@ def _reason(exc: BaseException, bearer: str = "") -> str:
     return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
 
 
+def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
+    """The answer's bytes, checking the program's total time between reads, so
+    a store that sends a few bytes at a time cannot hold the message for ever."""
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        if budget is not None and budget.left() <= 0:
+            raise Failed("the memory store did not finish answering in time")
+        want = 4096 if limit is None else min(4096, limit - total)
+        if want <= 0:
+            break
+        chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+        if not chunk:
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    return b"".join(parts)
+
+
 def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
                 limit: int | None = None):
     """The decoded JSON answer of one request, or ``Failed`` with the reason."""
     try:
         wait = budget.timeout(timeout) if budget else timeout
         with urllib.request.urlopen(req, timeout=wait) as resp:
-            raw = resp.read(limit) if limit else resp.read()
+            raw = _read_body(resp, budget, limit)
         return json.loads(raw.decode())
     except Failed:
         raise
@@ -274,25 +293,37 @@ def _load_env() -> None:
 
 
 def _read_event() -> dict:
-    try:
-        raw = sys.stdin.read()
-        return json.loads(raw) if raw.strip() else {}
-    except Exception:
-        return {}
+    """The hook event. One that cannot be read is an error, not an empty one."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        raise ValueError("the hook was handed no event at all")
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("the hook event is not a record")
+    return event
 
 
 def _extract_prompt(event: dict) -> str:
-    """Pull the user prompt out of the hook event. Harness shape varies."""
-    for key in ("userMessage", "user_prompt", "prompt", "message"):
-        v = event.get(key)
-        if isinstance(v, str) and v.strip():
-            return v
-    tool_input = event.get("tool_input") or {}
-    if isinstance(tool_input, dict):
-        for key in ("userMessage", "user_prompt", "prompt"):
-            v = tool_input.get(key)
+    """Pull the user prompt out of the hook event. Harness shape varies; a
+    shape with no place a prompt could be is an error, not an empty prompt."""
+    keys = ("userMessage", "user_prompt", "prompt", "message") if True else ("user_prompt", "prompt", "message")
+    seen = False
+    for key in keys:
+        if key in event:
+            seen = True
+            v = event[key]
             if isinstance(v, str) and v.strip():
                 return v
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict):
+        for key in keys[:-1] if True else ("user_prompt", "prompt"):
+            if key in tool_input:
+                seen = True
+                v = tool_input[key]
+                if isinstance(v, str) and v.strip():
+                    return v
+    if not seen:
+        raise ValueError("the hook event has no place a message could be in")
     return ""
 
 
@@ -407,58 +438,55 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
     return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
 
 
-def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
-    """The blocks this message gets, with a notice first for any fetch that failed.
+#: The harness replaces any one hook's output past 10,000 characters with a
+#: short preview and a file path, so the rules travel in pieces, each under it.
+STANDING_CHUNK_CHARS = 9000
 
-    An honest empty answer (no rules, no relevant memory, nobody named) adds
-    nothing and is not a failure. A fetch that cannot be made, is refused, is
-    slow or sends something unreadable is named, each on its own, and the
-    message still goes through.
-    """
-    if not prompt or not prompt.strip():
-        return ""
 
-    budget = budget or Budget(DEADLINE_SECONDS)
+def _state_dir() -> str:
+    return os.environ.get("STANDING_STATE_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".state", "standing")
+
+
+def _setup() -> tuple[str, str, dict[str, str], str]:
     _load_env()
     lucent_url = os.environ.get("LUCENT_URL", "http://hive-lucent:8424")
     bearer = os.environ.get("LUCENT_BEARER_TOKEN", "")
-    mind_id = os.environ.get("MIND_ID", "")
-    failures: dict[str, str] = {}
+    return lucent_url, bearer, ({"Authorization": f"Bearer {bearer}"} if bearer else {}), \
+        os.environ.get("MIND_ID", "")
 
+
+def _no_key_notice(*whats: str) -> str:
+    why = "this mind has no key to present to the memory store"
+    return failure_notice({w: why for w in whats})
+
+
+def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
+    """The memories most like the message and the people it names, with a
+    notice first for whichever of the two could not be fetched."""
+    if not prompt or not prompt.strip():
+        return ""
+    budget = budget or Budget(DEADLINE_SECONDS)
+    lucent_url, bearer, auth, _ = _setup()
     if not bearer:
-        why = "this mind has no key to present to the memory store"
-        return failure_notice({RULES: why, SEARCH: why, PEOPLE: why})
-    auth = {"Authorization": f"Bearer {bearer}"}
-
-    standing_bullets = memory_bullets = persons_block = ""
-    try:
-        standing_bullets = _bullets(
-            _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget))
-        if not mind_id:
-            failures[RULES] = ("this mind has no identity set, so only the rules "
-                               "shared by every mind were looked for, not its own")
-    except Failed as exc:
-        failures[RULES] = str(exc)
-
+        return _no_key_notice(SEARCH, PEOPLE)
+    failures: dict[str, str] = {}
+    memory_bullets = persons_block = ""
     k = 3
     try:
         memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
                              budget=budget)
         memories.sort(key=lambda m: -(m.get("score") or 0.0))
         memory_bullets = _bullets(memories[:k])
-    except Failed as exc:
-        failures[SEARCH] = str(exc)
-
+    except Exception as exc:  # noqa: BLE001 - named in the notice
+        failures[SEARCH] = _reason(exc, bearer)
     try:
         persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
-    except Failed as exc:
-        failures[PEOPLE] = str(exc)
-
+    except Exception as exc:  # noqa: BLE001
+        failures[PEOPLE] = _reason(exc, bearer)
     blocks = []
     if failures:
         blocks.append(failure_notice(failures))
-    if standing_bullets:
-        blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
     if persons_block:
         blocks.append(persons_block)
     if memory_bullets:
@@ -466,9 +494,136 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     return "\n\n".join(blocks)
 
 
-def main() -> None:
-    event = _read_event()
-    injection = format_injection(_extract_prompt(event))
+def _standing_chunks(rows: list[dict]) -> list[str]:
+    """The rules' bullets packed whole into chunks under the hook limit."""
+    chunks: list[str] = []
+    current = ""
+    for bullet in (_bullets([row]) for row in rows):
+        if not bullet:
+            continue
+        if current and len(current) + 1 + len(bullet) > STANDING_CHUNK_CHARS:
+            chunks.append(current)
+            current = bullet
+        else:
+            current = f"{current}\n{bullet}" if current else bullet
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def format_standing(event: dict, slot: int, slots: int, *,
+                    budget: "Budget | None" = None) -> str:
+    """Piece ``slot`` of ``slots`` of the behaviour rules, once per session.
+
+    The rules stay in the conversation once said, so they are sent on a
+    session's first message and again only when the rule set itself changes,
+    which keeps a rule added mid-session arriving on the next message. With no
+    usable session id they are sent every message. A marker file per session
+    and piece holds a fingerprint of the whole rule set. The last piece carries
+    whatever the earlier ones did not, so a rule set grown past ``slots``
+    pieces overflows there rather than vanishing.
+
+    Nothing here is silent. A marker that cannot be read or written is named
+    in the message's context, and the rules are still sent. A rules fetch that
+    fails says so, and says whether rules were already delivered earlier in the
+    session and so still stand but could not be re-checked.
+    """
+    import hashlib
+    budget = budget or Budget(DEADLINE_SECONDS)
+    lucent_url, bearer, auth, mind_id = _setup()
+    if not bearer:
+        return _no_key_notice(RULES)
+    session_id = str(event.get("session_id") or "")
+    usable = bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id))
+    state = os.path.join(_state_dir(), f"{session_id}.{slot}") if usable else ""
+    notes: dict[str, str] = {}
+    try:
+        rows = _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget)
+    except Exception as exc:  # noqa: BLE001
+        why = _reason(exc, bearer)
+        if state and os.path.exists(state):
+            why += ("; the rules delivered earlier in this session still stand "
+                    "but could not be re-checked on this message")
+        return failure_notice({RULES: why})
+    if not mind_id:
+        notes[RULES] = ("this mind has no identity set, so only the rules shared "
+                        "by every mind were looked for, not its own")
+    chunks = _standing_chunks(rows)
+    body = ""
+    if slot < len(chunks):
+        body = chunks[slot] if slot < slots - 1 else "\n".join(chunks[slot:])
+    digest = hashlib.sha256("\n".join(chunks).encode("utf-8")).hexdigest()
+    if body and state:
+        try:
+            with open(state) as fh:
+                if fh.read().strip() == digest:
+                    body = ""
+        except FileNotFoundError:
+            pass  # the first message of the session: nothing sent yet
+        except OSError as exc:
+            notes["the marker that records the rules were already sent"] = (
+                f"it could not be read ({type(exc).__name__}), so the rules are "
+                "sent again on this message")
+        if body:
+            try:
+                os.makedirs(_state_dir(), exist_ok=True)
+                with open(state, "w") as fh:
+                    fh.write(digest)
+            except OSError as exc:
+                notes["the marker that records the rules were already sent (writing)"] = (
+                    f"it could not be written ({type(exc).__name__}), so the "
+                    "rules will be sent again on every message")
+    blocks = []
+    if notes:
+        blocks.append(failure_notice(notes))
+    if body:
+        part = f" part {slot + 1} of {min(len(chunks), slots)}" if len(chunks) > 1 else ""
+        blocks.append(f"<standing-rules{part}>\n{body}\n</standing-rules>")
+    return "\n\n".join(blocks)
+
+
+def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
+    """Every block in one payload on every message: the shape a mind whose
+    settings still name the program once, with no pieces, asks for.
+
+    An honest empty answer adds nothing and is not a failure. A fetch that
+    cannot be made, is refused, is slow or sends something unreadable is named,
+    each on its own, and the message still goes through.
+    """
+    if not prompt or not prompt.strip():
+        return ""
+    budget = budget or Budget(DEADLINE_SECONDS)
+    lucent_url, bearer, auth, mind_id = _setup()
+    if not bearer:
+        return _no_key_notice(RULES, SEARCH, PEOPLE)
+    notices: list[str] = []
+    standing_bullets = ""
+    try:
+        standing_bullets = _bullets(
+            _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget))
+        if not mind_id:
+            notices.append(failure_notice({RULES: (
+                "this mind has no identity set, so only the rules shared by "
+                "every mind were looked for, not its own")}))
+    except Exception as exc:  # noqa: BLE001
+        notices.append(failure_notice({RULES: _reason(exc, bearer)}))
+    memory = format_memory(prompt, budget=budget)
+    blocks = []
+    if standing_bullets:
+        blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
+    if memory:
+        blocks.append(memory)
+    # Merge notices to a single first notice when there is more than one.
+    return "\n\n".join(notices + blocks)
+
+
+def _unexpected_notice(exc: BaseException) -> str:
+    return failure_notice({"the per-message program as a whole":
+                           f"it stopped on an unexpected error ({type(exc).__name__}): "
+                           f"{' '.join(str(exc).split())[:_REASON_CAP]}"})
+
+
+def _emit(injection: str) -> None:
     if injection:
         sys.stdout.write(json.dumps({
             "hookSpecificOutput": {
@@ -476,6 +631,30 @@ def main() -> None:
                 "additionalContext": injection,
             }
         }))
+
+
+def main() -> None:
+    """Whatever goes wrong, the message goes through with the fault named in
+    its context; the program never ends on an error nobody sees.
+
+    ``--standing SLOT SLOTS`` sends one piece of the rules once per session;
+    ``--memory`` sends the memories and people; no argument sends everything.
+    """
+    try:
+        event = _read_event()
+        args = sys.argv[1:]
+        if args[:1] == ["--standing"]:
+            _extract_prompt(event)
+            injection = format_standing(event, int(args[1]), int(args[2]))
+        elif args[:1] == ["--memory"]:
+            injection = format_memory(_extract_prompt(event))
+        else:
+            injection = format_injection(_extract_prompt(event))
+    except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
+        if isinstance(exc, SystemExit):
+            raise
+        injection = _unexpected_notice(exc)
+    _emit(injection)
     sys.exit(0)
 
 
