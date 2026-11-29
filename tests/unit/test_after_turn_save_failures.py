@@ -489,3 +489,35 @@ def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the
     assert hashlib.sha256(a).hexdigest() == "3ba2d6ed759ede7b2e4150b9e67b5c20494d3513f86fbecf01898c691b93b371", (
         "the notes module changed: update PINNED in hive-edge-minds "
         "tests/test_staged_rotation_save_failures.py and its staged-hooks/shared copy")
+
+
+@pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
+def test_a_soul_entry_that_is_not_a_proper_object_is_never_written_over(tmp_path, entry):
+    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
+    routes = {**WORKING, "/graph/query": (200, {"results": [entry]}),
+              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
+              "/graph/properties/merge": (200, {"ok": True})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
+    assert "/graph/properties/merge" not in server.seen
+
+
+@pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
+def test_the_dsh_program_refuses_a_malformed_person_entry_and_says_so(tmp_path, monkeypatch, entry):
+    spec = importlib.util.spec_from_file_location("_ar3", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    person = {**NO_SAVE, "person": {"present": True, "name": "Dana", "prose": "likes tea",
+                                    "fits_schema": False, "reason": ""}}
+    routes = {**WORKING, "/graph/query": (200, {"results": [entry]}),
+              "/v1/chat/completions": _chat(person), "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        for k, v in _env(tmp_path, server).items():
+            monkeypatch.setenv(k, v)
+        mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert any("who the person is" in n["reason"] for n in notes)

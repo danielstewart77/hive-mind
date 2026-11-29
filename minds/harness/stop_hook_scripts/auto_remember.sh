@@ -131,8 +131,12 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         # runs, and the mind is told on its next message.
         # The store also refuses one name inside a normal answer: an entry that
         # carries an error. That is a refusal, not an empty soul.
-        SOUL_ENTRY_ERROR=0
-        printf '%s' "$SOUL_RESP" | jq -e 'has("error") and (.error != null and .error != false and .error != "")' >/dev/null 2>&1 && SOUL_ENTRY_ERROR=1
+        # The entry must be a non-empty object with no error. A real answer for
+        # a mind with no soul yet still names the entry ("entity", "found":
+        # false, no matches), so an empty object, a string or a list is a
+        # degraded store, not an empty soul.
+        SOUL_ENTRY_ERROR=1
+        printf '%s' "$SOUL_RESP" | jq -e 'type=="object" and length>0 and ((has("error")|not) or .error==null or .error==false or .error=="")' >/dev/null 2>&1 && SOUL_ENTRY_ERROR=0
         if [ $SOUL_READ_EXIT -ne 0 ] || [ $SOUL_PARSE_EXIT -ne 0 ] || [ $SOUL_ENTRY_ERROR -ne 0 ]; then
             printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
                 --argjson ex "$SOUL_READ_EXIT" \
