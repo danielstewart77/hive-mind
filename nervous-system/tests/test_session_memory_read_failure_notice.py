@@ -224,3 +224,37 @@ def test_a_soul_switched_off_by_name_stays_off_when_the_record_later_cannot_be_r
     prompt = asyncio.run(scenario())
 
     assert "your soul" not in prompt
+
+
+def test_a_name_switch_survives_a_gateway_restart_and_follows_a_rename(
+        comms_db, monkeypatch, tmp_path):
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(tmp_path / "names.json"))
+    monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "bob=soul,robert=recent-memory")
+
+    async def compose(record, first_read=None):
+        mgr = await make_manager()
+        try:
+            async def row(_id):
+                if isinstance(record, Exception):
+                    raise record
+                return record
+            mgr._get_mind_row = row
+            return await mgr._compose_soul("some-mind-id", None)
+        finally:
+            await close_manager(mgr)
+
+    asyncio.run(compose({"id": "some-mind-id", "name": "bob"}))
+    # A new gateway process, whose first read of the record fails.
+    after_restart = asyncio.run(compose(OSError("disk gone")))
+    assert "your soul" not in after_restart
+
+    # The mind is renamed; the next good read refreshes what is remembered.
+    asyncio.run(compose({"id": "some-mind-id", "name": "robert"}))
+    renamed = asyncio.run(compose(OSError("disk gone")))
+    assert json.loads((tmp_path / "names.json").read_text()) == {"some-mind-id": "robert"}
+
+
+@pytest.fixture(autouse=True)
+def _names_file_in_a_scratch_place(tmp_path, monkeypatch):
+    """No test writes the live remembered-names file."""
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(tmp_path / "default_names.json"))

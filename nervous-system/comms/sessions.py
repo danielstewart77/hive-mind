@@ -678,7 +678,7 @@ class SessionManager:
 
     def __init__(self):
         # Last name seen per mind, so a read failure does not lose it.
-        self._known_mind_names: dict[str, str] = {}
+        self._known_mind_names: dict[str, str] = self._load_known_mind_names()
         self._procs: dict[str, Any] = {}  # Process (Ada/CLI) or dict (Nagatha/SDK)
         self._mind_ids: dict[str, str] = {}  # session_id -> mind_id
         self._rc_procs: dict[str, asyncio.subprocess.Process] = {}  # RC subprocesses
@@ -4269,7 +4269,7 @@ class SessionManager:
             if not (mind_row or {}).get("name"):
                 unresolved = "this mind's own record names no mind"
             else:
-                self._known_mind_names[mind_id] = mind_row["name"]
+                self._remember_mind_name(mind_id, mind_row["name"])
         except ValueError:
             mind_row, unresolved = None, "this mind has no record in the hive"
         except Exception as exc:
@@ -4291,6 +4291,41 @@ class SessionManager:
                         else harness_is_argv_bound(harness)),
             mind_unresolved=unresolved,
         )
+
+    @staticmethod
+    def _mind_names_file() -> Path:
+        return Path(os.environ.get("HIVE_MIND_NAMES_FILE", "/data/mind_names.json"))
+
+    @classmethod
+    def _load_known_mind_names(cls) -> dict[str, str]:
+        """The last name seen for each mind, kept across a gateway restart so a
+        switch set by name still matches when a mind's record cannot be read at
+        the first start. A file that is absent is a first run; one that cannot
+        be read is logged, never ignored quietly."""
+        path = cls._mind_names_file()
+        try:
+            data = json.loads(path.read_text())
+            return {str(k): str(v) for k, v in data.items()}
+        except FileNotFoundError:
+            return {}
+        except Exception:
+            log.exception("the remembered mind names could not be read from %s", path)
+            return {}
+
+    def _remember_mind_name(self, mind_id: str, name: str) -> None:
+        """Refresh the name on every good read (so a rename is followed) and
+        write it down when it changed."""
+        if self._known_mind_names.get(mind_id) == name:
+            return
+        self._known_mind_names[mind_id] = name
+        path = self._mind_names_file()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._known_mind_names))
+            tmp.replace(path)
+        except Exception:
+            log.exception("the remembered mind names could not be written to %s", path)
 
     async def _had_turns(self, session_id: str) -> bool:
         """Whether this session's ledger holds a turn a mind took.
