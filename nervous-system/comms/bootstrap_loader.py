@@ -296,14 +296,15 @@ async def _fetch_session_memory(*, mind_id: str, client_ref: str | None) -> str:
                     blocks.append(cont_block)
                 return "\n\n".join(blocks)
     except (ValueError, TypeError) as exc:
-        if re.match(r'\s*\{\s*"(carry_forward|continuation)"', raw_body):
-            # Written as the structured summary but cannot be read as one.
-            # Older plain-text summaries are fine; this is a broken one.
+        if re.match(r'\s*\{\s*"', raw_body):
+            # Opens like the structured summary (an object with a named key,
+            # whichever key comes first) but cannot be read as one. Older
+            # plain-text summaries, brackets included, are fine.
             log.error("session_memory body is not readable (mind_id=%s, client_ref=%s)",
                       mind_id, client_ref)
             raise ReadFailed(
-                "it is stored damaged and could not be read as it should be; "
-                "what is left of it follows", partial=raw_body) from exc
+                "it is stored damaged and could not be read as it should be",
+                partial=raw_body) from exc
     return f"<session-memory>\n{raw_body}\n</session-memory>"
 
 
@@ -409,8 +410,12 @@ async def compose_prompt_blocks(
         session_memory = await _fetch_session_memory(mind_id=mind_id, client_ref=client_ref)
     except Exception as exc:
         session_memory = ""
-        _failed(SUMMARY, exc)
         partial_summary = getattr(exc, "partial", "")
+        shown = bool(partial_summary) and "session-memory" not in off
+        _failed(SUMMARY, exc)
+        if shown:
+            # Said only when it is true: not when the history is withheld.
+            failures[-1] += "; what is left of it follows"
     if failures:
         # First in the prompt, and counted before the room the rest has.
         blocks.insert(0, _failure_notice(failures))
@@ -466,8 +471,8 @@ def _failure_notice(failures: list[str]) -> str:
              "the hive could not read it when this session opened:"]
     lines += [f"- {f}" for f in failures]
     lines.append("This concerns only what is loaded once when a session opens; "
-                 "your own memory search on each message is a separate thing and "
-                 "is not affected by this.")
+                 "your own memory search on each message is a separate thing that "
+                 "this notice does not concern.")
     lines.append("This is a fault, not how things are meant to be. Say so to the "
                  "user in your first reply so it can be fixed.")
     lines.append("</memory-read-failure>")

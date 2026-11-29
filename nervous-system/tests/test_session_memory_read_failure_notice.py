@@ -112,3 +112,48 @@ def test_a_failed_lookup_of_the_chat_is_told_to_the_mind_not_carried_on_quietly(
     assert routing["client_ref"] == ""
     assert "the notes handed on from the previous session" in prompt
     assert "could not look up which chat" in prompt
+
+
+def test_damage_is_caught_whichever_key_the_stored_summary_opens_with(comms_db):
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed('{"summary": "half a sum')
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "the notes handed on from the previous session" in prompt and "damaged" in prompt
+
+
+def test_when_the_history_is_withheld_the_notice_does_not_claim_the_rest_follows(
+        comms_db, monkeypatch):
+    monkeypatch.setenv("HIVE_PROMPT_BLOCKS_OFF", "ada=session-memory")
+
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            await _seed('{"carry_forward": "## Summary\\nhalf a rec')
+            return await bl.compose_prompt_blocks(
+                mind_id="ada", mind_name="Ada", client_ref="cr")
+        finally:
+            await close_manager(mgr)
+
+    prompt = asyncio.run(scenario())
+
+    assert "damaged" in prompt
+    assert "follows" not in prompt and "half a rec" not in prompt
+
+
+def test_the_notice_says_it_does_not_concern_the_per_message_search_and_names_no_rules(
+        comms_db):
+    import hive_data
+    asyncio.run(hive_data.close(drain_timeout=1.0))
+    prompt = _compose()
+
+    assert "this notice does not concern" in prompt
+    assert "not affected" not in prompt
+    assert "behaviour rule" not in prompt and "behavior rule" not in prompt
