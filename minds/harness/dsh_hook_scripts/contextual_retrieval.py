@@ -22,7 +22,9 @@ Three unconditional reads from lucent on every user turn:
 All blocks concatenated into a single
 ``hookSpecificOutput.additionalContext`` payload (``systemMessage`` is
 UI-only and never reaches the model).
-Short timeout, unconditional. On any failure, return empty (never block).
+Short timeouts, unconditional, never blocking the message. A fetch that fails is
+named in a notice that comes first, in this same message; nothing else is
+swallowed.
 """
 
 from __future__ import annotations
@@ -38,6 +40,141 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hive_mind_env as hive  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# A fetch that fails is never silent. It is told to the mind, in this same
+# message, in plain words. An honest empty answer is not a failure.
+# ---------------------------------------------------------------------------
+
+#: What the notice calls each of the three fetches.
+RULES = "your behaviour rules"
+SEARCH = "the memory search against the user's message"
+PEOPLE = "the lookup of the people the message names"
+
+#: The most of the store's own words one reason may carry.
+_REASON_CAP = 200
+
+#: The whole program gives up and reports before the harness stops it for being
+#: slow. The harness allows this long; the three fetches could add up to more.
+HARNESS_LIMIT_SECONDS = 15
+DEADLINE_SECONDS = 10
+
+
+class Failed(Exception):
+    """A fetch that did not give an answer; the message is the reason."""
+
+
+class Budget:
+    """What is left of the program's own time, so it reports before it is
+    stopped. Time is injected so a test drives it."""
+
+    def __init__(self, seconds: float, clock=None):
+        import time as _time
+        self._clock = clock or _time.monotonic
+        self._end = self._clock() + seconds
+
+    def left(self) -> float:
+        return self._end - self._clock()
+
+    def timeout(self, wanted: float) -> float:
+        left = self.left()
+        if left <= 0:
+            raise Failed("the program ran out of its own time before it could ask")
+        return min(wanted, left)
+
+
+def _reason(exc: BaseException, bearer: str = "") -> str:
+    """Why a request failed, in words a person can act on. Never a key."""
+    import socket
+    import urllib.error
+    if isinstance(exc, Failed):
+        text = str(exc)
+    elif isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            body = json.loads(exc.read(2000).decode())
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+        except Exception:
+            detail = ""
+        if exc.code in (401, 403):
+            text = f"the memory store refused this mind's key ({exc.code})"
+        else:
+            text = f"the memory store answered with an error ({exc.code})"
+        if detail:
+            text += f": {' '.join(detail.split())}"
+    elif isinstance(exc, (socket.timeout, TimeoutError)) or (
+            isinstance(exc, urllib.error.URLError)
+            and isinstance(exc.reason, (socket.timeout, TimeoutError))):
+        text = "the memory store did not answer in time"
+    elif isinstance(exc, urllib.error.URLError):
+        text = "the memory store could not be reached"
+    elif isinstance(exc, ValueError):
+        text = "the memory store sent an answer that could not be read"
+    else:
+        text = f"the fetch failed unexpectedly ({type(exc).__name__})"
+    if bearer:
+        text = text.replace(bearer, "")
+    return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
+
+
+def _bound_next_read(resp, budget: "Budget | None") -> None:
+    """Make the next wait for bytes last no longer than the time left, so one
+    read cannot outlast the total limit by waiting out its own timeout."""
+    if budget is None:
+        return
+    left = budget.left()
+    if left <= 0:
+        raise Failed("the memory store did not finish answering in time")
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        sock.settimeout(left)
+
+
+def _read_body(resp, budget: "Budget | None", limit: int | None) -> bytes:
+    """The answer's bytes, checking the program's total time between reads, so
+    a store that sends a few bytes at a time cannot hold the message for ever."""
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        if budget is not None and budget.left() <= 0:
+            raise Failed("the memory store did not finish answering in time")
+        want = 4096 if limit is None else min(4096, limit - total)
+        if want <= 0:
+            break
+        _bound_next_read(resp, budget)
+        chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+        if not chunk:
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    return b"".join(parts)
+
+
+def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
+                limit: int | None = None):
+    """The decoded JSON answer of one request, or ``Failed`` with the reason."""
+    try:
+        wait = budget.timeout(timeout) if budget else timeout
+        with urllib.request.urlopen(req, timeout=wait) as resp:
+            raw = _read_body(resp, budget, limit)
+        return json.loads(raw.decode())
+    except Failed:
+        raise
+    except Exception as exc:
+        raise Failed(_reason(exc, bearer)) from exc
+
+
+def failure_notice(failures: dict[str, str]) -> str:
+    """The short plain-words notice that goes first in the message's context."""
+    lines = ["<memory-read-failure>",
+             "On this message the hive could not fetch part of what it adds to "
+             "your context:"]
+    lines += [f"- {what}: {why}" for what, why in failures.items()]
+    lines.append("Nothing is added for those. This is a fault, not how things are "
+                 "meant to be. Say so to the user in your reply so it can be fixed.")
+    lines.append("</memory-read-failure>")
+    return "\n".join(lines)
+
 
 # Capitalized tokens that are common English words / pronouns / sentence-starters,
 # never actual person names worth a KG round-trip.
@@ -118,7 +255,8 @@ def _candidate_names(prompt: str) -> tuple[list[str], int]:
 
 
 def _query_persons(
-    lucent_url: str, auth: dict[str, str], names: list[str]
+    lucent_url: str, auth: dict[str, str], names: list[str],
+    budget: "Budget | None" = None,
 ) -> dict[str, dict]:
     """Resolve every candidate name in one request; keep the lone Persons.
 
@@ -138,17 +276,12 @@ def _query_persons(
     req = urllib.request.Request(
         f"{lucent_url}/graph/query", data=payload, headers=headers, method="POST"
     )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            # Bounded: one name at depth 1 is a few KB, but the route will
-            # traverse as deep as it is asked to, and an unbounded read on a
-            # prompt-gating hook is a frozen pane with nothing on screen.
-            raw = resp.read(_MAX_RESPONSE_BYTES)
-        body = json.loads(raw.decode())
-    except Exception:
-        return {}
-    if not isinstance(body, dict):
-        return {}
+    # Bounded: one name at depth 1 is a few KB, but the route will traverse as
+    # deep as it is asked to, and an unbounded read on a prompt-gating hook is
+    # a frozen pane with nothing on screen.
+    body = _fetch_json(req, 5, budget, limit=_MAX_RESPONSE_BYTES)
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise Failed("the memory store sent an answer that could not be read")
     kept: dict[str, dict] = {}
     for entry in body.get("results") or []:
         if not isinstance(entry, dict) or entry.get("count") != 1:
@@ -168,30 +301,43 @@ def _load_env() -> None:
 
 
 def _read_event() -> dict:
-    try:
-        raw = sys.stdin.read()
-        return json.loads(raw) if raw.strip() else {}
-    except Exception:
-        return {}
+    """The hook event. One that cannot be read is an error, not an empty one."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        raise ValueError("the hook was handed no event at all")
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("the hook event is not a record")
+    return event
 
 
 def _extract_prompt(event: dict) -> str:
-    """Pull the user prompt out of the hook event. Harness shape varies."""
-    for key in ("user_prompt", "prompt", "message"):
-        v = event.get(key)
-        if isinstance(v, str) and v.strip():
-            return v
-    tool_input = event.get("tool_input") or {}
-    if isinstance(tool_input, dict):
-        for key in ("user_prompt", "prompt"):
-            v = tool_input.get(key)
+    """Pull the user prompt out of the hook event. Harness shape varies; a
+    shape with no place a prompt could be is an error, not an empty prompt."""
+    keys = ("user_prompt", "prompt", "message")
+    seen = False
+    for key in keys:
+        if key in event:
+            seen = True
+            v = event[key]
             if isinstance(v, str) and v.strip():
                 return v
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict):
+        for key in ("user_prompt", "prompt"):
+            if key in tool_input:
+                seen = True
+                v = tool_input[key]
+                if isinstance(v, str) and v.strip():
+                    return v
+    if not seen:
+        raise ValueError("the hook event has no place a message could be in")
     return ""
 
 
 def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
-              k: int, min_score: float, mind_id: str) -> list[dict]:
+              k: int, min_score: float, mind_id: str,
+              budget: "Budget | None" = None) -> list[dict]:
     # Over-fetch, then apply the same mind_id keep-set as standing:
     # rows another mind's session wrote are its perspective, not ours.
     payload = json.dumps({
@@ -208,32 +354,24 @@ def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
         headers={**auth, "Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            body = json.loads(resp.read().decode())
-    except Exception:
-        return []
+    body = _fetch_json(req, 3, budget)
     memories = body.get("memories") if isinstance(body, dict) else None
     if not isinstance(memories, list):
-        return []
+        raise Failed("the memory store sent an answer that could not be read")
     keep = {mind_id, "shared"} if mind_id else {"shared"}
     return [m for m in memories if m.get("mind_id") in keep][:k]
 
 
 def _load_standing(lucent_url: str, auth: dict[str, str], *,
-                   mind_id: str) -> list[dict]:
+                   mind_id: str, budget: "Budget | None" = None) -> list[dict]:
     """Pull all standing-tier rows for this mind + the ``shared`` sentinel."""
     params = urllib.parse.urlencode({"tier": "standing", "limit": 100})
     url = f"{lucent_url}/memory/list?{params}"
     req = urllib.request.Request(url, headers=auth, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            body = json.loads(resp.read().decode())
-    except Exception:
-        return []
+    body = _fetch_json(req, 2, budget)
     entries = body.get("entries") if isinstance(body, dict) else None
     if not isinstance(entries, list):
-        return []
+        raise Failed("the memory store sent an answer that could not be read")
     keep = {mind_id, "shared"} if mind_id else {"shared"}
     return [e for e in entries if e.get("mind_id") in keep]
 
@@ -303,7 +441,8 @@ def _format_person(match: dict) -> str:
     )
 
 
-def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str) -> str:
+def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
+                         budget: "Budget | None" = None) -> str:
     """Render one entry per person the prompt named, each person once.
 
     Dedupe is by node name: a turn naming someone by both first and last name
@@ -318,7 +457,7 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str) -> 
     candidates, dropped = _candidate_names(prompt)
     if not candidates:
         return ""
-    resolved = _query_persons(lucent_url, auth, candidates)
+    resolved = _query_persons(lucent_url, auth, candidates, budget)
     seen_nodes: set[str] = set()
     rendered: list[str] = []
     for name in candidates:
@@ -340,30 +479,60 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str) -> 
     return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
 
 
-def format_injection(prompt: str) -> str:
-    """Return ``<standing-rules>`` + ``<relevant-memory>`` blocks, or '' when nothing applies."""
+def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
+    """The blocks this message gets, with a notice first for any fetch that failed.
+
+    An honest empty answer (no rules, no relevant memory, nobody named) adds
+    nothing and is not a failure. A fetch that cannot be made, is refused, is
+    slow or sends something unreadable is named, each on its own, and the
+    message still goes through.
+    """
     if not prompt or not prompt.strip():
         return ""
 
+    budget = budget or Budget(DEADLINE_SECONDS)
     _load_env()
     lucent_url, bearer = hive.lucent()
-    if not lucent_url:
-        return ""
-    auth = {"Authorization": f"Bearer {bearer}"} if bearer else {}
     mind_id = os.environ.get("MIND_ID", "")
+    failures: dict[str, str] = {}
 
-    standing = _load_standing(lucent_url, auth, mind_id=mind_id)
-    standing_bullets = _bullets(standing)
+    if not lucent_url:
+        why = "this mind has no address for the memory store set"
+        failures = {RULES: why, SEARCH: why, PEOPLE: why}
+        return failure_notice(failures)
+    if not bearer:
+        why = "this mind has no key to present to the memory store"
+        failures = {RULES: why, SEARCH: why, PEOPLE: why}
+        return failure_notice(failures)
+    auth = {"Authorization": f"Bearer {bearer}"}
+
+    standing_bullets = memory_bullets = persons_block = ""
+    try:
+        standing_bullets = _bullets(
+            _load_standing(lucent_url, auth, mind_id=mind_id, budget=budget))
+        if not mind_id:
+            failures[RULES] = ("this mind has no identity set, so only the rules "
+                               "shared by every mind were looked for, not its own")
+    except Exception as exc:
+        failures[RULES] = _reason(exc, bearer)
 
     k = 5
-    memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
-                         mind_id=mind_id)
-    # Hybrid endpoint pre-orders by bucket; preserve that order for clarity.
-    memory_bullets = _bullets_debug(memories[:k])
+    try:
+        memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
+                             mind_id=mind_id, budget=budget)
+        # Hybrid endpoint pre-orders by bucket; preserve that order for clarity.
+        memory_bullets = _bullets_debug(memories[:k])
+    except Exception as exc:
+        failures[SEARCH] = _reason(exc, bearer)
 
-    persons_block = _known_persons_block(lucent_url, auth, prompt)
+    try:
+        persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
+    except Exception as exc:
+        failures[PEOPLE] = _reason(exc, bearer)
 
     blocks = []
+    if failures:
+        blocks.append(failure_notice(failures))
     if standing_bullets:
         blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
     if persons_block:
@@ -373,9 +542,19 @@ def format_injection(prompt: str) -> str:
     return "\n\n".join(blocks)
 
 
-def main() -> None:
-    event = _read_event()
-    injection = format_injection(_extract_prompt(event))
+def _unexpected_notice(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+    for name in ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN",
+                 "HIVE_TOOLS_TOKEN"):
+        secret = os.environ.get(name, "")
+        if secret:
+            text = text.replace(secret, "")
+    text = text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
+    return failure_notice({"the per-message program as a whole":
+                           f"it stopped on an unexpected error ({text})"})
+
+
+def _emit(injection: str) -> None:
     if injection:
         sys.stdout.write(json.dumps({
             "hookSpecificOutput": {
@@ -383,6 +562,18 @@ def main() -> None:
                 "additionalContext": injection,
             }
         }))
+
+
+def main() -> None:
+    """Whatever goes wrong, the message goes through with the fault named in
+    its context; the program never ends on an error nobody sees."""
+    try:
+        injection = format_injection(_extract_prompt(_read_event()))
+    except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
+        if isinstance(exc, SystemExit):
+            raise
+        injection = _unexpected_notice(exc)
+    _emit(injection)
     sys.exit(0)
 
 
