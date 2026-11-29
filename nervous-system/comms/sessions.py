@@ -1291,11 +1291,16 @@ class SessionManager:
         # Graph is authoritative; MIND.md soul_seed is one-time bootstrap only
         soul_file = None
 
+        # A new conversation remembers the mind's name too, and carries the
+        # notice when the remembered names cannot be kept.
+        if mind_row.get("name"):
+            self._remember_mind_name(mind_id, mind_row["name"])
         system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
             mind_id=mind_id,
             mind_name=mind_name,
             client_ref=client_ref,
             argv_bound=harness_is_argv_bound(harness),
+            extra_failures=self._names_file_failures(),
         )
 
         await self._spawn(
@@ -4293,14 +4298,17 @@ class SessionManager:
             argv_bound=(True if harness is None
                         else harness_is_argv_bound(harness)),
             mind_unresolved=unresolved,
-            extra_failures=([("the remembered name for this mind", self._names_file_problem)]
-                            if self._names_file_problem else []),
+            extra_failures=self._names_file_failures(),
         )
 
     _NAMES_PROBLEM = ("the hive's saved record of this mind's name %s, so a soul "
                       "switched off by mind name cannot be relied on after a gateway "
                       "restart; if one was set for this mind, its soul may show "
                       "when it should not")
+
+    def _names_file_failures(self) -> list[tuple[str, str]]:
+        return ([("the remembered name for this mind", self._names_file_problem)]
+                if self._names_file_problem else [])
 
     @staticmethod
     def _mind_names_file() -> Path:

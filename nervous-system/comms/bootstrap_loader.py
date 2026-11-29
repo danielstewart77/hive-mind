@@ -400,8 +400,7 @@ async def compose_prompt_blocks(
             log.exception("reading %s failed", what)
             failures.append(f"{what}: the read failed unexpectedly ({type(exc).__name__})")
 
-    for what, why in extra_failures or []:
-        failures.append(f"{what}: {why}")
+    upkeep = [f"{what}: {why}" for what, why in extra_failures or []]
 
     try:
         if mind_unresolved and "soul" not in off:
@@ -436,9 +435,9 @@ async def compose_prompt_blocks(
         if shown:
             # Said only when it is true: not when the history is withheld.
             failures[-1] += "; what is left of it follows"
-    if failures or missing:
+    if failures or missing or upkeep:
         # First in the prompt, and counted before the room the rest has.
-        blocks.insert(0, _failure_notice(failures, missing))
+        blocks.insert(0, _failure_notice(failures, missing, upkeep))
     if partial_summary and "session-memory" not in off:
         session_memory = f"<session-memory>\n{partial_summary}\n</session-memory>"
     if recent:
@@ -483,7 +482,8 @@ NEWEST_MEMORIES = "the newest memories loaded when this session opened"
 SUMMARY = "the notes handed on from the previous session"
 
 
-def _failure_notice(failures: list[str], missing: list[str] = ()) -> str:
+def _failure_notice(failures: list[str], missing: list[str] = (),
+                    upkeep: list[str] = ()) -> str:
     """What the mind is told when part of what it starts a session with is not
     there. Plain words; a read that failed and a thing that is simply not
     recorded are told differently, each named with why."""
@@ -495,6 +495,10 @@ def _failure_notice(failures: list[str], missing: list[str] = ()) -> str:
     if missing:
         lines.append("The hive read what it should have and found this missing:")
         lines += [f"- {f}" for f in missing]
+    if upkeep:
+        lines.append("The hive could not keep something it needs for this mind "
+                     "in working order:")
+        lines += [f"- {f}" for f in upkeep]
     lines.append("This concerns only what is loaded once when a session opens; "
                  "your own memory search on each message is a separate thing that "
                  "this notice does not concern.")

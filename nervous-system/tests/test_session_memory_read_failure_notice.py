@@ -268,6 +268,7 @@ def test_a_mind_is_told_when_its_remembered_name_cannot_be_saved(comms_db, monke
     prompt = _compose_with_record({"id": "some-mind-id", "name": "bob"})
 
     assert "could not be saved" in prompt and "cannot be relied on" in prompt
+    assert "could not keep something it needs for this mind in working order" in prompt
 
 
 def test_the_notice_about_the_remembered_name_goes_once_saving_works_again(
@@ -303,3 +304,55 @@ def test_a_names_file_that_cannot_be_read_at_start_is_told_to_the_mind(
     prompt = _compose_with_record(OSError("disk gone"))
 
     assert "could not be read (JSONDecodeError)" in prompt
+
+
+def _new_conversation(monkeypatch, names_file):
+    """A brand new conversation through the real create path; the opening text
+    the real composer produced is returned (the composer is wrapped, not faked)."""
+    from unittest.mock import patch
+    from comms import bootstrap_loader
+    real = bootstrap_loader.compose_prompt_blocks
+    seen: list[str] = []
+
+    async def spy(**kw):
+        out = await real(**kw)
+        seen.append(out)
+        return out
+
+    async def scenario() -> str:
+        mgr = await make_manager()
+        try:
+            async def fake_spawn(session_id, model, **kw):
+                mgr._procs[session_id] = {"_mind_url": "http://mind.test:8420"}
+            mgr._spawn = fake_spawn
+            await register_mind("ada", model="opus", harness="",
+                                gateway_url="http://mind.test:8420")
+            with patch("comms.bootstrap_loader.compose_prompt_blocks", spy):
+                await mgr.create_session(surface="telegram", surface_id="1",
+                                         client_ref="1", model="opus", mind_id="ada")
+            return seen[-1]
+        finally:
+            await close_manager(mgr)
+    return asyncio.run(scenario())
+
+
+def test_a_brand_new_conversation_remembers_the_mind_name(comms_db, monkeypatch, tmp_path):
+    names = tmp_path / "names.json"
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(names))
+
+    _new_conversation(monkeypatch, names)
+
+    assert "ada" in [v.lower() for v in json.loads(names.read_text()).values()]
+
+
+def test_a_brand_new_conversation_carries_the_notice_when_the_name_cannot_be_kept(
+        comms_db, monkeypatch, tmp_path):
+    blocker = tmp_path / "a_file"
+    blocker.write_text("x")
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(blocker / "names.json"))
+
+    opening = _new_conversation(monkeypatch, blocker)
+
+    assert "could not be saved" in opening
+    assert "could not keep something it needs for this mind in working order" in opening
+    assert "could not read it when this session opened:\n- the remembered" not in opening
