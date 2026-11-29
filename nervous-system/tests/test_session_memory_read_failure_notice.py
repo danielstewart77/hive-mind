@@ -258,3 +258,48 @@ def test_a_name_switch_survives_a_gateway_restart_and_follows_a_rename(
 def _names_file_in_a_scratch_place(tmp_path, monkeypatch):
     """No test writes the live remembered-names file."""
     monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(tmp_path / "default_names.json"))
+
+
+def test_a_mind_is_told_when_its_remembered_name_cannot_be_saved(comms_db, monkeypatch, tmp_path):
+    blocker = tmp_path / "a_file"
+    blocker.write_text("x")
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(blocker / "names.json"))
+
+    prompt = _compose_with_record({"id": "some-mind-id", "name": "bob"})
+
+    assert "could not be saved" in prompt and "cannot be relied on" in prompt
+
+
+def test_the_notice_about_the_remembered_name_goes_once_saving_works_again(
+        comms_db, monkeypatch, tmp_path):
+    names = tmp_path / "names.json"
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(names))
+
+    async def scenario():
+        mgr = await make_manager()
+        try:
+            async def row(_id):
+                return {"id": "some-mind-id", "name": "bob"}
+            mgr._get_mind_row = row
+            names.mkdir()                      # saving fails: it is a folder
+            bad = await mgr._compose_soul("some-mind-id", None)
+            names.rmdir()
+            good = await mgr._compose_soul("some-mind-id", None)
+            return bad, good
+        finally:
+            await close_manager(mgr)
+    bad, good = asyncio.run(scenario())
+
+    assert "could not be saved" in bad
+    assert "remembered name" not in good
+
+
+def test_a_names_file_that_cannot_be_read_at_start_is_told_to_the_mind(
+        comms_db, monkeypatch, tmp_path):
+    names = tmp_path / "names.json"
+    names.write_text("{ not json")
+    monkeypatch.setenv("HIVE_MIND_NAMES_FILE", str(names))
+
+    prompt = _compose_with_record(OSError("disk gone"))
+
+    assert "could not be read (JSONDecodeError)" in prompt

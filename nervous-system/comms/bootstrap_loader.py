@@ -348,6 +348,7 @@ async def compose_prompt_blocks(
     max_bytes: int | None = None,
     argv_bound: bool = True,
     mind_unresolved: str = "",
+    extra_failures: "list[tuple[str, str]] | None" = None,
 ) -> str:
     """Build the full system-prompt content for a new session.
 
@@ -398,6 +399,9 @@ async def compose_prompt_blocks(
         else:
             log.exception("reading %s failed", what)
             failures.append(f"{what}: the read failed unexpectedly ({type(exc).__name__})")
+
+    for what, why in extra_failures or []:
+        failures.append(f"{what}: {why}")
 
     try:
         if mind_unresolved and "soul" not in off:

@@ -678,6 +678,9 @@ class SessionManager:
 
     def __init__(self):
         # Last name seen per mind, so a read failure does not lose it.
+        #: What is wrong with the remembered-names file, in words, until a save
+        #: works again; told to every mind whose session opens meanwhile.
+        self._names_file_problem: str = ""
         self._known_mind_names: dict[str, str] = self._load_known_mind_names()
         self._procs: dict[str, Any] = {}  # Process (Ada/CLI) or dict (Nagatha/SDK)
         self._mind_ids: dict[str, str] = {}  # session_id -> mind_id
@@ -4290,32 +4293,40 @@ class SessionManager:
             argv_bound=(True if harness is None
                         else harness_is_argv_bound(harness)),
             mind_unresolved=unresolved,
+            extra_failures=([("the remembered name for this mind", self._names_file_problem)]
+                            if self._names_file_problem else []),
         )
+
+    _NAMES_PROBLEM = ("the hive's saved record of this mind's name %s, so a soul "
+                      "switched off by mind name cannot be relied on after a gateway "
+                      "restart; if one was set for this mind, its soul may show "
+                      "when it should not")
 
     @staticmethod
     def _mind_names_file() -> Path:
         return Path(os.environ.get("HIVE_MIND_NAMES_FILE", "/data/mind_names.json"))
 
-    @classmethod
-    def _load_known_mind_names(cls) -> dict[str, str]:
+    def _load_known_mind_names(self) -> dict[str, str]:
         """The last name seen for each mind, kept across a gateway restart so a
         switch set by name still matches when a mind's record cannot be read at
         the first start. A file that is absent is a first run; one that cannot
         be read is logged, never ignored quietly."""
-        path = cls._mind_names_file()
+        path = self._mind_names_file()
         try:
             data = json.loads(path.read_text())
             return {str(k): str(v) for k, v in data.items()}
         except FileNotFoundError:
             return {}
-        except Exception:
+        except Exception as exc:
             log.exception("the remembered mind names could not be read from %s", path)
+            self._names_file_problem = self._NAMES_PROBLEM % (
+                f"could not be read ({type(exc).__name__})")
             return {}
 
     def _remember_mind_name(self, mind_id: str, name: str) -> None:
         """Refresh the name on every good read (so a rename is followed) and
         write it down when it changed."""
-        if self._known_mind_names.get(mind_id) == name:
+        if self._known_mind_names.get(mind_id) == name and not self._names_file_problem:
             return
         self._known_mind_names[mind_id] = name
         path = self._mind_names_file()
@@ -4324,8 +4335,11 @@ class SessionManager:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self._known_mind_names))
             tmp.replace(path)
-        except Exception:
+            self._names_file_problem = ""
+        except Exception as exc:
             log.exception("the remembered mind names could not be written to %s", path)
+            self._names_file_problem = self._NAMES_PROBLEM % (
+                f"could not be saved ({type(exc).__name__})")
 
     async def _had_turns(self, session_id: str) -> bool:
         """Whether this session's ledger holds a turn a mind took.
