@@ -233,9 +233,11 @@ async def _fetch_session_memory(*, mind_id: str, client_ref: str | None) -> str:
         return ""
     try:
         row = await core.latest_session_memory(mind_id=mind_id, client_ref=client_ref)
-    except Exception:
+    except Exception as exc:
         log.exception("session_memory read failed (mind_id=%s, client_ref=%s)", mind_id, client_ref)
-        return ""
+        raise ReadFailed(
+            "the hive's database could not be read for the summary of the "
+            f"conversation before this one ({type(exc).__name__})") from exc
     if not row or not row["body"]:
         return ""
     raw_body = row["body"]
@@ -261,8 +263,15 @@ async def _fetch_session_memory(*, mind_id: str, client_ref: str | None) -> str:
                 if cont_block:
                     blocks.append(cont_block)
                 return "\n\n".join(blocks)
-    except (ValueError, TypeError):
-        pass
+    except (ValueError, TypeError) as exc:
+        if raw_body.lstrip().startswith(("{", "[")):
+            # Stored as a structured summary but cannot be read as one. Older
+            # plain-text summaries are fine; this is a broken one.
+            log.error("session_memory body is not readable (mind_id=%s, client_ref=%s)",
+                      mind_id, client_ref)
+            raise ReadFailed(
+                "the summary of the conversation before this one is stored "
+                "damaged and could not be read") from exc
     return f"<session-memory>\n{raw_body}\n</session-memory>"
 
 
@@ -351,6 +360,11 @@ async def compose_prompt_blocks(
     except ReadFailed as exc:
         recent = ""
         failures.append(f"your recent memories: {exc}")
+    try:
+        session_memory = await _fetch_session_memory(mind_id=mind_id, client_ref=client_ref)
+    except ReadFailed as exc:
+        session_memory = ""
+        failures.append(f"the summary of the conversation before this one: {exc}")
     if failures:
         # First in the prompt, and counted before the room the rest has.
         blocks.insert(0, _failure_notice(failures))
@@ -362,7 +376,6 @@ async def compose_prompt_blocks(
     if recent:
         blocks.append(recent)
 
-    session_memory = await _fetch_session_memory(mind_id=mind_id, client_ref=client_ref)
     if session_memory and "session-memory" in off:
         # The carry-forward is history and is what the switch withholds. A
         # turn the user sent and nobody answered is not: it still arrives.
