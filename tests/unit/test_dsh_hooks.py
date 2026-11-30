@@ -120,7 +120,8 @@ def test_second_run_rewrites_scripts_and_merges_only_managed_rotation_hooks(tmp_
     home = tmp_path / "probe/.dsh"
     custom = {"custom": {"keep": True}, "hooks": {
         "Stop": [{"hooks": [{"type": "command", "command": "custom-stop"}]}],
-        "UserPromptSubmit": [],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command":
+            "python3 /usr/src/app/minds/probe/.dsh/hooks/contextual_retrieval.py"}]}],
     }}
     (home / "hooks.json").write_text(json.dumps(custom) + "\n")
     (home / "hooks/rotation_check.py").write_text("stale\n")
