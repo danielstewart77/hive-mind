@@ -593,3 +593,32 @@ def test_a_held_conversation_that_came_back_without_its_log_fails(
     (check,) = [c for c in out["checks"]
                 if c["check"] == "a held conversation resumed from its log"]
     assert check["ok"] is False
+
+
+# --- the recreate door asks the gateway with the chief's own key (story 938) ----------
+
+def test_the_door_reads_the_chiefs_key_from_its_key_file_not_the_old_value_in_the_environment(
+        sr, tmp_path, monkeypatch):
+    keyfile = tmp_path / "key"
+    keyfile.write_text("the-chiefs-own-key-value\n")
+    monkeypatch.setenv("MIND_KEY_FILE", str(keyfile))
+    monkeypatch.setenv("COMMS_URL", "http://gateway.test")
+    monkeypatch.setenv("COMMS_BEARER_TOKEN", "the-old-refused-value")
+    monkeypatch.delenv("MIND_KEY", raising=False)
+    monkeypatch.setattr(sr, "REPO", Path(__file__).resolve().parents[2])
+
+    request, _ = sr._gateway_request("/minds/x/wake-state")
+
+    assert request.get_header("Authorization") == "Bearer the-chiefs-own-key-value"
+
+
+def test_a_container_with_no_key_file_still_uses_what_it_was_started_with(sr, monkeypatch):
+    monkeypatch.delenv("MIND_KEY_FILE", raising=False)
+    monkeypatch.delenv("MIND_KEY", raising=False)
+    monkeypatch.setenv("COMMS_URL", "http://gateway.test")
+    monkeypatch.setenv("COMMS_BEARER_TOKEN", "started-with-this")
+    monkeypatch.setattr(sr, "REPO", Path(__file__).resolve().parents[2])
+
+    request, _ = sr._gateway_request("/minds/x/wake-state")
+
+    assert request.get_header("Authorization") == "Bearer started-with-this"

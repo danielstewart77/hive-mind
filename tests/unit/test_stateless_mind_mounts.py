@@ -107,7 +107,7 @@ def test_a_mind_with_the_operator_role_is_never_listed_and_the_role_is_read_from
         tmp_path, capsys):
     root = _install(tmp_path)
     _fragment(root, "ada", [f"{root}:/usr/src/app:rw", *_own(root, "ada")],
-              environment=[f"COMMS_ADMIN_BEARER_TOKEN={ADMIN}"])
+              environment=["SOME_API_KEY=a-credential-an-operator-may-hold"])
     _fragment(root, "bea", [f"{root}:/usr/src/app:rw", *_own(root, "bea")])
 
     code, report = _check(root, "--operators", "id-ada", capsys=capsys)
@@ -286,3 +286,41 @@ def test_an_override_file_that_only_adds_a_mount_to_a_minds_service_is_checked(t
     assert code == 1
     assert report["checked"] == ["ada"]
     assert report["findings"] and report["findings"][0]["mind"] == "ada"
+
+
+# --- no administrator credential in any container file (story 938) ------------------
+
+def test_a_mind_handed_the_administrator_credential_is_named_even_with_the_operator_role(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", _own(root, "ada"), environment=[f"COMMS_ADMIN_BEARER_TOKEN={ADMIN}"])
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert code == 1 and report["operators"] == ["ada"]
+    assert [f["entry"] for f in report["findings"]] == ["COMMS_ADMIN_BEARER_TOKEN"]
+    assert "administrator credential" in report["findings"][0]["reasons"][0]
+    assert ADMIN not in json.dumps(report)
+
+
+def test_drop_admin_removes_only_the_administrator_line_and_the_file_still_parses(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = _fragment(root, "ada", _own(root, "ada"),
+                     environment=["COMMS_ADMIN_BEARER_TOKEN=${COMMS_ADMIN_BEARER_TOKEN}", "KEEP=1"])
+    _fragment(root, "bea", _own(root, "bea"))
+    before = path.read_text()
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root)])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before          # a dry run writes nothing
+    assert dry["changes"][0]["removed"] == ["COMMS_ADMIN_BEARER_TOKEN"]
+
+    mind_mounts.main(["drop-admin", "--root", str(root), "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())["services"]["ada"]["environment"]
+    assert after == [e for e in yaml.safe_load(before)["services"]["ada"]["environment"]
+                     if not e.startswith("COMMS_ADMIN_BEARER_TOKEN")]
+    assert "KEEP=1" in after
+
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+    assert not any(f["entry"] == "COMMS_ADMIN_BEARER_TOKEN" for f in report["findings"])

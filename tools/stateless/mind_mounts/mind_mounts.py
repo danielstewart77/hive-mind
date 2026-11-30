@@ -69,6 +69,12 @@ import yaml
 PENDING_ENV: dict[str, str] = {}
 #: Environment names that look like credentials and are not.
 ALLOWED_ENV = {"MIND_KEY_FILE", "KEY_RING", "PYTHON_KEYRING_BACKEND"}
+#: The gateway's administrator credential, under every name it has been given.
+#: It opens every person's conversations and mints anyone's credentials: no mind
+#: holds it, the operator role or not (story 938). A mind registers itself with
+#: its own key and every call it makes uses it.
+ADMIN_ENV = ("COMMS_ADMIN_BEARER_TOKEN", "COMMS_ADMIN_TOKEN", "HIVEMIND_ADMIN_TOKEN",
+             "GATEWAY_ADMIN_TOKEN", "ADMIN_BEARER_TOKEN")
 _CREDENTIAL_NAME = re.compile(
     r"TOKEN|SECRET|PASSWORD|PASSWD|BEARER|CREDENTIAL|DATABASE_URL|DATABASE_URI|DSN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|_PAT$|_KEY$|^KEY$")
 #: Names that carry the word but name a setting, not a secret.
@@ -463,10 +469,11 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
         for key, service, raw in _mind_services(path, known):
             name = _mind_name(service, env, key)
             ident = _mind_id(service, env, root, name)
-            if ident in operator_set or name in operator_set:
+            is_operator = ident in operator_set or name in operator_set
+            if is_operator:
                 skipped.append(name)
-                continue
-            checked.append(name)
+            else:
+                checked.append(name)
 
             def add(into: list, kind: str, entry: str, reason: str) -> None:
                 # One finding per line of the file; its reasons are listed on it.
@@ -478,6 +485,13 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 into.append({"mind": name, "file": str(path), "line": _line_of(raw, entry),
                              "entry": entry, "kind": kind, "reasons": [reason]})
 
+            for var, text, has_value in _environment(service):
+                if var in ADMIN_ENV and has_value:
+                    add(findings, "environment", text,
+                        "is handed the gateway's administrator credential: no mind holds it, "
+                        "the operator role or not (value not shown)")
+            if is_operator:
+                continue
             volumes = _volumes(service)
             # What hides a place in the container: a tmpfs on it, or /dev/null
             # mounted over it.
@@ -508,6 +522,8 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     continue
                 if var in PENDING_ENV:
                     add(pending, "environment", text, PENDING_ENV[var])
+                elif var in ADMIN_ENV:
+                    continue      # named above, for every mind
                 elif _CREDENTIAL_NAME.search(var.upper()):
                     add(findings, "environment", text,
                         "is handed a credential that is not its one key file (value not shown)")
@@ -515,6 +531,37 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
         raise Stop(f"found no mind container file to check under {root}: wrong --root?")
     return {"ok": not findings, "root": str(root), "checked": sorted(set(checked)),
             "operators": sorted(set(skipped)), "findings": findings, "pending": pending}
+
+
+def drop_admin(root: Path, compose_files: list[Path], write: bool = False) -> dict[str, Any]:
+    """Remove the administrator credential's line from every mind's container
+    file (a dry run unless `write`). Only those lines go, nothing else changes,
+    and a result that no longer parses is never written. The value is never read
+    or printed."""
+    minds_dir = root / "minds"
+    known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
+             if minds_dir.is_dir() else set())
+    changes: list[dict] = []
+    for path in compose_files:
+        if not _mind_services(path, known):
+            continue
+        out, removed = [], []
+        for line in path.read_text().splitlines(keepends=True):
+            entry = line.strip()
+            if entry.startswith("-") and entry[1:].strip().partition("=")[0] in ADMIN_ENV:
+                removed.append(entry[1:].strip().partition("=")[0])
+                continue
+            out.append(line)
+        if removed:
+            text = "".join(out)
+            try:
+                yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise Stop(f"removing the line from {path} would leave it unreadable: {exc}") from exc
+            if write:
+                path.write_text(text)
+            changes.append({"file": str(path), "removed": removed, "written": write})
+    return {"ok": True, "changes": changes}
 
 
 def _default_compose(root: Path) -> list[Path]:
@@ -538,6 +585,11 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--key-root")
     c.add_argument("--secret", action="append", default=[])
     c.add_argument("--operators")
+    d = sub.add_parser("drop-admin", help="remove the gateway administrator credential from "
+                       "every mind's container file (a dry run unless --write)")
+    d.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
+    d.add_argument("--compose", action="append", default=[])
+    d.add_argument("--write", action="store_true", help="really edit the files")
     c.add_argument("--strict-pending", action="store_true",
                    help="also fail on what `pending` lists")
     c.add_argument("--map", action="append", default=[], metavar="HOST=LOCAL",
@@ -548,6 +600,16 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "drop-admin":
+        try:
+            root = Path(os.path.realpath(args.root))
+            files = [Path(f) for f in args.compose] or _default_compose(root)
+            report = drop_admin(root, files, args.write)
+        except Stop as exc:
+            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
     try:
         root = Path(os.path.realpath(args.root))
         files = [Path(f) for f in args.compose] or _default_compose(root)
