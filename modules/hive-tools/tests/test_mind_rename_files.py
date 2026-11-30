@@ -285,3 +285,26 @@ def test_the_renamed_mind_is_validated_and_started_from_a_file_that_names_no_app
         assert 'hivemind' in document['networks']
     assert any(c[1:4] == ['compose', '-p', 'hivemind'] for c in compose_calls)
     assert mind_rename.load(project, 'op-b')['stage'] == 'running'
+
+
+def test_a_key_folder_that_cannot_be_moved_back_is_reported_and_the_original_mind_still_runs(
+        project, monkeypatch):
+    from tools import mind_rename
+    state = _engine(project, monkeypatch, up_fails=True)
+    operation = _authorized(project)
+    real = mind_rename._move_key_folder
+    calls = []
+
+    def move_that_fails_back(root, old, new):
+        calls.append((old, new))
+        if len(calls) > 1:
+            raise PermissionError('Operation not permitted')
+        return real(root, old, new)
+    monkeypatch.setattr(mind_rename, '_move_key_folder', move_that_fails_back)
+
+    with pytest.raises(ValueError, match="key folder"):
+        mind_rename.transition(project, operation)
+
+    assert state['original_running'] is True
+    saved = mind_rename.load(project, 'op-b')
+    assert saved['stage'] == 'recovering' and 'key folder' in ' '.join(saved['problems'])

@@ -306,10 +306,7 @@ def rollback_files(root, operation):
         attempt(relative, lambda r=relative, b=backup: restore_file(r, b))
     attempt('the install\'s settings file', lambda: _patch_environment(root, new, old))
     attempt('the stack file', lambda: _patch_stack(root, new, old))
-    try:
-        _move_key_folder(root, new, old)
-    except (OSError, ValueError):
-        pass
+    attempt('the mind\'s key folder', lambda: _move_key_folder(root, new, old))
     if problems:
         raise ValueError('; '.join(problems))
 
