@@ -154,6 +154,71 @@ def _session_start_warning(minds_dir: Path) -> str:
             ". Add the session-start entry below to their settings.")
 
 
+def _snake(event: str) -> str:
+    import re
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+
+
+def codex_untrusted(minds_dir: Path) -> list[str]:
+    """Codex hook entries with no trust record, as ``<mind>: <event> <group>.<n>``.
+
+    Codex keeps, in ``config.toml`` under ``hooks.state``, a ``trusted_hash`` for
+    each hook entry, keyed ``<config path>:<event>:<group>:<index>``. An entry
+    with no record, such as one just added, may be skipped by codex without a
+    word. This reads the file as TOML and names every entry that has no record.
+    It cannot say whether a record's hash still matches an edited entry: the hash
+    is codex's own and is not computed here. A settings file that cannot be read
+    is named too. Read-only."""
+    import tomllib
+    found: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        path = mind / ".codex" / "config.toml"
+        if not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text())
+        except Exception as exc:  # noqa: BLE001 - named, not swallowed
+            found.append(f"{mind.name}: settings could not be read ({type(exc).__name__})")
+            continue
+        hooks = data.get("hooks") or {}
+        state = hooks.get("state") or {}
+        recorded = set()
+        for key in state:
+            parts = str(key).rsplit(":", 3)
+            if len(parts) == 4 and parts[0].endswith("config.toml"):
+                recorded.add((parts[1], parts[2], parts[3]))
+        for event, groups in hooks.items():
+            if event == "state" or not isinstance(groups, list):
+                continue
+            for g, group in enumerate(groups):
+                for n, _ in enumerate((group or {}).get("hooks") or []):
+                    if (_snake(event), str(g), str(n)) not in recorded:
+                        found.append(f"{mind.name}: {event} {g}.{n}")
+    return found
+
+
+def _codex_warning(minds_dir: Path) -> str:
+    bad = codex_untrusted(minds_dir)
+    if not bad:
+        return ""
+    return ("WARNING: these codex hook entries have no trust record, so codex may "
+            "skip them without saying so: " + "; ".join(bad) +
+            ". After editing a codex mind's hook entries, start that mind once and "
+            "approve them in codex, then run this again.")
+
+
+CODEX_NOTES = """\
+Settings each codex mind needs (in <mind>/.codex/config.toml, with hooks = true
+under [features]; the same three pieces and the session-start entry as Claude,
+written as tables):
+  [[hooks.UserPromptSubmit.hooks]]  command = "bash <mind>/.codex/hooks/contextual_retrieval.sh --standing 0 2"
+  ... --standing 1 2, then --memory
+  [[hooks.SessionStart.hooks]]      command = "bash <mind>/.codex/hooks/contextual_retrieval.sh --session-start"
+Codex keeps a trust record (trusted_hash) for each hook entry under hooks.state.
+Replacing a program file does not change an entry; editing or adding an entry
+does, and the entry may then be skipped silently until codex trusts it again.
+This command lists entries that have no record; it cannot recompute the hashes."""
+
 SETTINGS_NOTES = """\
 Settings each Claude mind needs (the operator edits them; this command does not):
   UserPromptSubmit, one entry per piece of the rules, then the memory entry:
@@ -207,6 +272,10 @@ def main(argv: list[str] | None = None) -> int:
     warning = _session_start_warning(args.minds_dir)
     if warning:
         print(warning)
+    codex_warning = _codex_warning(args.minds_dir)
+    if codex_warning:
+        print(codex_warning)
+    print(CODEX_NOTES)
     if not args.install:
         print(SETTINGS_NOTES)
         print(f"Dry run: nothing changed. {changed} to do. Installing replaces "
