@@ -67,7 +67,7 @@ DEFAULT_CONTAINER_MINDS_DIR = "/usr/src/app/minds"
 #: A UserPromptSubmit hook holds the prompt, so each has a bound.
 EVENTS = {
     "Stop": [[("auto_remember.py", None), ("rotation_check.py", None)]],
-    "UserPromptSubmit": [[("contextual_retrieval.py", 15)], [("rotation_fire.py", 15)]],
+    "UserPromptSubmit": [[("contextual_retrieval.py", 200)], [("rotation_fire.py", 15)]],
 }
 
 

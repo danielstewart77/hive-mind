@@ -159,7 +159,9 @@ Settings each Claude mind needs (the operator edits them; this command does not)
   UserPromptSubmit, one entry per piece of the rules, then the memory entry:
     bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 0 2
     bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 1 2
-    bash <mind>/.claude/hooks/contextual_retrieval.sh --memory
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --memory   (timeout 200: a long
+      message is searched in pieces and is given a few seconds for each; a lower
+      timeout stops the program before it has searched all of it)
   SessionStart, so rules lost when the conversation is compacted or cleared go
   out again on the next message (the program reads the event's source field;
   its exact shape is assumed from Claude Code's own program text and is not

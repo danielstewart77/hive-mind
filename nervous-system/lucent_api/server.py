@@ -11,6 +11,7 @@ Run: python -m lucent_api.server
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 from typing import AsyncIterator
@@ -47,10 +48,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # row it would have claimed is still readable by a service, and a
         # lucent that refuses to start takes every mind's memory with it.
         log.exception("lucent.owner.backfill: the pass did not complete")
+    # The embedding model is kept loaded: after a quiet spell its first answer took
+    # 4 to 20 seconds, longer than any caller waits. A warm-up that fails is
+    # logged as an error and shown on /health; it never stops the service.
+    from lucent_api import lucent_memory
+    warm = asyncio.create_task(lucent_memory.keep_embedding_warm())
     try:
         yield
     finally:
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
         await lucent.close_store()
+
+
+def _embedding_status() -> str:
+    from lucent_api import lucent_memory
+    state = lucent_memory.warm_state
+    if state["ok"] is None:
+        return "not yet checked"
+    return "answering" if state["ok"] else f"not answering: {state['error']}"
 
 
 def create_app() -> FastAPI:
@@ -95,7 +111,8 @@ def create_app() -> FastAPI:
         live = await lucent.store_is_live()
         return JSONResponse(
             {"status": "ok" if live else "degraded", "service": "lucent-api",
-             "store": "answering" if live else "not answering"},
+             "store": "answering" if live else "not answering",
+             "embedding": _embedding_status()},
             status_code=200 if live else 503)
 
     from lucent_api.routers.graph import router as graph_router
