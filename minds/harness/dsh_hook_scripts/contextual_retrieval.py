@@ -65,7 +65,30 @@ SEARCH_SECONDS = 6
 
 
 class Failed(Exception):
-    """A fetch that did not give an answer; the message is the reason."""
+    """A fetch that did not give an answer; the message is the reason. `kind` says
+    which sort it was, so the program can tell a slow store from a store that is
+    not there from a store that said no: "timeout", "unreachable", "refused" or
+    "error"."""
+
+    def __init__(self, message: str = "", kind: str = "error"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _kind(exc: BaseException) -> str:
+    import socket
+    import urllib.error
+    if isinstance(exc, Failed):
+        return exc.kind
+    if isinstance(exc, urllib.error.HTTPError):
+        return "refused"
+    if isinstance(exc, (socket.timeout, TimeoutError)) or (
+            isinstance(exc, urllib.error.URLError)
+            and isinstance(exc.reason, (socket.timeout, TimeoutError))):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        return "unreachable"
+    return "error"
 
 
 class Budget:
@@ -83,7 +106,7 @@ class Budget:
     def timeout(self, wanted: float) -> float:
         left = self.left()
         if left <= 0:
-            raise Failed("the program ran out of its own time before it could ask")
+            raise Failed("the program ran out of its own time before it could ask", "timeout")
         return min(wanted, left)
 
 
@@ -165,7 +188,7 @@ def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
     except Failed:
         raise
     except Exception as exc:
-        raise Failed(_reason(exc, bearer)) from exc
+        raise Failed(_reason(exc, bearer), _kind(exc)) from exc
 
 
 def failure_notice(failures: dict[str, str]) -> str:
@@ -339,6 +362,70 @@ def _extract_prompt(event: dict) -> str:
     return ""
 
 
+#: When the first try has not answered after this share of the time left, a
+#: second is sent alongside it and the first keeps waiting: after a quiet spell
+#: the shared embedding model is slow to wake (measured 3.8 to 20 seconds), a
+#: request that waits on it may still answer, and one made once it is awake
+#: answers in a fraction of a second. Whichever answers first is used.
+_SECOND_TRY_AFTER = 0.5
+
+_COLD_START = ("After a quiet spell its embedding model is slow to wake, so this is most "
+               "likely a cold start and the next message should be fast")
+
+
+def _search_with_one_retry(req, budget: "Budget | None"):
+    """The search's answer. A try that cannot connect is made once more at once; a
+    try that is still waiting when half the time is gone gets a second alongside
+    it, and the first answer wins. A store that answered with an error (a refused
+    key, a refused query) is not asked again. When it still fails, the reason says
+    which kind of failure it was, so the mind can tell the user what happened."""
+    import queue
+    import threading
+    answers: "queue.Queue" = queue.Queue()
+
+    def attempt(wait: float) -> None:
+        try:
+            answers.put((_fetch_json(req, wait, budget), None))
+        except Failed as exc:
+            answers.put((None, exc))
+
+    def left() -> float:
+        return budget.left() if budget is not None else SEARCH_SECONDS
+
+    def start() -> None:
+        threading.Thread(target=attempt, args=(min(SEARCH_SECONDS, left()),),
+                         daemon=True).start()
+
+    start()
+    started, finished, failures = 1, 0, []
+    hedge_at = min(SEARCH_SECONDS, left()) * _SECOND_TRY_AFTER
+    while finished < started:
+        wait = hedge_at if started == 1 else max(0.05, left() + 0.5)
+        try:
+            body, failure = answers.get(timeout=wait)
+        except queue.Empty:
+            if started == 1 and left() > 0.3:
+                start()
+                started += 1
+                continue
+            break
+        finished += 1
+        if failure is None:
+            return body
+        failures.append(failure)
+        if failure.kind not in ("timeout", "unreachable"):
+            raise failure
+        if started == 1 and left() > 0.3:
+            start()
+            started += 1
+    if any(f.kind == "timeout" for f in failures) or not failures:
+        raise Failed("the memory store did not answer in time, on two tries. "
+                     + _COLD_START + "; if it keeps happening the store itself is "
+                     "not working", "timeout")
+    raise Failed("the memory store could not be reached, on two tries: it is down, "
+                 "or this mind has the wrong address for it", "unreachable")
+
+
 def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
               k: int, min_score: float, mind_id: str,
               budget: "Budget | None" = None) -> list[dict]:
@@ -358,7 +445,7 @@ def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
         headers={**auth, "Content-Type": "application/json"},
         method="POST",
     )
-    body = _fetch_json(req, SEARCH_SECONDS, budget)
+    body = _search_with_one_retry(req, budget)
     memories = body.get("memories") if isinstance(body, dict) else None
     if not isinstance(memories, list):
         raise Failed("the memory store sent an answer that could not be read")
@@ -483,28 +570,30 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
     return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
 
 
-#: The memory store refuses a search query over 65,536 bytes. A message longer
-#: than this is searched on its beginning and its end, which keep the question
-#: and what it is about; the middle, usually pasted material, is left out. The
-#: mind is told, in the same message, that the search was on a cut.
+#: The memory store refuses a search query over 65,536 bytes, and the time it
+#: takes to turn a message into a vector grows with its length (measured on 29
+#: November 2026: 0.7 seconds at 8,000 bytes, 2.7 at 60,000). A message longer
+#: than MAX_SEARCH_BYTES is searched on its last SEARCH_TAIL_BYTES, which is what
+#: a person means by a long message with the question at the end; the earlier
+#: part, usually pasted material, is left out. The mind is told, in the same
+#: message, that the search was on a cut.
 MAX_SEARCH_BYTES = 60000
-_KEEP_EACH_END = 20000
+SEARCH_TAIL_BYTES = 8000
 
 
 def _search_query(prompt: str) -> tuple[str, str]:
     """``(query, notice)``: the message itself and no notice when it fits, else
-    its first and last stretches and a plain-words notice saying so."""
+    its last stretch and a plain-words notice saying so."""
     raw = prompt.encode("utf-8")
     if len(raw) <= MAX_SEARCH_BYTES:
         return prompt, ""
-    head = raw[:_KEEP_EACH_END].decode("utf-8", errors="ignore")
-    tail = raw[-_KEEP_EACH_END:].decode("utf-8", errors="ignore")
+    tail = raw[-SEARCH_TAIL_BYTES:].decode("utf-8", errors="ignore")
     notice = ("<memory-search-cut>\n"
               f"This message is {len(raw):,} bytes, more than the memory store accepts "
-              "as a search. The memories shown were searched for on only its beginning "
-              "and its end; the middle was not searched. Say so to the user if it "
-              "matters.\n</memory-search-cut>")
-    return head + "\n...\n" + tail, notice
+              "as a search. The memories shown were searched for on only its last "
+              f"{SEARCH_TAIL_BYTES:,} bytes; everything before that was not searched. "
+              "Say so to the user if it matters.\n</memory-search-cut>")
+    return tail, notice
 
 
 def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:

@@ -69,16 +69,16 @@ def _run(name, tmp_path, prompt):
 
 
 @pytest.mark.parametrize("name", sorted(COPIES))
-def test_a_message_over_the_limit_is_searched_shortened_and_the_mind_is_told(name, tmp_path):
+def test_a_message_over_the_limit_is_searched_on_its_last_part_and_the_mind_is_told(name, tmp_path):
     prompt = "START question about tea. " + ("é" * 44000) + " END of the message"
     assert len(prompt.encode()) > LIMIT
 
     context, seen = _run(name, tmp_path, prompt)
 
     assert len(seen) == 1 and len(seen[0].encode()) <= LIMIT
-    assert seen[0].startswith("START") and seen[0].endswith("END of the message")
+    assert seen[0].endswith("END of the message") and not seen[0].startswith("START")
     assert "likes tea" in context
-    assert "memory-search-cut" in context and "middle was not searched" in context
+    assert "memory-search-cut" in context and "everything before that was not searched" in context
     assert "memory-read-failure" not in context
 
 

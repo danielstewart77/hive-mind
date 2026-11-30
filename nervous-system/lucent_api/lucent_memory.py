@@ -113,6 +113,47 @@ async def _embedding_for(text: str) -> list[float]:
     return _to_column(await asyncio.to_thread(_embed, text))
 
 
+#: What the last warm-up found, for `/health` and the log: `ok` is None before the
+#: first one, then True or False; `error` is the reason in words when it failed.
+warm_state: dict[str, Any] = {"ok": None, "error": "", "at": None}
+
+#: Text the warm-up embeds: short, and nothing of anyone's.
+_WARM_TEXT = "keeping the embedding model loaded"
+
+#: Seconds between warm-ups. The embedding model is unloaded by its server after
+#: a quiet spell (measured on 29 November 2026: the first search after a quiet
+#: spell took 4 to 20 seconds, the next 0.04), so one cheap embedding call more
+#: often than that keeps it loaded. 0 turns it off.
+WARM_SECONDS_DEFAULT = 120
+
+
+async def warm_embedding() -> bool:
+    """One cheap embedding call, to keep the model loaded. Never raises: the result
+    is in `warm_state` and, when it failed, in the log as an error with the reason.
+    Returns whether it worked."""
+    try:
+        await _embedding_for(_WARM_TEXT)
+    except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
+        reason = f"{type(exc).__name__}: {exc}"[:300]
+        warm_state.update(ok=False, error=reason, at=time.time())
+        logger.error("lucent.embedding.warm: the embedding model did not answer (%s); "
+                     "a search after a quiet spell will be slow or fail", reason)
+        return False
+    warm_state.update(ok=True, error="", at=time.time())
+    return True
+
+
+async def keep_embedding_warm(seconds: float | None = None) -> None:
+    """Warm the embedding model now and every `seconds`, until cancelled."""
+    if seconds is None:
+        seconds = float(os.environ.get("LUCENT_EMBEDDING_WARM_SECONDS", WARM_SECONDS_DEFAULT))
+    if seconds <= 0:
+        return
+    while True:
+        await warm_embedding()
+        await asyncio.sleep(seconds)
+
+
 def _to_column(vector: list[float]) -> list[float]:
     """The model's vector at the column's width: zero-padded when narrower
     (dot products and norms, so cosine similarity, are unchanged), refused
