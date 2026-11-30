@@ -449,7 +449,7 @@ def test_a_session_id_that_is_not_plain_letters_digits_hyphen_underscore_cannot_
         tmp_path):
     save_notes = _save_note_module()
     forged = "../../escaped"
-    assert save_notes.conversation_key({"HIVE_SESSION_ID": forged, "MIND_ID": "m1"}) == "install"
+    assert save_notes.conversation_key({"HIVE_SESSION_ID": forged, "MIND_ID": "m1"}) is None
     assert save_notes.conversation_key({"HIVE_SESSION_ID": "ok-id_1"}) == "ok-id_1"
 
     env = {**os.environ, "HIVE_SESSION_ID": forged, "MIND_ID": "m1",
@@ -461,7 +461,7 @@ def test_a_session_id_that_is_not_plain_letters_digits_hyphen_underscore_cannot_
 
     assert not (tmp_path / "escaped").exists()
     assert not list(tmp_path.glob("**/escaped*"))
-    assert list((tmp_path / "log" / "save-notes").glob("install.*.json"))
+    assert not (tmp_path / "log" / "save-notes").exists()
 
 
 def test_a_run_started_by_a_rotation_does_not_reach_the_store_at_all(tmp_path):
@@ -470,11 +470,26 @@ def test_a_run_started_by_a_rotation_does_not_reach_the_store_at_all(tmp_path):
     assert server.seen == []
 
 
-def test_a_mind_with_no_identity_and_no_session_id_still_gets_the_no_identity_note(tmp_path):
+def test_a_mind_with_no_identity_still_gets_the_no_identity_note_in_its_own_conversation(tmp_path):
     with _Server({**WORKING}) as server:
-        _run_shell(tmp_path, server, wait_for_note=False, MIND_ID="", HIVE_SESSION_ID="")
-    shared = list((tmp_path / "log" / "save-notes").glob("install.*.json"))
-    assert shared and "no identity" in json.loads(shared[0].read_text())["reason"]
+        _run_shell(tmp_path, server, MIND_ID="")
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "no identity" in notes[0]["reason"]
+
+
+def test_a_run_without_the_gateways_conversation_id_neither_writes_nor_clears_notes(tmp_path):
+    """A person's own interactive session has no HIVE_SESSION_ID."""
+    save_notes = _save_note_module()
+    folder = tmp_path / "log" / "save-notes"
+    save_notes.write_note(folder, "conv1", "a memory about the system", "down")
+    assert save_notes.collect(folder, "conv1", "s-1")        # shown to a mind's message
+
+    routes = {**WORKING, "/ollama/structured": (500, {})}    # a failing save as well
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, HIVE_SESSION_ID="")
+    assert [p.name.split(".")[0] for p in _notes(tmp_path)] == ["conv1"]    # kept, none added
+    assert not list(folder.glob("install.*"))
+
 
 
 def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the_pinned_one():
@@ -486,7 +501,7 @@ def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the
     a = (HARNESS / "prompt_hook_scripts" / "save_notes.py").read_bytes()
     b = (HARNESS / "dsh_hook_scripts" / "save_notes.py").read_bytes()
     assert a == b
-    assert hashlib.sha256(a).hexdigest() == "3ba2d6ed759ede7b2e4150b9e67b5c20494d3513f86fbecf01898c691b93b371", (
+    assert hashlib.sha256(a).hexdigest() == "edb577b72e47366f24ba9df9df1d9bcfc8e3c23994040ef5305792a6fb7b8e3d", (
         "the notes module changed: update PINNED in hive-edge-minds "
         "tests/test_staged_rotation_save_failures.py and its staged-hooks/shared copy")
 
