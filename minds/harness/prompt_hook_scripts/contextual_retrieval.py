@@ -56,6 +56,14 @@ _REASON_CAP = 200
 HARNESS_LIMIT_SECONDS = 5
 DEADLINE_SECONDS = 4
 
+#: How long the memory search may take, within the program's own time. The
+#: search needs the message turned into a vector by the hive's shared embedding
+#: service, which answers one request at a time: measured on 29 November 2026,
+#: a message after a quiet spell took 3.8 seconds and the same search once warm
+#: 0.03. The old two-second limit reported those cold answers as failures. The
+#: limit is now what is left of the program's own four seconds, never more.
+SEARCH_SECONDS = DEADLINE_SECONDS
+
 
 class Failed(Exception):
     """A fetch that did not give an answer; the message is the reason."""
@@ -356,7 +364,7 @@ def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
         headers={**auth, "Content-Type": "application/json"},
         method="POST",
     )
-    body = _fetch_json(req, 2, budget)
+    body = _fetch_json(req, SEARCH_SECONDS, budget)
     memories = body.get("memories") if isinstance(body, dict) else None
     if not isinstance(memories, list):
         raise Failed("the memory store sent an answer that could not be read")

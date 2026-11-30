@@ -59,6 +59,10 @@ _REASON_CAP = 200
 HARNESS_LIMIT_SECONDS = 15
 DEADLINE_SECONDS = 10
 
+#: How long the memory search may take, within the program's own time. See the
+#: same constant in the Claude and codex copy for the measurements behind it.
+SEARCH_SECONDS = 6
+
 
 class Failed(Exception):
     """A fetch that did not give an answer; the message is the reason."""
@@ -354,7 +358,7 @@ def _retrieve(lucent_url: str, auth: dict[str, str], *, query: str,
         headers={**auth, "Content-Type": "application/json"},
         method="POST",
     )
-    body = _fetch_json(req, 3, budget)
+    body = _fetch_json(req, SEARCH_SECONDS, budget)
     memories = body.get("memories") if isinstance(body, dict) else None
     if not isinstance(memories, list):
         raise Failed("the memory store sent an answer that could not be read")
