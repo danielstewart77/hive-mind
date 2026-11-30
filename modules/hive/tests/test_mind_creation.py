@@ -869,3 +869,12 @@ def test_the_container_a_new_mind_is_made_with_passes_the_mounts_check_with_no_s
 
     assert not [f for f in report["findings"] if "session_token" in json.dumps(f)], report["findings"]
     assert code == 0 and report["findings"] == [], report["findings"]
+
+
+def test_a_mind_made_in_the_console_has_the_tools_source_hidden_from_its_first_start(client):
+    response = _create(client)
+
+    assert response.status_code == 200, response.json()
+    compose = yaml.safe_load(
+        (client.minds_dir / "atlas" / "container" / "compose.yaml").read_text())
+    assert "/usr/src/app/modules/hive-tools:size=1k,mode=0" in compose["services"]["atlas"]["tmpfs"]

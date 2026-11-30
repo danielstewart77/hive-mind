@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import auth
 import configuration_data
+import mind_mounts as mind_mounts_module
 import main as main_mod
 import accounts
 
@@ -160,9 +161,12 @@ def test_saving_writes_the_chosen_folders_and_leaves_every_other_line_intact(cli
         "${HOST_DEV_DIR}/hive_mind/minds:/mnt/dev/minds:rw",
     ]
     after = client.fragment.read_text().splitlines()
-    # Every line that was not a project mount survives, comments included.
+    # Every line that was not a project mount survives, comments included. The
+    # only addition is the entry that hides the tools' source (story 891).
     assert [line for line in before if "HOST_DEV_DIR" not in line] == [
-        line for line in after if "HOST_DEV_DIR" not in line
+        line for line in after
+        if "HOST_DEV_DIR" not in line and "modules/hive-tools" not in line
+        and line.strip() != "tmpfs:"
     ]
     assert "      # The project folders the operator granted." in after
 
@@ -535,3 +539,91 @@ def test_a_container_whose_compose_file_this_console_cannot_reach_shows_no_contr
     assert body["editable"] is False
     assert body["deployment"] == "container"
     assert "not defined by a compose file" in body["detail"]
+
+
+# --- the tools' source is never in a mind (story 891) ---------------------------
+
+TOOLS_MASK = "/mnt/dev/hive_mind/modules/hive-tools:size=1k,mode=0"
+
+
+def _checkout_inside_dev(monkeypatch):
+    """Where the hive-mind checkout is, as the host names it: inside Dev."""
+    monkeypatch.setenv("HIVE_MIND_PROJECT_PATH", "/host/Dev/hive_mind")
+
+
+def _tmpfs(client):
+    document = yaml.safe_load(client.fragment.read_text())
+    return document["services"]["atlas"].get("tmpfs") or []
+
+
+def test_giving_a_mind_the_dev_folder_hides_the_tools_source_inside_it(client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+
+    response = _save(client, [{"root": "dev", "path": "", "writable": True}])
+
+    assert response.status_code == 200, response.json()
+    assert TOOLS_MASK in _tmpfs(client)
+    assert "${HOST_DEV_DIR}:/mnt/dev:rw" in _volumes(client)
+
+
+def test_giving_a_mind_the_hive_mind_checkout_hides_the_tools_source_inside_it(client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+
+    response = _save(client, [{"root": "dev", "path": "hive_mind", "writable": True}])
+
+    assert response.status_code == 200, response.json()
+    assert "/mnt/dev/hive_mind/modules/hive-tools:size=1k,mode=0" in _tmpfs(client)
+
+
+@pytest.mark.parametrize("path", ["hive_mind/modules/hive-tools", "hive_mind/modules/hive-tools/docs"])
+def test_a_folder_that_is_the_tools_source_or_inside_it_cannot_be_given_to_a_mind(client, monkeypatch, path):
+    _checkout_inside_dev(monkeypatch)
+    folder = client.dev / path
+    folder.mkdir(parents=True, exist_ok=True)
+    before = client.fragment.read_text()
+
+    response = _save(client, [{"root": "dev", "path": path, "writable": False}])
+
+    assert response.status_code == 400, response.json()
+    assert "Hive Tools source" in response.json()["detail"]
+    assert client.fragment.read_text() == before
+
+
+def test_a_folder_beside_the_tools_source_is_not_masked(client):
+    (client.dev / "hive_mind" / "modules" / "hive-data").mkdir(parents=True)
+
+    response = _save(client, [{"root": "dev", "path": "hive_mind/modules/hive-data", "writable": True}])
+
+    assert response.status_code == 200, response.json()
+    # Only the checkout the fragment already mounts at /usr/src/app is masked;
+    # the folder granted under /mnt/dev needs no mask of its own.
+    assert [e for e in _tmpfs(client) if "hive-tools" in e] == [
+        "/usr/src/app/modules/hive-tools:size=1k,mode=0"]
+
+
+def test_the_hiding_entry_is_written_once_and_removed_when_the_folder_is_taken_away(client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+    rows = [{"root": "dev", "path": "", "writable": True}]
+    assert _save(client, rows).status_code == 200
+    assert _save(client, rows).status_code == 200
+
+    assert _tmpfs(client).count(TOOLS_MASK) == 1
+
+    assert _save(client, []).status_code == 200
+    assert TOOLS_MASK not in _tmpfs(client)
+
+
+def test_a_mind_whose_dev_root_is_not_set_is_refused_rather_than_left_unhidden(client, monkeypatch, tmp_path):
+    env = tmp_path / "hive_mind.env"
+    env.write_text("LUCENT_BEARER_TOKEN=x\n")
+    monkeypatch.delenv("HOST_DEV_DIR", raising=False)
+    monkeypatch.setattr(mind_mounts_module, "compose_variables", lambda path: None)
+    monkeypatch.setattr(mind_mounts_module, "_host_value", lambda var, env_file: "")
+
+    response = _save(client, [{"root": "dev", "path": "", "writable": True}])
+
+    assert response.status_code == 400, response.json()
+    assert "cannot tell where the tools' source sits" in response.json()["detail"]
