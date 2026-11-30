@@ -90,6 +90,8 @@ def test_a_search_that_times_out_on_a_cold_start_is_tried_once_more_and_answered
     assert "likes tea" in context
     assert "memory-read-failure" not in context
     assert len(server.calls) == 2
+    # The second try is made only after the first has failed, not alongside it.
+    assert server.calls[1] - server.calls[0] >= 1.5
 
 
 @pytest.mark.parametrize("name", sorted(COPIES))

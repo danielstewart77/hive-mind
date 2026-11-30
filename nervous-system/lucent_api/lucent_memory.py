@@ -45,6 +45,7 @@ are not comparable, padded or not. Nothing here calls Ollama directly.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -83,6 +84,25 @@ DECAY_HALF_LIFE_DAYS = 14  # half-life for the recency decay score
 _MEMORIES = qualified("memories")
 
 
+#: The most the embedding model reads of one text, in tokens. It reads the first
+#: 8,191 and ignores the rest without saying so, so a text that used them all may
+#: have been cut. (Measured on 29 November 2026: dense text such as digits and
+#: symbols takes about 1.2 bytes a token, so under 10,000 bytes can be a full read.)
+EMBEDDING_TOKEN_LIMIT = int(os.environ.get("LUCENT_EMBEDDING_TOKEN_LIMIT", "8191"))
+
+
+class TextTooLongToSearch(ValueError):
+    """The embedding model read all it can of a text, so the rest was not read.
+    A search is refused with this rather than answered on part of the text; the
+    caller sends the text in smaller pieces."""
+
+
+#: Set by a search so that a full read is refused. A store (saving a memory) is
+#: left as it was: it is not a search and the caller there has no smaller piece.
+_refuse_full_read: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "lucent_refuse_full_read", default=False)
+
+
 def _embed(text: str) -> list[float]:
     """The embedding for a text, through the proxy. Synchronous on purpose.
 
@@ -98,7 +118,14 @@ def _embed(text: str) -> list[float]:
         timeout=30,
     )
     resp.raise_for_status()
-    return resp.json()["data"][0]["embedding"]
+    body = resp.json()
+    counted = (body.get("usage") or {}).get("prompt_tokens")
+    if _refuse_full_read.get() and isinstance(counted, int) and counted >= EMBEDDING_TOKEN_LIMIT:
+        raise TextTooLongToSearch(
+            f"the embedding model read its full {counted} tokens of this "
+            f"{len(text.encode('utf-8'))}-byte text, so the rest of it was not read; "
+            "send it in smaller pieces")
+    return body["data"][0]["embedding"]
 
 
 async def _embedding_for(text: str) -> list[float]:
@@ -607,6 +634,7 @@ async def memory_retrieve(
     """
     k = min(k, 50)
 
+    _refuse_full_read.set(True)
     embedding = await _embedding_for(query)
     # The class and tag filters are arguments to the ranking rather than a
     # pass over its results: filtering afterwards is how a read with a
@@ -733,6 +761,7 @@ async def memory_retrieve_hybrid(
     ``"mode": "vector"``, so the degradation is in the answer rather than
     in one log line.
     """
+    _refuse_full_read.set(True)
     embedding = await _embedding_for(query)
     answer = await store.recall(
         query=query,

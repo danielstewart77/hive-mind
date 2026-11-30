@@ -23,12 +23,16 @@ COPIES = {
 
 
 def _slow_store(delay):
+    """The first search takes `delay` seconds, as the first after a quiet spell does; the
+    ones after it are answered at once, as the embedding service is awake by then."""
+    seen = []
     class H(BaseHTTPRequestHandler):
         def _go(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             path = self.path.split("?")[0]
             if path == "/memory/retrieve":
-                time.sleep(delay)
+                seen.append(1)
+                time.sleep(delay if len(seen) == 1 else 0)
                 body = {"memories": [{"content": "likes tea", "mind_id": "m1", "score": 0.9,
                                       "debug": {"bucket": "cosine"}}]}
             elif path == "/memory/list":

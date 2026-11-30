@@ -53,7 +53,7 @@ _REASON_CAP = 200
 
 #: The whole program gives up and reports before the harness stops it for being
 #: slow. The harness allows this long; the three fetches could add up to more.
-HARNESS_LIMIT_SECONDS = 5
+HARNESS_LIMIT_SECONDS = 200
 DEADLINE_SECONDS = 4
 
 #: How long the memory search may take, within the program's own time. The
@@ -63,6 +63,20 @@ DEADLINE_SECONDS = 4
 #: 0.03. The old two-second limit reported those cold answers as failures. The
 #: limit is now what is left of the program's own four seconds, never more.
 SEARCH_SECONDS = DEADLINE_SECONDS
+
+#: A message that has to be searched in pieces gets more time, because every piece is
+#: a search of its own: the program's own time is DEADLINE_SECONDS plus this much
+#: for each piece after the first, never more than MAX_DEADLINE_SECONDS. Measured on
+#: 29 November 2026 against the live store: a piece of 8,000 bytes takes 0.45
+#: seconds as ordinary prose and 1.8 as dense digits and symbols; this allows 4,
+#: more than twice the slowest. The harness's own limit on the program must be at
+#: least MAX_DEADLINE_SECONDS plus a few seconds for a message that long to be
+#: searched in full; where it is lower the harness stops the program first.
+PER_PIECE_SECONDS = 4
+MAX_DEADLINE_SECONDS = 180
+
+#: The longest one request to the store may be waited for, however much time is left.
+ATTEMPT_CAP_SECONDS = 20
 
 
 class Failed(Exception):
@@ -99,6 +113,7 @@ class Budget:
     def __init__(self, seconds: float, clock=None):
         import time as _time
         self._clock = clock or _time.monotonic
+        self.seconds = seconds
         self._end = self._clock() + seconds
 
     def left(self) -> float:
@@ -111,6 +126,25 @@ class Budget:
         return min(wanted, left)
 
 
+def _reason_from(exc, detail: str, bearer: str = "") -> str:
+    """Why the store answered with an error, in words, from the store's own `detail`."""
+    if not detail:
+        try:
+            body = json.loads(exc.read(2000).decode())
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+        except Exception:
+            detail = ""
+    if exc.code in (401, 403):
+        text = f"the memory store refused this mind's key ({exc.code})"
+    else:
+        text = f"the memory store answered with an error ({exc.code})"
+    if detail:
+        text += f": {' '.join(detail.split())}"
+    if bearer:
+        text = text.replace(bearer, "")
+    return text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
+
+
 def _reason(exc: BaseException, bearer: str = "") -> str:
     """Why a request failed, in words a person can act on. Never a key."""
     import socket
@@ -118,18 +152,7 @@ def _reason(exc: BaseException, bearer: str = "") -> str:
     if isinstance(exc, Failed):
         text = str(exc)
     elif isinstance(exc, urllib.error.HTTPError):
-        detail = ""
-        try:
-            body = json.loads(exc.read(2000).decode())
-            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
-        except Exception:
-            detail = ""
-        if exc.code in (401, 403):
-            text = f"the memory store refused this mind's key ({exc.code})"
-        else:
-            text = f"the memory store answered with an error ({exc.code})"
-        if detail:
-            text += f": {' '.join(detail.split())}"
+        return _reason_from(exc, "", bearer)
     elif isinstance(exc, (socket.timeout, TimeoutError)) or (
             isinstance(exc, urllib.error.URLError)
             and isinstance(exc.reason, (socket.timeout, TimeoutError))):
@@ -188,6 +211,16 @@ def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
         return json.loads(raw.decode())
     except Failed:
         raise
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = json.loads(exc.read(2000).decode())
+            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+        except Exception:
+            detail = ""
+        if exc.code == 422 and detail.startswith("FULL_READ:"):
+            raise Failed(detail[len("FULL_READ:"):].strip(), "full") from exc
+        raise Failed(_reason_from(exc, detail, bearer), "refused") from exc
     except Exception as exc:
         raise Failed(_reason(exc, bearer), _kind(exc)) from exc
 
@@ -372,66 +405,32 @@ def _extract_prompt(event: dict) -> str:
     return ""
 
 
-#: When the first try has not answered after this share of the time left, a
-#: second is sent alongside it and the first keeps waiting: after a quiet spell
-#: the shared embedding model is slow to wake (measured 3.8 to 20 seconds), a
-#: request that waits on it may still answer, and one made once it is awake
-#: answers in a fraction of a second. Whichever answers first is used.
-_SECOND_TRY_AFTER = 0.5
-
 _COLD_START = ("After a quiet spell its embedding model is slow to wake, so this is most "
                "likely a cold start and the next message should be fast")
 
 
 def _search_with_one_retry(req, budget: "Budget | None"):
-    """The search's answer. A try that cannot connect is made once more at once; a
-    try that is still waiting when half the time is gone gets a second alongside
-    it, and the first answer wins. A store that answered with an error (a refused
-    key, a refused query) is not asked again. When it still fails, the reason says
-    which kind of failure it was, so the mind can tell the user what happened."""
-    import queue
-    import threading
-    answers: "queue.Queue" = queue.Queue()
-
-    def attempt(wait: float) -> None:
-        try:
-            answers.put((_fetch_json(req, wait, budget), None))
-        except Failed as exc:
-            answers.put((None, exc))
-
+    """The search's answer. A try that gets no answer in time, or cannot connect, is
+    made once more, and only after it has failed (a second request alongside a
+    slow one would double the load on the shared embedding service just when it is
+    waking). A store that answered with an error (a refused key, a refused query,
+    a text too long to read whole) is not asked again."""
     def left() -> float:
         return budget.left() if budget is not None else SEARCH_SECONDS
 
-    def start() -> None:
-        threading.Thread(target=attempt, args=(min(SEARCH_SECONDS, left()),),
-                         daemon=True).start()
-
-    start()
-    started, finished, failures = 1, 0, []
-    hedge_at = min(SEARCH_SECONDS, left()) * _SECOND_TRY_AFTER
-    while finished < started:
-        wait = hedge_at if started == 1 else max(0.05, left() + 0.5)
+    failures: list[Failed] = []
+    for attempt in (1, 2):
+        if left() <= 0.3:
+            raise Failed("the program ran out of its own time", "budget")
+        wait = min(ATTEMPT_CAP_SECONDS, left() * (0.5 if attempt == 1 else 1.0))
         try:
-            body, failure = answers.get(timeout=wait)
-        except queue.Empty:
-            if started == 1 and left() > 0.3:
-                start()
-                started += 1
-                continue
-            break
-        finished += 1
-        if failure is None:
-            return body
-        failures.append(failure)
-        if failure.kind not in ("timeout", "unreachable"):
-            raise failure
-        if started == 1 and left() > 0.3:
-            start()
-            started += 1
-    if any(f.kind == "timeout" for f in failures) or not failures:
-        raise Failed("the memory store did not answer in time, on two tries. "
-                     + _COLD_START + "; if it keeps happening the store itself is "
-                     "not working", "timeout")
+            return _fetch_json(req, wait, budget)
+        except Failed as exc:
+            if exc.kind not in ("timeout", "unreachable"):
+                raise
+            failures.append(exc)
+    if any(f.kind == "timeout" for f in failures):
+        raise Failed("the memory store did not answer in time, on two tries", "timeout")
     raise Failed("the memory store could not be reached, on two tries: it is down, "
                  "or this mind has the wrong address for it", "unreachable")
 
@@ -570,20 +569,25 @@ def _no_key_notice(*whats: str) -> str:
     return failure_notice({w: why for w in whats})
 
 
-#: The memory store refuses a search query over 65,536 bytes, and no part of a
-#: message may be left out of the search because of that (Daniel, 29 November
-#: 2026: "there is zero cutoff"). A message up to WHOLE_BYTES is searched in one
-#: query. A longer one is split into pieces of about PIECE_BYTES, each ending at a
-#: paragraph, line or sentence break where there is one, each starting
-#: OVERLAP_BYTES before the last one ended so nothing is lost at a join; every
-#: piece is searched, one after another (the shared embedding service answers one
-#: request at a time, so asking in parallel would only starve every other mind),
-#: and the answers are merged by relevance without repeats. If the program's time
-#: runs out first, or a piece fails, the mind is told exactly which parts were and
-#: were not searched.
-WHOLE_BYTES = 60000
-PIECE_BYTES = 32000
+#: The memory store refuses a search query over 65,536 bytes, and its embedding
+#: model reads only the first 8,191 tokens of what it is given and ignores the rest
+#: (dense text such as digits and symbols is about 1.2 bytes a token, so a query
+#: over about 9,800 bytes can be silently cut). No part of a message may be left out
+#: of the search (Daniel, 29 November 2026: "there is zero cutoff"), so a message
+#: over PIECE_BYTES is split into pieces of about PIECE_BYTES, each ending at a
+#: paragraph, line or sentence break where there is one, each starting OVERLAP_BYTES
+#: before the last one ended so nothing is lost at a join; every piece is searched,
+#: one after another (the shared embedding service answers one request at a time, so
+#: asking in parallel would only starve every other mind), and the answers are
+#: merged by relevance without repeats. The store also says plainly when it read a
+#: full 8,191 tokens; that piece is then split in two and each half searched. If the
+#: program's time runs out first, or a piece fails, the mind is told exactly which
+#: parts were and were not searched.
+WHOLE_BYTES = 8000
+PIECE_BYTES = 8000
 OVERLAP_BYTES = 400
+#: A piece the store still reports as too full to read whole is split no smaller than this.
+SMALLEST_PIECE_BYTES = 600
 
 _BREAKS = (b"\n\n", b"\n", b". ", b"? ", b"! ", b"; ", b", ", b" ")
 
@@ -657,6 +661,32 @@ def _part(piece: tuple[int, int, str], number: int, count: int) -> str:
     return f"part {number} of {count} (bytes {piece[0]:,} to {piece[1]:,})"
 
 
+def _seconds_for(prompt: str) -> float:
+    """The program's own time for this message: more for a long one, a piece at a time."""
+    pieces = len(_split_message(prompt))
+    return min(MAX_DEADLINE_SECONDS, DEADLINE_SECONDS + PER_PIECE_SECONDS * (pieces - 1))
+
+
+def _search_part(text: str, search_piece, budget: "Budget | None") -> list[dict]:
+    """The rows for one part. A part the store says it read in full, and so may not
+    have read to its end, is split in two and each half searched."""
+    if budget is not None and budget.left() <= 0.3:
+        raise Failed("the program ran out of its own time", "budget")
+    try:
+        return search_piece(text)
+    except Failed as exc:
+        if exc.kind != "full":
+            raise
+        if len(text.encode("utf-8")) <= SMALLEST_PIECE_BYTES:
+            raise Failed("even a small piece was reported as more than the search model "
+                         "can read: " + str(exc), "full")
+        half = len(text.encode("utf-8")) // 2 + OVERLAP_BYTES
+        rows: list[dict] = []
+        for _, _, piece in _split_message(text, size=half, overlap=OVERLAP_BYTES):
+            rows.extend(_search_part(piece, search_piece, budget))
+        return rows
+
+
 def _search_all(prompt: str, search_piece, budget: "Budget | None", k: int,
                 bearer: str = "") -> tuple[list[dict], str]:
     """``(memories, problem)``: the memories most like the whole message, and, when
@@ -668,13 +698,18 @@ def _search_all(prompt: str, search_piece, budget: "Budget | None", k: int,
     rows: list[dict] = []
     why = ""
     for index in _search_order(count):
-        if budget is not None and budget.left() <= 0.3:
-            why = "the program ran out of its own time"
-            break
         try:
-            rows.extend(search_piece(pieces[index][2]))
+            rows.extend(_search_part(pieces[index][2], search_piece, budget))
         except Exception as exc:  # noqa: BLE001 - named in the notice
-            why = _reason(exc, bearer)
+            kind = getattr(exc, "kind", "")
+            if kind == "budget":
+                why = (f"the program ran out of its own time: it is given "
+                       f"{budget.seconds:.0f} seconds for a message this long"
+                       if budget is not None else "the program ran out of its own time")
+            elif kind == "timeout" and count == 1:
+                why = _reason(exc, bearer) + ". " + _COLD_START
+            else:
+                why = _reason(exc, bearer)
             break
         done.append(index)
     if not why:
@@ -695,13 +730,17 @@ def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
     notice first for whichever of the two could not be fetched."""
     if not prompt or not prompt.strip():
         return ""
-    budget = budget or Budget(DEADLINE_SECONDS)
+    budget = budget or Budget(_seconds_for(prompt))
     lucent_url, bearer, auth, _ = _setup()
     if not bearer:
         return _no_key_notice(SEARCH, PEOPLE)
     failures: dict[str, str] = {}
     memory_bullets = persons_block = ""
     k = 3
+    try:
+        persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
+    except Exception as exc:  # noqa: BLE001
+        failures[PEOPLE] = _reason(exc, bearer)
     try:
         memories, problem = _search_all(
             prompt, lambda piece: _retrieve(lucent_url, auth, query=piece, k=k, min_score=0.50,
@@ -712,10 +751,6 @@ def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
             failures[SEARCH] = problem
     except Exception as exc:  # noqa: BLE001 - named in the notice
         failures[SEARCH] = _reason(exc, bearer)
-    try:
-        persons_block = _known_persons_block(lucent_url, auth, prompt, budget)
-    except Exception as exc:  # noqa: BLE001
-        failures[PEOPLE] = _reason(exc, bearer)
     blocks = []
     if failures:
         blocks.append(failure_notice(failures))
@@ -952,7 +987,7 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     """
     if not prompt or not prompt.strip():
         return ""
-    budget = budget or Budget(DEADLINE_SECONDS)
+    budget = budget or Budget(_seconds_for(prompt))
     lucent_url, bearer, auth, mind_id = _setup()
     if not bearer:
         return _no_key_notice(RULES, SEARCH, PEOPLE)

@@ -236,6 +236,16 @@ async def memory_retrieve(
             "and serialises: a slow answer starves every other mind's turn.",
         )
 
+    from lucent_api.lucent_memory import TextTooLongToSearch
+    try:
+        return await _retrieve_answer(body, caller)
+    except TextTooLongToSearch as exc:
+        # 422 with this marker: not a refusal of the caller, a text too dense to
+        # search whole. The caller splits it smaller and asks again.
+        raise HTTPException(422, f"FULL_READ: {exc}") from exc
+
+
+async def _retrieve_answer(body: RetrieveBody, caller: Caller) -> Any:
     if body.mode == "hybrid":
         from lucent_api.lucent_memory import memory_retrieve_hybrid as _hybrid
         return _decode(
