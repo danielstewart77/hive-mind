@@ -1,13 +1,15 @@
 """Entry point for this stack's Telegram surface container."""
 
 import asyncio
+import logging
 
 from hive_surfaces import configure, run_telegram_bot
 
-from surfaces import claims
+from surfaces import claims, version
 from surfaces.config import surface_config
 
 SURFACE = "telegram"
+log = logging.getLogger("hive-mind-surfaces")
 
 
 async def _run() -> None:
@@ -15,6 +17,8 @@ async def _run() -> None:
     # allow-lists default to empty on purpose, so an unconfigured surface
     # refuses every message rather than answering everyone's.
     configure(surface_config(SURFACE))
+    # Said once at start, so the log names the code this container runs.
+    log.info("surface %s starting on hive-surfaces %s", SURFACE, version.installed_version())
     # And the claim before the first long-poll, because adoption is what
     # stops a bot nobody has claimed from refusing its own owner. It retries
     # on the way: nothing orders this container after the gateway.
