@@ -731,7 +731,11 @@ def test_the_install_command_and_the_drift_check_flag_a_mind_with_no_session_sta
     out = subprocess.run([sys.executable, "-m", "minds.harness.prompt_hooks",
                           "--minds-dir", str(tmp_path)], capture_output=True, text=True, cwd=ROOT)
     assert "WARNING" in out.stdout and "bob/claude" in out.stdout
-    assert "ada/claude" not in out.stdout.split("Settings each")[0]
+    # (the timeout check also lists these bare test settings, which have no memory
+    # entry; this test is about the session-start warning only)
+    session_warning = [l for l in out.stdout.split("Settings each")[0].splitlines()
+                       if "send their rules in pieces" in l]
+    assert session_warning and "ada/claude" not in session_warning[0]
 
 
 def test_a_marker_emptied_after_a_failed_clear_does_not_count_as_rules_delivered(

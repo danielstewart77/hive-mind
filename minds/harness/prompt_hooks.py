@@ -94,6 +94,105 @@ def drifted(minds_dir: Path) -> list[str]:
     return found
 
 
+#: How long the harness lets a mind's memory entry run. It must be at least the
+#: program's own longest time (a long message is searched in pieces and is given a
+#: few seconds for each); a lower setting stops the program before it has searched all
+#: of a long message. Kept equal to the program's own limit, which a test compares.
+MEMORY_TIMEOUT_SECONDS = 200
+
+SETTINGS = {"claude": ".claude/settings.json", "codex": ".codex/config.toml"}
+
+
+def _is_memory_command(command: object) -> bool:
+    """The entry that sends memories and people: the program run with ``--memory``,
+    or with no argument (the older shape that sends everything)."""
+    return (isinstance(command, str) and "contextual_retrieval" in command
+            and "--standing" not in command and "--session-start" not in command)
+
+
+def _memory_timeouts(path: Path, kind: str) -> tuple[list[object], str]:
+    """The timeout of each memory entry in a mind's settings (None when it sets
+    none), and a plain-words problem when the file cannot be read or has no such entry."""
+    try:
+        if kind == "claude":
+            hooks = json.loads(path.read_text()).get("hooks") or {}
+        else:
+            import tomllib
+            hooks = tomllib.loads(path.read_text()).get("hooks") or {}
+    except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+        return [], f"its settings could not be read ({type(exc).__name__})"
+    found = [(hook or {}).get("timeout")
+             for group in hooks.get("UserPromptSubmit") or []
+             for hook in (group or {}).get("hooks") or []
+             if _is_memory_command((hook or {}).get("command"))]
+    if not found:
+        return [], "its settings have no memory entry to give the time to"
+    return found, ""
+
+
+def timeout_drift(minds_dir: Path) -> list[str]:
+    """Every mind whose memory entry does not have the timeout the program needs,
+    as ``<mind>/<kind>: <what is wrong>``. Read-only. A settings file that cannot be
+    read, or has no memory entry, is listed with the reason."""
+    out: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        for kind, settings in SETTINGS.items():
+            path = mind / settings
+            if not path.is_file():
+                continue
+            found, problem = _memory_timeouts(path, kind)
+            label = f"{mind.name}/{kind}"
+            if problem:
+                out.append(f"{label}: {problem}")
+            elif any(t != MEMORY_TIMEOUT_SECONDS for t in found):
+                shown = ", ".join("none set" if t is None else str(t) for t in found)
+                out.append(f"{label}: memory entry timeout is {shown}; "
+                           f"it must be {MEMORY_TIMEOUT_SECONDS}")
+    return out
+
+
+def set_memory_timeout(mind_dir: Path, kind: str) -> bool:
+    """Give this mind's memory entry the timeout the program needs, in the settings
+    file itself and nothing else in it. True when the file changed. Raises ``ValueError``,
+    saying why, when it cannot: the file is unreadable or has no memory entry."""
+    path = Path(mind_dir) / SETTINGS[kind]
+    found, problem = _memory_timeouts(path, kind)
+    if problem:
+        raise ValueError(f"{path}: {problem}")
+    if all(t == MEMORY_TIMEOUT_SECONDS for t in found):
+        return False
+    text = path.read_text()
+    if kind == "claude":
+        data = json.loads(text)
+        for group in data["hooks"]["UserPromptSubmit"]:
+            for hook in group.get("hooks") or []:
+                if _is_memory_command(hook.get("command")):
+                    hook["timeout"] = MEMORY_TIMEOUT_SECONDS
+        new = json.dumps(data, indent=2) + ("\n" if text.endswith("\n") else "")
+    else:
+        import re
+        lines = text.split("\n")
+        i = 0
+        while i < len(lines):
+            if lines[i].startswith("command") and _is_memory_command(lines[i]):
+                j = i + 1
+                while j < len(lines) and lines[j].strip() and not lines[j].lstrip().startswith("["):
+                    if re.match(r"\s*timeout\s*=", lines[j]):
+                        lines[j] = f"timeout = {MEMORY_TIMEOUT_SECONDS}"
+                        break
+                    j += 1
+                else:
+                    lines.insert(i + 1, f"timeout = {MEMORY_TIMEOUT_SECONDS}")
+            i += 1
+        new = "\n".join(lines)
+    path.write_text(new)
+    again, problem = _memory_timeouts(path, kind)
+    if problem or any(t != MEMORY_TIMEOUT_SECONDS for t in again):
+        path.write_text(text)
+        raise ValueError(f"{path}: the timeout could not be set (the file was left as it was)")
+    return True
+
+
 def _commands(path: Path, kind: str) -> tuple[set[str], str]:
     """The ``SessionStart`` and ``UserPromptSubmit`` commands a mind's settings
     really declare, read as settings: Claude's ``hooks`` section in its JSON,
@@ -159,9 +258,8 @@ Settings each Claude mind needs (the operator edits them; this command does not)
   UserPromptSubmit, one entry per piece of the rules, then the memory entry:
     bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 0 2
     bash <mind>/.claude/hooks/contextual_retrieval.sh --standing 1 2
-    bash <mind>/.claude/hooks/contextual_retrieval.sh --memory   (timeout 200: a long
-      message is searched in pieces and is given a few seconds for each; a lower
-      timeout stops the program before it has searched all of it)
+    bash <mind>/.claude/hooks/contextual_retrieval.sh --memory
+      (its timeout, 200 seconds, is set by --install; see MEMORY_TIMEOUT_SECONDS)
   SessionStart, so rules lost when the conversation is compacted or cleared go
   out again on the next message (the program reads the event's source field;
   its exact shape is assumed from Claude Code's own program text and is not
@@ -206,6 +304,21 @@ def main(argv: list[str] | None = None) -> int:
                 state = ("would replace its copies" if copy.is_file()
                          else "would add the copies")
                 print(f"{mind.name} {kind}: {state}")
+    failed: list[str] = []
+    for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
+        for kind, settings in SETTINGS.items():
+            if not (mind / settings).is_file():
+                continue
+            if args.install:
+                try:
+                    if set_memory_timeout(mind, kind):
+                        print(f"{mind.name} {kind}: memory entry timeout set to "
+                              f"{MEMORY_TIMEOUT_SECONDS}")
+                except (ValueError, OSError) as exc:
+                    failed.append(f"{mind.name} {kind}: {exc}")
+    if not args.install:
+        for line in timeout_drift(args.minds_dir):
+            print(f"WARNING: {line}")
     warning = _session_start_warning(args.minds_dir)
     if warning:
         print(warning)
@@ -215,7 +328,9 @@ def main(argv: list[str] | None = None) -> int:
               "each existing copy (a backup is kept). Run again with --install.")
     if args.install:
         print(SETTINGS_NOTES)
-    return 0
+    for line in failed:
+        print(f"ERROR: the memory timeout was NOT set for {line}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
