@@ -1,0 +1,18 @@
+{
+  "_comment": "Writable mounts an ordinary mind (one without the operator role) may have beyond its own folder, matched on the source and target exactly as its container file spells them. This file is in the checkout, which no ordinary mind can write: widening it is a reviewed change. \"*\" is every ordinary mind.",
+  "grants": {
+    "*": [
+      {"source": "${HOST_PROJECT_DIR:-.}/data/training", "target": "/usr/src/app/data/training"}
+    ],
+    "bob": [
+      {"source": "${HOST_DOCUMENTS_DIR}", "target": "/mnt/documents"},
+      {"source": "${HOST_HEALTH_DIR}", "target": "/mnt/health"}
+    ],
+    "sprocket": [
+      {"source": "${HOST_DEV_DIR}/sprocket-923", "target": "/mnt/dev/sprocket-923"}
+    ],
+    "cypher": [
+      {"source": "${HOST_DEV_DIR}/model-testing", "target": "/mnt/dev/model-testing"}
+    ]
+  }
+}

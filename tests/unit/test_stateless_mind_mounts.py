@@ -286,3 +286,153 @@ def test_an_override_file_that_only_adds_a_mount_to_a_minds_service_is_checked(t
     assert code == 1
     assert report["checked"] == ["ada"]
     assert report["findings"] and report["findings"][0]["mind"] == "ada"
+
+
+# --- the mounts rule: an ordinary mind writes only its own folder and what is granted (story 939) ---
+
+NO_GRANTS: dict = {"*": []}
+
+
+def _own_ro_checkout(root: Path, name: str, *extra: str) -> list[str]:
+    return [f"{root}:/usr/src/app:ro", f"{root}/minds/{name}:/usr/src/app/minds/{name}:rw",
+            f"{root}/keys/{name}:/run/mind-key:ro", *extra]
+
+
+def _grants_file(tmp_path: Path, grants: dict) -> Path:
+    path = tmp_path / "grants.json"
+    path.write_text(json.dumps({"grants": grants}))
+    return path
+
+
+def _check_with(tmp_path, root, grants, capsys):
+    mind_mounts.GRANTS_FILE = _grants_file(tmp_path, grants)
+    return _check(root, "--operators", "nobody", capsys=capsys)
+
+
+@pytest.fixture(autouse=True)
+def _restore_grants_file():
+    original = mind_mounts.GRANTS_FILE
+    yield
+    mind_mounts.GRANTS_FILE = original
+
+
+def test_an_ordinary_mind_with_a_writable_dev_folder_or_checkout_is_named_by_the_check(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", f"{root}:/usr/src/app:rw",
+                            f"{root}/minds/ada:/usr/src/app/minds/ada:rw", f"{root}/keys/ada:/run/mind-key:ro"])
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    writable = [f for f in report["findings"] if any("may write only its own folder" in r for r in f["reasons"])]
+    assert code == 1 and {f["entry"].split(":")[1] for f in writable} == {"/mnt/dev", "/usr/src/app"}
+
+
+def test_a_dev_folder_mounted_read_only_with_the_minds_own_folder_writable_passes(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", _own_ro_checkout(root, "ada", f"{root.parent}:/mnt/dev:ro"))
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    assert not any("may write only its own folder" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_mount_with_no_mode_is_writable_so_it_is_named_not_assumed_safe(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", _own_ro_checkout(root, "ada", f"{root.parent}:/mnt/dev"))
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    assert any("may write only its own folder" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_writable_folder_granted_on_purpose_to_that_mind_passes_and_to_another_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    docs = f"{tmp_path}/documents"
+    for name in ("ada", "bea"):
+        _fragment(root, name, _own_ro_checkout(root, name, f"{docs}:/mnt/documents:rw"))
+    grant = {"ada": [{"source": f"{docs}", "target": "/mnt/documents"}]}
+
+    code, report = _check_with(tmp_path, root, grant, capsys)
+
+    named = {f["mind"] for f in report["findings"] if any("may write only its own folder" in r for r in f["reasons"])}
+    assert named == {"bea"}
+
+
+def test_a_mind_run_privileged_or_in_the_hosts_process_space_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own_ro_checkout(root, "ada"))
+    doc = yaml.safe_load(path.read_text())
+    doc["services"]["ada"].update({"privileged": True, "pid": "host", "cap_add": ["SYS_ADMIN"]})
+    path.write_text(yaml.safe_dump(doc))
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    assert {f["entry"] for f in report["findings"] if f["kind"] == "privilege"} == {"privileged", "pid", "cap_add"}
+
+
+def test_a_volume_two_ordinary_minds_can_both_write_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    for name in ("ada", "bea"):
+        _fragment(root, name, _own_ro_checkout(root, name, "codex-global:/home/hivemind/.npm-global"))
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    assert any("codex-global" in f["entry"] and "one can change what another runs" in f["reasons"][0]
+               for f in report["findings"])
+
+
+def test_an_unreadable_grants_file_stops_the_check_rather_than_allowing_or_forbidding_everything(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", _own_ro_checkout(root, "ada"))
+    mind_mounts.GRANTS_FILE = tmp_path / "missing.json"
+
+    code = mind_mounts.main(["check", "--root", str(root), "--operators", "nobody"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop" and "grants file" in out["error"]
+
+
+def test_make_read_only_turns_the_checkout_and_dev_folder_read_only_and_adds_the_mind_own_folder(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    keyring = root / "minds" / "ada" / "data" / "keyring" / "python_keyring"
+    keyring.mkdir(parents=True)
+    (keyring / "keyring_pass.cfg").write_text("[x]\n")
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", f"{root}:/usr/src/app:rw",
+                                   f"{root}/keys/ada:/run/mind-key:ro",
+                                   "codex-global:/home/hivemind/.npm-global"],
+                     environment=["KEY_RING=/usr/src/app/data/keyring", "DSH_SPAWN_DIR=/mnt/dev"])
+    before = path.read_text()
+    mind_mounts.GRANTS_FILE = _grants_file(tmp_path, {"*": [{"source": f"{root}/data/training",
+                                                            "target": "/usr/src/app/data/training"}]})
+
+    code = mind_mounts.main(["make-read-only", "--root", str(root), "--operators", "nobody"])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before          # a dry run writes nothing
+    assert dry["changes"][0]["made_read_only"] and not dry["changes"][0]["problems"]
+
+    mind_mounts.main(["make-read-only", "--root", str(root), "--operators", "nobody", "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert f"{root.parent}:/mnt/dev:ro" in after["volumes"] and f"{root}:/usr/src/app:ro" in after["volumes"]
+    assert "${HOST_PROJECT_DIR:-.}/minds/ada:/usr/src/app/minds/ada:rw" in after["volumes"]
+    assert "codex-global:/home/hivemind/.npm-global:ro" in after["volumes"]
+    assert "KEY_RING=/usr/src/app/minds/ada/data/keyring" in after["environment"]
+    assert "DSH_SPAWN_DIR=/usr/src/app/minds/ada/data" in after["environment"]
+
+    code, report = _check_with(tmp_path, root, {"*": [{"source": f"{root}/data/training",
+                                                       "target": "/usr/src/app/data/training"}]}, capsys)
+    assert not any("may write only its own folder" in r for f in report["findings"] for r in f["reasons"]), report["findings"]
+
+
+def test_make_read_only_leaves_a_mind_whose_keyring_has_not_been_moved_exactly_as_it_is_and_says_why(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", [f"{root}:/usr/src/app:rw", f"{root}/keys/ada:/run/mind-key:ro"],
+                     environment=["KEY_RING=/usr/src/app/data/keyring"])
+    before = path.read_text()
+
+    code = mind_mounts.main(["make-read-only", "--root", str(root), "--operators", "nobody", "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and path.read_text() == before
+    assert "keyring is inside the shared checkout" in out["changes"][0]["problems"][0]["problem"]

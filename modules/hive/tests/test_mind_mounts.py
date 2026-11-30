@@ -98,6 +98,14 @@ def client(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(configuration_data, "HIVE_MIND_MINDS_DIR", minds_dir)
+    # The older tests here describe a mind that may write its folders: one that
+    # holds the operator role. The tests at the end of this file turn it off.
+    roles = {"operator": True}
+    monkeypatch.setattr(
+        main_mod.store, "roles_of",
+        AsyncMock(side_effect=lambda mind_id: [{"slug": "operator", "id": 1, "name": "Operator"}]
+                  if roles["operator"] else []))
+    monkeypatch.setattr(main_mod, "_mind_id_for", AsyncMock(return_value="mind-atlas"))
     monkeypatch.setattr(configuration_data, "HIVE_MIND_MINDS_CONFIG_DIR", minds_dir)
     monkeypatch.setattr(
         main_mod,
@@ -107,6 +115,7 @@ def client(tmp_path, monkeypatch):
     user = accounts.make_user("daniel", "secret-pass", is_admin=True, replace=True)
     test_client = TestClient(main_mod.app)
     test_client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
+    test_client.roles = roles
     test_client.fragment = minds_dir / "atlas" / "container" / "compose.yaml"
     test_client.dev = dev
     return test_client
@@ -535,3 +544,32 @@ def test_a_container_whose_compose_file_this_console_cannot_reach_shows_no_contr
     assert body["editable"] is False
     assert body["deployment"] == "container"
     assert "not defined by a compose file" in body["detail"]
+
+
+# --- a mind without the operator role cannot be given a folder to write (story 939) ---
+
+def test_a_writable_folder_is_refused_for_a_mind_without_the_operator_role_and_nothing_is_written(
+        client):
+    client.roles["operator"] = False
+    before = client.fragment.read_text()
+
+    response = _save(client, [{"root": "dev", "path": "model-testing", "writable": True}])
+
+    assert response.status_code == 403, response.json()
+    assert "only a mind that holds the operator role may write" in response.json()["detail"]
+    assert client.fragment.read_text() == before
+
+
+def test_a_read_only_folder_is_still_given_to_a_mind_without_the_operator_role(client):
+    client.roles["operator"] = False
+
+    response = _save(client, [{"root": "dev", "path": "model-testing", "writable": False}])
+
+    assert response.status_code == 200, response.json()
+    assert "${HOST_DEV_DIR}/model-testing:/mnt/dev/model-testing:ro" in _volumes(client)
+
+
+def test_a_mind_that_holds_the_operator_role_may_still_be_given_a_folder_to_write(client):
+    response = _save(client, [{"root": "dev", "path": "model-testing", "writable": True}])
+
+    assert response.status_code == 200, response.json()

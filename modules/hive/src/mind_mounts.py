@@ -599,8 +599,12 @@ def _volume_block(lines: list[str], name: str) -> tuple[int, int, str]:
     return volumes_at + 1, end, entry_indent or " " * (volumes_indent + 2)
 
 
+class WritableRefused(ValueError):
+    """A writable folder was asked for a mind that does not hold the operator role."""
+
+
 def save_mounts(
-    name: str, rows: list[dict[str, Any]], revision: str
+    name: str, rows: list[dict[str, Any]], revision: str, operator: bool = False
 ) -> dict[str, Any]:
     """Write the chosen folders into this Mind's fragment.
 
@@ -644,6 +648,16 @@ def save_mounts(
                 f"{target.env_file} does not define — set it there first"
             )
         relative = resolve_folder(root, str(row.get("path") or ""))
+        if row["writable"] and not operator:
+            # A mind without the operator role is given folders to read. What an
+            # operator later runs or trusts (a script, a compose file, a hook)
+            # may be in any of them, and a mind that could write it would change
+            # what the operator runs. Fails closed: writable is refused unless
+            # the mind holds the operator role.
+            raise WritableRefused(
+                f"{root.label}{'/' + relative if relative else ''} cannot be given to this "
+                "mind to write: only a mind that holds the operator role may write the "
+                "folders it is given. Give it read access, or give the mind the operator role.")
         spec = mount_spec(root, relative, bool(row["writable"]))
         bind_target = _split_spec(spec)[1]
         if bind_target in seen_targets:
