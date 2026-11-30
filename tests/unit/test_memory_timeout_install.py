@@ -131,3 +131,40 @@ def test_the_timeout_the_install_sets_is_the_one_the_program_needs():
 
     assert ph.MEMORY_TIMEOUT_SECONDS >= mod.MAX_DEADLINE_SECONDS + 10
     assert mod.HARNESS_LIMIT_SECONDS == ph.MEMORY_TIMEOUT_SECONDS
+
+
+def test_a_codex_file_the_edit_would_break_is_put_back_exactly_and_the_failure_says_so(tmp_path):
+    # The limit line sits before the command line: the edit would add a second limit, the
+    # file would no longer be valid settings, and the install must restore it, not leave it.
+    broken = CODEX.replace(
+        'command = "bash /m/x/.codex/hooks/contextual_retrieval.sh --memory"\ntimeout = 5',
+        'timeout = 5\ncommand = "bash /m/x/.codex/hooks/contextual_retrieval.sh --memory"')
+    m = _mind(tmp_path, codex=broken)
+    before = (m / ".codex/config.toml").read_text()
+
+    with pytest.raises(ValueError, match="left as it was"):
+        ph.set_memory_timeout(m, "codex")
+
+    assert (m / ".codex/config.toml").read_text() == before
+
+
+def test_a_hook_entry_that_runs_a_file_that_is_not_there_is_named_by_mind_and_fails_the_command(
+        tmp_path, capsys):
+    m = _mind(tmp_path, "x")
+    for kind, name in (("claude", "settings.json"),):
+        p = m / ".claude" / name
+        p.write_text(p.read_text().replace("/m/x/.claude", f"/usr/src/app/minds/xx/.claude"))
+    good = _mind(tmp_path, "good")
+    for p in (good / ".claude/settings.json", good / ".codex/config.toml"):
+        p.write_text(p.read_text().replace("/m/x/", "/usr/src/app/minds/good/"))
+    (good / ".claude/hooks").mkdir(); (good / ".codex/hooks").mkdir()
+    for n in ("contextual_retrieval.sh", "prose_reminder.sh"):
+        (good / ".claude/hooks" / n).write_text("")
+        (good / ".codex/hooks" / n).write_text("")
+
+    found = ph.path_drift(tmp_path)
+    code = ph.main(["--minds-dir", str(tmp_path)])
+
+    assert found and all(f.startswith("x/claude") for f in found)
+    assert "/usr/src/app/minds/xx/.claude/hooks/contextual_retrieval.sh" in found[0]
+    assert code == 1 and "ERROR: x/claude: a hook entry runs a file that is not there" in capsys.readouterr().out

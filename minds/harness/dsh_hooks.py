@@ -186,6 +186,55 @@ def timeout_drift(minds_dir: Path) -> list[str]:
     return out
 
 
+#: Where a mind's container sees the repository; the same place on the host is the
+#: folder above the minds folder.
+CONTAINER_APP_ROOT = "/usr/src/app"
+
+
+def missing_hook_paths(config: dict, minds_dir: Path) -> list[str]:
+    """Every hook entry in these hook-file contents that runs a file under the minds
+    folder which is not there, as ``<event>: <command> -> <path>``. Only paths inside
+    the minds folder are judged: that is where a misspelt mind name or a file never
+    installed shows up. Read-only."""
+    import shlex
+    root = Path(minds_dir)
+    found: list[str] = []
+    for event, groups in (config.get("hooks") or {}).items():
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group or {}).get("hooks") or [] if isinstance(group, dict) else []:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str):
+                    continue
+                try:
+                    words = shlex.split(command)
+                except ValueError:
+                    words = command.split()
+                for word in words:
+                    if word.startswith(f"{CONTAINER_APP_ROOT}/minds/"):
+                        host = root / word[len(f"{CONTAINER_APP_ROOT}/minds/"):]
+                        if not host.exists():
+                            found.append(f"{event}: {command.strip()[:120]} -> {word}")
+    return found
+
+
+def path_drift(minds_dir: Path) -> list[str]:
+    """Every dsh mind with a hook entry whose file is not there, as
+    ``<mind>: <entry>``, one line per entry."""
+    out: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        path = mind / ".dsh" / "hooks.json"
+        if not path.is_file():
+            continue
+        try:
+            config = json.loads(path.read_text())
+        except (ValueError, OSError) as exc:
+            out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
+            continue
+        out += [f"{mind.name}: a hook entry runs a file that is not there: {line}"
+                for line in missing_hook_paths(config, minds_dir)]
+    return out
+
+
 #: The files the per-message memory program runs from, in a mind's hooks folder.
 MEMORY_PROGRAM_FILES = ("contextual_retrieval.py", "hive_mind_env.py", "save_notes.py")
 
@@ -251,7 +300,8 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     encoded = json.dumps(_with_memory_timeout(config), indent=2) + "\n"
     if encoded != original:
         config_path.write_text(encoded)
-    return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original}
+    return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original,
+            "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir)}
 
 
 def write_hooks(mind: str, minds_dir: Path,
@@ -264,6 +314,17 @@ def write_hooks(mind: str, minds_dir: Path,
         raise ValueError(f"the container minds folder must be absolute: {container_minds_dir!r}")
     dsh_home = Path(home) if home is not None else profile_dir(mind, minds_dir).parent.parent
     hooks_dir = dsh_home / "hooks"
+    # All or nothing: an existing hook file with no memory entry is refused before any
+    # script or hook file is written, so a refusal leaves the mind exactly as it was.
+    early = dsh_home / "hooks.json"
+    if early.exists():
+        try:
+            current = json.loads(early.read_text())
+        except ValueError as exc:
+            raise ValueError(f"{early} could not be read as JSON: {exc}") from exc
+        if isinstance(current, dict) and not memory_timeouts(current):
+            raise ValueError(f"{early} has no memory entry, so its timeout could not be set to "
+                             f"{MEMORY_TIMEOUT_SECONDS}; nothing was written")
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for script in SCRIPTS:
         target = hooks_dir / script
@@ -292,12 +353,9 @@ def write_hooks(mind: str, minds_dir: Path,
         written = True
     if written:
         config_path.write_text(encoded)
-    # A file with no memory entry cannot be given the time; that is said, never skipped.
-    problem = ("" if memory_timeouts(json.loads(encoded)) else
-               f"{config_path} has no memory entry, so its timeout could not be set to "
-               f"{MEMORY_TIMEOUT_SECONDS}")
+    missing = missing_hook_paths(json.loads(encoded), Path(minds_dir)) if home is None else []
     return {
-        "memory_timeout_problem": problem,
+        "missing_paths": missing,
         "mind": mind,
         "hooks_dir": str(hooks_dir),
         "hooks_config": str(config_path),
@@ -305,6 +363,14 @@ def write_hooks(mind: str, minds_dir: Path,
         "scripts": list(SCRIPTS),
         "hooks_dir_in_container": in_container,
     }
+
+
+def _report_missing(mind: str, result: dict) -> int:
+    """Say, by mind and entry, each hook entry whose file is not there; 3 if any."""
+    for line in result.get("missing_paths") or []:
+        print(f"ERROR: {mind}: a hook entry runs a file that is not there: {line}",
+              file=sys.stderr)
+    return 3 if result.get("missing_paths") else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -327,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                              "up to date, for a mind that keeps hooks of its own")
     args = parser.parse_args(argv)
     if args.check:
-        drift = timeout_drift(args.out) + program_drift(args.out)
+        drift = timeout_drift(args.out) + program_drift(args.out) + path_drift(args.out)
         for line in drift:
             print(f"WARNING: {line}")
         return 1 if drift else 0
@@ -335,13 +401,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--mind is required unless --check is given")
     if args.memory_entry_only:
         try:
-            print(json.dumps(install_memory_entry(args.mind, args.out)))
+            result = install_memory_entry(args.mind, args.out)
+            print(json.dumps(result))
         except (ValueError, OSError) as exc:
             print(json.dumps({"error": str(exc)}))
             print(f"ERROR: {args.mind}: the memory program and its timeout were NOT "
                   f"brought up to date: {exc}", file=sys.stderr)
             return 3
-        return 0
+        return _report_missing(args.mind, result)
     try:
         result = write_hooks(args.mind, args.out, args.container_minds_dir,
                              python=args.python)
@@ -349,10 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": str(exc)}))
         return 2
     print(json.dumps(result))
-    if result.get("memory_timeout_problem"):
-        print(f"ERROR: {args.mind}: {result['memory_timeout_problem']}", file=sys.stderr)
-        return 3
-    return 0
+    return _report_missing(args.mind, result)
 
 
 if __name__ == "__main__":

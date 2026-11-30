@@ -151,6 +151,30 @@ def timeout_drift(minds_dir: Path) -> list[str]:
     return out
 
 
+def path_drift(minds_dir: Path) -> list[str]:
+    """Every Claude or codex mind with a hook entry whose file under the minds folder is
+    not there, as ``<mind>/<kind>: <entry>``. Read-only."""
+    from minds.harness.dsh_hooks import missing_hook_paths
+    out: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        for kind, settings in SETTINGS.items():
+            path = mind / settings
+            if not path.is_file():
+                continue
+            try:
+                if kind == "claude":
+                    hooks = json.loads(path.read_text()).get("hooks") or {}
+                else:
+                    import tomllib
+                    hooks = tomllib.loads(path.read_text()).get("hooks") or {}
+            except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+                out.append(f"{mind.name}/{kind}: its settings could not be read ({type(exc).__name__})")
+                continue
+            out += [f"{mind.name}/{kind}: a hook entry runs a file that is not there: {line}"
+                    for line in missing_hook_paths({"hooks": hooks}, Path(minds_dir))]
+    return out
+
+
 def set_memory_timeout(mind_dir: Path, kind: str) -> bool:
     """Give this mind's memory entry the timeout the program needs, in the settings
     file itself and nothing else in it. True when the file changed. Raises ``ValueError``,
@@ -319,6 +343,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.install:
         for line in timeout_drift(args.minds_dir):
             print(f"WARNING: {line}")
+    broken = path_drift(args.minds_dir)
+    for line in broken:
+        print(f"ERROR: {line}")
     warning = _session_start_warning(args.minds_dir)
     if warning:
         print(warning)
@@ -330,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         print(SETTINGS_NOTES)
     for line in failed:
         print(f"ERROR: the memory timeout was NOT set for {line}")
-    return 1 if failed else 0
+    return 1 if (failed or broken) else 0
 
 
 if __name__ == "__main__":

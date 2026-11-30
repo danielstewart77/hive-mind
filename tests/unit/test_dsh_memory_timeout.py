@@ -138,3 +138,62 @@ def test_the_timeout_dsh_gets_is_the_same_as_claude_and_codex_get_and_the_progra
     assert dh.MEMORY_TIMEOUT_SECONDS == prompt_hooks.MEMORY_TIMEOUT_SECONDS
     assert dict(g for grp in dh.EVENTS["UserPromptSubmit"] for g in grp)[
         "contextual_retrieval.py"] == dh.MEMORY_TIMEOUT_SECONDS
+
+
+def _app_mind(tmp_path, name, folder):
+    """A mind whose entries name `folder` under the minds folder, as a container sees it."""
+    home = tmp_path / name / ".dsh"
+    (home / "hooks").mkdir(parents=True)
+    cmd = lambda f: f"python3 /usr/src/app/minds/{folder}/.dsh/hooks/{f}"      # noqa: E731
+    (home / "hooks.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": cmd("contextual_retrieval.py")}]},
+        {"hooks": [{"type": "command", "command": cmd("rotation_fire.py"), "timeout": 320}]}]}},
+        indent=2) + "\n")
+    return home
+
+
+def test_a_hook_entry_pointing_at_a_folder_that_does_not_exist_fails_the_check_and_the_install(
+        tmp_path):
+    _app_mind(tmp_path, "sprocket", "sprkcket")          # the misspelt folder
+    _app_mind(tmp_path, "fine", "fine")
+    for f in ("contextual_retrieval.py", "rotation_fire.py"):
+        (tmp_path / "fine/.dsh/hooks" / f).write_text("")
+    dh.install_memory_entry("fine", tmp_path)
+
+    drift = dh.path_drift(tmp_path)
+    check = subprocess.run([sys.executable, "-m", "minds.harness.dsh_hooks", "--out", str(tmp_path),
+                            "--check"], capture_output=True, text=True, cwd=ROOT)
+    install = subprocess.run([sys.executable, "-m", "minds.harness.dsh_hooks", "--mind", "sprocket",
+                              "--out", str(tmp_path), "--memory-entry-only"],
+                             capture_output=True, text=True, cwd=ROOT)
+
+    assert [d.split(":")[0] for d in drift] == ["sprocket", "sprocket"]     # one line per entry
+    assert "minds/sprkcket/.dsh/hooks/contextual_retrieval.py" in drift[0]
+    assert check.returncode == 1 and "sprocket: a hook entry runs a file that is not there" in check.stdout
+    assert "fine:" not in check.stdout
+    assert install.returncode == 3
+    assert "ERROR: sprocket: a hook entry runs a file that is not there" in install.stderr
+    # and the spelling is not rewritten behind anyone's back
+    assert "sprkcket" in (tmp_path / "sprocket/.dsh/hooks.json").read_text()
+
+
+def test_a_full_install_that_is_refused_leaves_the_mind_exactly_as_it_was(tmp_path):
+    home = tmp_path / "bare" / ".dsh"
+    home.mkdir(parents=True)
+    (home / "hooks.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [], "Stop": [
+        {"hooks": [{"type": "command", "command": "python3 /x/rotation_check.py"}]}]}}) + "\n")
+    before = (home / "hooks.json").read_text()
+
+    with pytest.raises(ValueError, match="nothing was written"):
+        dh.write_hooks("bare", tmp_path)
+
+    assert (home / "hooks.json").read_text() == before and not (home / "hooks").exists()
+
+
+def test_the_check_names_a_mind_whose_program_is_old_even_when_its_timeout_is_right(tmp_path):
+    home = _mind(tmp_path, "old", "python3 /m/old/.dsh/hooks/contextual_retrieval.py", timeout=200)
+
+    timeouts, programs = dh.timeout_drift(tmp_path), dh.program_drift(tmp_path)
+
+    assert timeouts == []                                   # nothing wrong with the limit
+    assert len(programs) == 1 and programs[0].startswith("old: its memory program is not the tracked copy")
