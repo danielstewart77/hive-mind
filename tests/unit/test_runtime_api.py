@@ -744,9 +744,10 @@ class TestRegistrationLoop:
                 await runtime_api.registration_loop(
                     runtime_file, mind_name="example", mind_id="mind-1",
                     log=logging.getLogger("test-rejected"), sleep=fake_sleep,
+                    refused_fast_tries=0,
                 )
 
-        assert sleeps == [300.0, 300.0, 300.0], "a rejection must not back off fast"
+        assert sleeps == [300.0, 300.0, 300.0], "a rejection that does not clear settles to the slow cadence"
         rejected = [r for r in caplog.records if "mind.register.rejected" in r.message]
         assert len(rejected) == 3
 
@@ -1017,3 +1018,40 @@ class TestTheConfigurationReadIsGuarded:
         )
         assert response.status_code == 200
         assert "configuration" in response.json()
+
+
+class TestARefusedRegistrationAfterARename:
+    @pytest.mark.asyncio
+    async def test_a_registration_the_gateway_refuses_at_first_is_retried_in_seconds_and_then_registers(
+        self, runtime_file
+    ):
+        """A mind renamed just now boots while the gateway still holds its old
+        name and refuses it. It must register on its own within seconds, not
+        after a five minute heartbeat."""
+        import asyncio
+        import logging
+
+        sleeps: list[float] = []
+        outcomes: list[str] = []
+        real = runtime_api.register_with_broker
+
+        async def recording_register(*args, **kw):
+            outcome = await real(*args, **kw)
+            outcomes.append(outcome)
+            return outcome
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if "registered" in outcomes:
+                raise asyncio.CancelledError
+
+        with patch("aiohttp.ClientSession", _session_returning([403, 403, 200])), \
+                patch.object(runtime_api, "register_with_broker", recording_register):
+            with pytest.raises(asyncio.CancelledError):
+                await runtime_api.registration_loop(
+                    runtime_file, mind_name="example", mind_id="mind-1",
+                    log=logging.getLogger("test"), sleep=fake_sleep,
+                )
+
+        assert outcomes == ["rejected", "rejected", "registered"]
+        assert sleeps[:2] == [1.0, 2.0] and max(sleeps[:2]) < 300.0

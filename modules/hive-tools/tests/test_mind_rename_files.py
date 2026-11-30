@@ -180,3 +180,108 @@ def test_a_renamed_mind_takes_its_key_folder_with_it_and_mounts_it_by_its_new_na
 
     assert (keys / 'original' / 'key').read_text() == 'the-minds-key-0123456789\n'
     assert not (keys / 'renamed').exists()
+
+
+# --- a failed rename leaves the mind running; the stack validates without the approver file (story 892) ---
+
+def _engine(project, monkeypatch, *, up_fails=False, fail_write=False):
+    """The docker engine, the one place the process stops being ours."""
+    from tools import mind_rename
+    state = {'original_running': True, 'calls': []}
+
+    def docker_boundary(command, **kwargs):
+        rc, stdout = 0, ''
+        state['calls'].append(list(command))
+        if command[1] == 'ps':
+            stdout = 'hive-mind-original\n'
+        elif command[1:3] == ['inspect', 'hive-mind-original']:
+            stdout = json.dumps([{'Config': {'Labels': {'com.docker.compose.service': 'original',
+                                                        'com.docker.compose.project': 'hivemind'}},
+                                  'Image': 'sha256:exact-original',
+                                  'State': {'Running': state['original_running']}}])
+        elif command[1] == 'stop':
+            state['original_running'] = False
+        elif 'up' in command and up_fails:
+            rc = 1
+        elif command[1:3] == ['inspect', 'hive-mind-renamed']:
+            rc = 1
+        elif command[1] == 'start':
+            state['original_running'] = True
+        return subprocess.CompletedProcess(command, rc, stdout, '')
+    monkeypatch.setattr(subprocess, 'run', docker_boundary)
+    return state
+
+
+def _authorized(project):
+    from tools import mind_rename
+    operation = mind_rename.reserve(project, 'op-b', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    operation['stage'] = 'authorized'
+    mind_rename.save(project, operation)
+    return operation
+
+
+def test_a_rollback_whose_file_write_fails_still_starts_the_original_mind(project, monkeypatch):
+    from tools import mind_rename
+    state = _engine(project, monkeypatch, up_fails=True)
+    operation = _authorized(project)
+    real = mind_rename._write_compose
+
+    def write_that_fails_on_rollback(root, name, content):
+        if name == 'original':
+            raise PermissionError('Read-only file system')
+        return real(root, name, content)
+    monkeypatch.setattr(mind_rename, '_write_compose', write_that_fails_on_rollback)
+
+    with pytest.raises(ValueError):
+        mind_rename.transition(project, operation)
+
+    assert state['original_running'] is True           # the mind is running again
+    saved = mind_rename.load(project, 'op-b')
+    assert saved['stage'] == 'recovering' and 'compose.yaml' in ' '.join(saved['problems'])
+    # Recovery from the page can be run again once the write works.
+    monkeypatch.setattr(mind_rename, '_write_compose', real)
+    mind_rename.rollback(project, saved)
+    assert mind_rename.load(project, 'op-b')['stage'] == 'rolled_back'
+
+
+def test_a_rollback_puts_back_every_file_it_can_even_when_one_cannot_be(project, monkeypatch):
+    from tools import mind_rename
+    operation = _authorized(project)
+    _engine(project, monkeypatch)
+    mind_rename.rename_files(project, operation)
+
+    def stack_write_fails(root, old, new):
+        raise OSError('Read-only file system')
+    monkeypatch.setattr(mind_rename, '_patch_stack', stack_write_fails)
+
+    with pytest.raises(ValueError, match='stack file'):
+        mind_rename.rollback_files(project, operation)
+
+    assert (project / 'minds' / 'original' / 'runtime.yaml').is_file()
+    assert 'PROXY_TOKEN_ORIGINAL=unchanged-key' in (project / '.env').read_text()
+
+
+def test_the_renamed_mind_is_validated_and_started_from_a_file_that_names_no_approver_credential(
+        project, monkeypatch):
+    from tools import mind_rename
+    (project / 'docker-compose.yml').write_text(
+        'include:\n  - minds/original/container/compose.yaml\n'
+        'services:\n  hive-comms:\n    image: x\n    env_file:\n'
+        '      - path: /nowhere/approver.env\n        required: true\n'
+        'networks:\n  hivemind:\n    external: true\n')
+    state = _engine(project, monkeypatch)
+    operation = _authorized(project)
+
+    mind_rename.transition(project, operation)
+
+    compose_calls = [c for c in state['calls'] if c[1] == 'compose']
+    files = [c[c.index('-f') + 1] for c in compose_calls if '-f' in c]
+    assert files and all(f.endswith('stack.yml') for f in files)
+    for name in files:
+        text = open(name).read()
+        assert 'approver.env' not in text
+        document = yaml.safe_load(text)
+        assert document['include'] == [{'path': str(project / 'minds' / 'renamed' / 'container' / 'compose.yaml')}]
+        assert 'hivemind' in document['networks']
+    assert any(c[1:4] == ['compose', '-p', 'hivemind'] for c in compose_calls)
+    assert mind_rename.load(project, 'op-b')['stage'] == 'running'

@@ -750,6 +750,7 @@ async def registration_loop(
     max_delay: float = 60.0,
     heartbeat: float = 300.0,
     sleep=asyncio.sleep,
+    refused_fast_tries: int = 12,
 ) -> None:
     """Keep this mind registered for as long as it runs.
 
@@ -757,8 +758,12 @@ async def registration_loop(
     someone restarts it — that race is real on every reboot, since systemd
     wins against a compose stack. Unreachable or erroring comms is retried
     with doubling delays capped at `max_delay`. A rejection — comms refusing
-    the payload or the mind's key — retries at the slow heartbeat cadence
-    rather than stopping: this registration is the only channel by which the
+    the payload or the mind's key — is retried quickly at first (the same
+    doubling, for `refused_fast_tries` tries) and then at the slow heartbeat
+    cadence, and never stopped. The quick tries are for a mind that boots just
+    after a rename: the gateway still holds its old name for a moment and
+    refuses it, and waiting a whole heartbeat leaves it unregistered until
+    somebody restarts it. The slow cadence is for a refusal that does not clear: this registration is the only channel by which the
     gateway learns the credential the mind now demands back, so a loop that
     gives up leaves a mind that refuses every call the gateway makes, until
     somebody restarts it. Retrying once every `heartbeat` is not noise, it is
@@ -772,6 +777,7 @@ async def registration_loop(
     edited out from under the file.
     """
     delay = initial_delay
+    refused = 0
     while True:
         outcome = await register_with_broker(
             path, mind_name=mind_name, mind_id=mind_id, log=log
@@ -789,10 +795,16 @@ async def registration_loop(
                 log, "mind.register.rejected", level=logging.ERROR,
                 mind_id=mind_id,
             )
-            await sleep(heartbeat)
+            refused += 1
+            if refused <= refused_fast_tries:
+                await sleep(delay)
+                delay = min(delay * 2, max_delay)
+            else:
+                await sleep(heartbeat)
             continue
         if outcome == "registered":
             delay = initial_delay
+            refused = 0
             await sleep(heartbeat)
         else:
             await sleep(delay)
