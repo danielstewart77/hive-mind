@@ -12,10 +12,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from importlib import metadata
 
 PACKAGE = "hive-surfaces"
+#: The one place the expected version is read from when `--expect` is not given:
+#: the container's own environment, set by the release.
+EXPECT_ENV = "HIVE_SURFACES_EXPECTED_VERSION"
+
+
+class WrongVersion(RuntimeError):
+    """The container runs a different surfaces package than the release names."""
+
+
+def require_expected_at_start() -> str | None:
+    """Called by a bot before it starts. When the release names a version
+    (HIVE_SURFACES_EXPECTED_VERSION) and the installed one differs, or the
+    package is missing, the bot refuses to start with a plain error, so a
+    container on old code stops loudly instead of serving. Returns the installed
+    version. With no expected version set, returns it too and the caller logs
+    that nothing was checked."""
+    report, code = check(os.environ.get(EXPECT_ENV) or None)
+    if code:
+        raise WrongVersion(report["problem"])
+    return report["installed"]
 
 
 def installed_version() -> str | None:
@@ -44,7 +65,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--expect", help="the version this release names")
     args = parser.parse_args(argv)
-    report, code = check(args.expect)
+    expect = args.expect or os.environ.get(EXPECT_ENV)
+    if not expect:
+        print(json.dumps({"package": PACKAGE, "installed": installed_version(),
+                          "problem": f"no expected version: give --expect or set {EXPECT_ENV}; "
+                                     "a check against nothing would pass whatever is installed"}))
+        return 2
+    report, code = check(expect)
     print(json.dumps(report))
     return code
 

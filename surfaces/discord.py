@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 
 from hive_surfaces import configure, run_discord_bot
 
@@ -18,7 +19,10 @@ async def _run() -> None:
     # refuses every message rather than answering everyone's.
     configure(surface_config(SURFACE))
     # Said once at start, so the log names the code this container runs.
-    log.info("surface %s starting on hive-surfaces %s", SURFACE, version.installed_version())
+    installed = version.require_expected_at_start()
+    log.info("surface %s starting on hive-surfaces %s", SURFACE, installed)
+    if not os.environ.get(version.EXPECT_ENV):
+        log.warning("%s is not set: the surfaces version was reported, not checked", version.EXPECT_ENV)
     # And the claim before the first event, because adoption is what stops a
     # bot nobody has claimed from refusing its own owner. It retries on the
     # way: nothing orders this container after the gateway.

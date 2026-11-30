@@ -35,10 +35,39 @@ def test_a_container_without_the_package_is_reported_as_not_on_the_in_repo_surfa
         raise metadata.PackageNotFoundError(name)
     monkeypatch.setattr(version.metadata, "version", missing)
 
-    code = version.main([])
+    code = version.main(["--expect", "0.2.0"])
 
     report = json.loads(capsys.readouterr().out)
     assert code == 1 and report["installed"] is None and "not installed" in report["problem"]
+
+
+def test_a_check_with_no_expected_value_fails_rather_than_passing_whatever_is_installed(
+        monkeypatch, capsys):
+    monkeypatch.delenv(version.EXPECT_ENV, raising=False)
+
+    code = version.main([])
+
+    assert code == 2 and "no expected version" in json.loads(capsys.readouterr().out)["problem"]
+
+
+def test_the_expected_version_is_read_from_the_environment_when_not_given(monkeypatch, capsys):
+    monkeypatch.setenv(version.EXPECT_ENV, "0.0.1-not-this")
+
+    assert version.main([]) == 1
+
+
+@pytest.mark.parametrize("entry", ["telegram", "discord"])
+def test_a_bot_on_a_different_version_than_the_release_names_refuses_to_start(entry, monkeypatch):
+    import asyncio
+    import importlib
+
+    module = importlib.import_module(f"surfaces.{entry}")
+    monkeypatch.setenv(version.EXPECT_ENV, "0.0.1-not-this")
+    monkeypatch.setattr(module, "configure", lambda cfg: None)
+    monkeypatch.setattr(module, "surface_config", lambda surface: None)
+
+    with pytest.raises(version.WrongVersion, match="was not rebuilt"):
+        asyncio.run(module._run())
 
 
 @pytest.mark.parametrize("entry", ["telegram", "discord"])
@@ -56,6 +85,7 @@ def test_each_bot_logs_the_surfaces_version_when_it_starts(entry, monkeypatch, c
     monkeypatch.setattr(module.claims, "adopt_claim", nothing)
     monkeypatch.setattr(module, "configure", lambda cfg: None)
     monkeypatch.setattr(module, "surface_config", lambda surface: None)
+    monkeypatch.delenv(version.EXPECT_ENV, raising=False)
     caplog.set_level(logging.INFO, logger="hive-mind-surfaces")
 
     asyncio.run(module._run())
