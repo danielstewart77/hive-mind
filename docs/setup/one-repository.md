@@ -433,6 +433,26 @@ started from an older file passes until it is recreated; it does not follow a
 symlink inside a mounted folder it has no access to; and it does not move the
 install's settings file (a later item).
 
+### What no mind without the operator role may write (story 939)
+
+Such a mind keeps write access to the checkout and the Dev folder, so it can
+work, build and run tests. What it must not be able to write is anything an
+operator runs or trusts. Each of these is laid over, read-only, on top of the
+writable mount (Docker puts the narrower mount above the wider one), and an
+operator mind's own folder is laid over the same way. The list is
+`PROTECTED_IN_CHECKOUT` and `PROTECTED_IN_DEV` in
+`tools/stateless/mind_mounts/mind_mounts.py`, each entry with how it was found;
+the console keeps a copy that a test holds equal.
+
+`python3 tools/stateless/mind_mounts/mind_mounts.py check ...` names any such mind
+with a writable mount over, or inside, one of them. `... protect --root <install>`
+is a dry run that prints the read-only mounts to add; `--write` adds them and
+nothing else, and does not move any folder. The console refuses to give such a
+mind a writable folder that is, or is inside, one of them, and lays the rest over
+whenever it saves a mind's folders. No Docker socket, no privileged mode and no
+host process or network space for such a mind, and no volume two of them can both
+write (the shared codex install: mount it read-only for one of them).
+
 ## The work machine (the other machine)
 
 Written, not performed. There, there is no installer stack from this repository
