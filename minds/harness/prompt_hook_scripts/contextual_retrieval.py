@@ -483,6 +483,30 @@ def _no_key_notice(*whats: str) -> str:
     return failure_notice({w: why for w in whats})
 
 
+#: The memory store refuses a search query over 65,536 bytes. A message longer
+#: than this is searched on its beginning and its end, which keep the question
+#: and what it is about; the middle, usually pasted material, is left out. The
+#: mind is told, in the same message, that the search was on a cut.
+MAX_SEARCH_BYTES = 60000
+_KEEP_EACH_END = 20000
+
+
+def _search_query(prompt: str) -> tuple[str, str]:
+    """``(query, notice)``: the message itself and no notice when it fits, else
+    its first and last stretches and a plain-words notice saying so."""
+    raw = prompt.encode("utf-8")
+    if len(raw) <= MAX_SEARCH_BYTES:
+        return prompt, ""
+    head = raw[:_KEEP_EACH_END].decode("utf-8", errors="ignore")
+    tail = raw[-_KEEP_EACH_END:].decode("utf-8", errors="ignore")
+    notice = ("<memory-search-cut>\n"
+              f"This message is {len(raw):,} bytes, more than the memory store accepts "
+              "as a search. The memories shown were searched for on only its beginning "
+              "and its end; the middle was not searched. Say so to the user if it "
+              "matters.\n</memory-search-cut>")
+    return head + "\n...\n" + tail, notice
+
+
 def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
     """The memories most like the message and the people it names, with a
     notice first for whichever of the two could not be fetched."""
@@ -495,8 +519,9 @@ def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
     failures: dict[str, str] = {}
     memory_bullets = persons_block = ""
     k = 3
+    query, cut_notice = _search_query(prompt)
     try:
-        memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
+        memories = _retrieve(lucent_url, auth, query=query, k=k, min_score=0.50,
                              budget=budget)
         memories.sort(key=lambda m: -(m.get("score") or 0.0))
         memory_bullets = _bullets(memories[:k])
@@ -509,6 +534,8 @@ def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
     blocks = []
     if failures:
         blocks.append(failure_notice(failures))
+    if cut_notice and SEARCH not in failures:
+        blocks.append(cut_notice)
     if persons_block:
         blocks.append(persons_block)
     if memory_bullets:
