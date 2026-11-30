@@ -323,3 +323,46 @@ def test_list_form_environment_keeps_names_and_drops_values(tmp_path, monkeypatc
     record = rr.build_record(root, [], [], [])
     assert _service(record, "app")["env_var_names"] == ["API_KEY", "OTHER"]
     assert TOKEN not in json.dumps(record)
+
+
+# --- who holds the Docker socket (story 939) ---------------------------------------
+
+def _holder(name, running=True, socket=True):
+    mounts = [{"Type": "bind", "Source": "/var/run/docker.sock",
+               "Destination": "/var/run/docker.sock", "RW": True}] if socket else \
+             [{"Type": "bind", "Source": "/srv/x", "Destination": "/x", "RW": True}]
+    return {"Name": "/" + name, "State": {"Running": running}, "Mounts": mounts}
+
+
+def test_a_running_container_that_holds_the_docker_socket_and_is_not_named_is_listed_unnamed():
+    found = rr.socket_holders([_holder("hive-tools"), _holder("hive-mind-mcp"),
+                               _holder("nginx", socket=False)], [])
+
+    assert found["holders"] == ["hive-mind-mcp", "hive-tools"]
+    assert found["unnamed"] == ["hive-mind-mcp"]
+
+
+def test_naming_a_holder_on_purpose_makes_it_allowed_and_is_recorded():
+    found = rr.socket_holders([_holder("hive-tools"), _holder("homelab-dashboard")],
+                              ["homelab-dashboard"])
+
+    assert found["unnamed"] == [] and found["named_on_purpose"] == ["homelab-dashboard"]
+
+
+def test_a_stopped_container_does_not_hold_the_socket():
+    assert rr.socket_holders([_holder("hive-mind-mcp", running=False)], [])["holders"] == []
+
+
+def test_check_socket_fails_the_run_while_an_unnamed_holder_runs_and_the_record_still_prints(
+        tmp_path, monkeypatch, capsys):
+    root = _tree(tmp_path)
+    fake = Fake(root, config=_config(root, tmp_path / "src"))
+    fake._containers = lambda: [_holder("hive-mind-mcp")]
+    monkeypatch.setattr(rr, "run", fake)
+
+    code = rr.main(["--root", str(root), "--check-socket"])
+    captured = capsys.readouterr()
+
+    assert code == 1 and "hive-mind-mcp" in captured.err
+    assert json.loads(captured.out)["docker_socket"]["unnamed"] == ["hive-mind-mcp"]
+    assert rr.main(["--root", str(root), "--check-socket", "--known-socket-holder", "hive-mind-mcp"]) == 0
