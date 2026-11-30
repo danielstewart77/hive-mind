@@ -63,11 +63,16 @@ SCRIPTS = (
 #: Where a mind container sees the minds folder.
 DEFAULT_CONTAINER_MINDS_DIR = "/usr/src/app/minds"
 
+#: How long the harness lets the per-message memory entry run: at least the program's
+#: own longest time (a long message is searched in pieces, a few seconds each). The
+#: same figure the Claude and codex install step sets (prompt_hooks), compared by a test.
+MEMORY_TIMEOUT_SECONDS = 200
+
 #: Per event, the hook groups in order: ``(script, timeout seconds or None)``.
 #: A UserPromptSubmit hook holds the prompt, so each has a bound.
 EVENTS = {
     "Stop": [[("auto_remember.py", None), ("rotation_check.py", None)]],
-    "UserPromptSubmit": [[("contextual_retrieval.py", 200)], [("rotation_fire.py", 15)]],
+    "UserPromptSubmit": [[("contextual_retrieval.py", MEMORY_TIMEOUT_SECONDS)], [("rotation_fire.py", 15)]],
 }
 
 
@@ -131,6 +136,124 @@ def _merge_rotation_hooks(existing: dict, generated: dict,
     return result
 
 
+def _is_memory_entry(command: object) -> bool:
+    """The entry that sends memories and people: the per-message program, whether
+    called directly or through its older shell wrapper, but not the rules pieces."""
+    return (isinstance(command, str) and "contextual_retrieval" in command
+            and "--standing" not in command and "--session-start" not in command)
+
+
+def memory_timeouts(config: dict) -> list[object]:
+    """The timeout of each memory entry in a hook file's contents (None when it sets none)."""
+    return [hook.get("timeout")
+            for group in (config.get("hooks") or {}).get("UserPromptSubmit") or []
+            if isinstance(group, dict)
+            for hook in group.get("hooks") or []
+            if isinstance(hook, dict) and _is_memory_entry(hook.get("command"))]
+
+
+def _with_memory_timeout(config: dict) -> dict:
+    """The hook file's contents with every memory entry's timeout set and nothing
+    else changed."""
+    out = json.loads(json.dumps(config))
+    for group in out["hooks"]["UserPromptSubmit"]:
+        for hook in group.get("hooks") or []:
+            if _is_memory_entry(hook.get("command")):
+                hook["timeout"] = MEMORY_TIMEOUT_SECONDS
+    return out
+
+
+def timeout_drift(minds_dir: Path) -> list[str]:
+    """Every dsh mind whose hook file gives its memory entry a different timeout, as
+    ``<mind>: <what is wrong>``. Read-only; an unreadable file or one with no memory
+    entry is listed with the reason."""
+    out: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        path = mind / ".dsh" / "hooks.json"
+        if not path.is_file():
+            continue
+        try:
+            found = memory_timeouts(json.loads(path.read_text()))
+        except (ValueError, OSError) as exc:
+            out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
+            continue
+        if not found:
+            out.append(f"{mind.name}: its hook file has no memory entry to give the time to")
+        elif any(t != MEMORY_TIMEOUT_SECONDS for t in found):
+            shown = ", ".join("none set" if t is None else str(t) for t in found)
+            out.append(f"{mind.name}: memory entry timeout is {shown}; "
+                       f"it must be {MEMORY_TIMEOUT_SECONDS}")
+    return out
+
+
+#: The files the per-message memory program runs from, in a mind's hooks folder.
+MEMORY_PROGRAM_FILES = ("contextual_retrieval.py", "hive_mind_env.py", "save_notes.py")
+
+
+def _digest(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def program_drift(minds_dir: Path) -> list[str]:
+    """Every dsh mind whose memory program is not the tracked one, as
+    ``<mind>: <what is wrong>``. A mind running an older hand-kept copy (reached through
+    its own shell wrapper) is the case this exists for."""
+    out: list[str] = []
+    for mind in sorted(Path(minds_dir).iterdir()):
+        hooks = mind / ".dsh" / "hooks"
+        if not (mind / ".dsh" / "hooks.json").is_file():
+            continue
+        wrong = [n for n in MEMORY_PROGRAM_FILES
+                 if not (hooks / n).is_file() or _digest(hooks / n) != _digest(SCRIPTS_DIR / n)]
+        if wrong:
+            out.append(f"{mind.name}: its memory program is not the tracked copy "
+                       f"({', '.join(wrong)} differ or are missing)")
+    return out
+
+
+def install_memory_entry(mind: str, minds_dir: Path) -> dict:
+    """Bring only this mind's memory program up to date: the tracked program files (what
+    they replace is kept beside them as ``<name>.before-install``) and the timeout of the
+    memory entry in its hook file. Nothing else is touched, so a mind with a rotation
+    check of its own does not get a second one. A shell wrapper that runs the program
+    keeps working, since it runs the file placed here. Raises ``ValueError`` saying why
+    when the mind has no hook file, no memory entry, or a file that cannot be read."""
+    home = profile_dir(mind, minds_dir).parent.parent
+    config_path = home / "hooks.json"
+    if not config_path.is_file():
+        raise ValueError(f"{mind} has no hook file at {config_path}")
+    try:
+        original = config_path.read_text()
+        config = json.loads(original)
+    except ValueError as exc:
+        raise ValueError(f"{config_path} could not be read as JSON: {exc}") from exc
+    if not isinstance(config, dict) or not memory_timeouts(config):
+        raise ValueError(f"{config_path} has no memory entry, so its timeout could not be "
+                         f"set to {MEMORY_TIMEOUT_SECONDS}")
+    hooks_dir = home / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    replaced = []
+    for name in MEMORY_PROGRAM_FILES:
+        out = hooks_dir / name
+        if out.is_file() and _digest(out) == _digest(SCRIPTS_DIR / name):
+            continue
+        if out.is_file():
+            backup = out.with_name(out.name + ".before-install")
+            n = 0
+            while backup.exists():
+                n += 1
+                backup = out.with_name(f"{out.name}.before-install.{n}")
+            shutil.copyfile(out, backup)
+        shutil.copyfile(SCRIPTS_DIR / name, out)
+        out.chmod(0o755)
+        replaced.append(name)
+    encoded = json.dumps(_with_memory_timeout(config), indent=2) + "\n"
+    if encoded != original:
+        config_path.write_text(encoded)
+    return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original}
+
+
 def write_hooks(mind: str, minds_dir: Path,
                 container_minds_dir: str = DEFAULT_CONTAINER_MINDS_DIR,
                 *, python: str = "/opt/venv/bin/python",
@@ -161,6 +284,7 @@ def write_hooks(mind: str, minds_dir: Path,
         if not isinstance(existing, dict):
             raise ValueError(f"dsh hooks configuration must be a JSON object: {config_path}")
         merged = _merge_rotation_hooks(existing, generated, managed_scripts)
+        merged = _with_memory_timeout(merged)
         encoded = json.dumps(merged, indent=2) + "\n"
         written = encoded != original
     else:
@@ -168,7 +292,12 @@ def write_hooks(mind: str, minds_dir: Path,
         written = True
     if written:
         config_path.write_text(encoded)
+    # A file with no memory entry cannot be given the time; that is said, never skipped.
+    problem = ("" if memory_timeouts(json.loads(encoded)) else
+               f"{config_path} has no memory entry, so its timeout could not be set to "
+               f"{MEMORY_TIMEOUT_SECONDS}")
     return {
+        "memory_timeout_problem": problem,
         "mind": mind,
         "hooks_dir": str(hooks_dir),
         "hooks_config": str(config_path),
@@ -183,14 +312,36 @@ def main(argv: list[str] | None = None) -> int:
         prog="python3 -m minds.harness.dsh_hooks",
         description="Write <out>/<mind>/.dsh/hooks/ and <out>/<mind>/.dsh/hooks.json.",
     )
-    parser.add_argument("--mind", required=True, help="the mind's folder name")
+    parser.add_argument("--mind", required=False, default="", help="the mind's folder name")
     parser.add_argument("--out", required=True, type=Path,
                         help="the minds folder the mind's own folder sits in")
     parser.add_argument("--container-minds-dir", default=DEFAULT_CONTAINER_MINDS_DIR,
                         help="where the mind's container sees that minds folder")
     parser.add_argument("--python", default="/opt/venv/bin/python",
                         help="the mind application's Python interpreter for policy hooks")
+    parser.add_argument("--check", action="store_true",
+                        help="change nothing; list every mind in --out whose memory "
+                             "entry timeout or memory program differs, and exit 1 if any does")
+    parser.add_argument("--memory-entry-only", action="store_true",
+                        help="bring only this mind's memory program and its entry's timeout "
+                             "up to date, for a mind that keeps hooks of its own")
     args = parser.parse_args(argv)
+    if args.check:
+        drift = timeout_drift(args.out) + program_drift(args.out)
+        for line in drift:
+            print(f"WARNING: {line}")
+        return 1 if drift else 0
+    if not args.mind:
+        parser.error("--mind is required unless --check is given")
+    if args.memory_entry_only:
+        try:
+            print(json.dumps(install_memory_entry(args.mind, args.out)))
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"error": str(exc)}))
+            print(f"ERROR: {args.mind}: the memory program and its timeout were NOT "
+                  f"brought up to date: {exc}", file=sys.stderr)
+            return 3
+        return 0
     try:
         result = write_hooks(args.mind, args.out, args.container_minds_dir,
                              python=args.python)
@@ -198,6 +349,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": str(exc)}))
         return 2
     print(json.dumps(result))
+    if result.get("memory_timeout_problem"):
+        print(f"ERROR: {args.mind}: {result['memory_timeout_problem']}", file=sys.stderr)
+        return 3
     return 0
 
 
