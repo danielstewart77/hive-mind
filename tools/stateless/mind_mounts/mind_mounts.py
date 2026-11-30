@@ -533,7 +533,47 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
             "operators": sorted(set(skipped)), "findings": findings, "pending": pending}
 
 
-def drop_admin(root: Path, compose_files: list[Path], write: bool = False) -> dict[str, Any]:
+_ADMIN_LINE = re.compile(r"""^\s*(?:-\s*)?["']?(%s)["']?\s*[=:]""" % "|".join(ADMIN_ENV))
+
+
+def _admin_name(line: str) -> str | None:
+    """The administrator variable a line of a container file or an env file sets,
+    in list style (`- NAME=...`), dictionary style (`NAME: ...`) or plain
+    `NAME=...`; None for any other line."""
+    found = _ADMIN_LINE.match(line)
+    return found.group(1) if found else None
+
+
+def drop_admin_from_env_files(paths: list[Path], write: bool = False) -> list[dict]:
+    """Remove the administrator credential's line from plain env files (the
+    Skippy and Mordecai ones the console's credentials page lists). The value is
+    never read or printed. An unreadable file is a problem on the report, never
+    skipped quietly."""
+    changes = []
+    for path in paths:
+        try:
+            lines = path.read_text().splitlines(keepends=True)
+        except OSError as exc:
+            changes.append({"file": str(path), "removed": [], "written": False,
+                            "problem": f"cannot read it: {exc}"})
+            continue
+        kept = [l for l in lines if not _admin_name(l)]
+        removed = [n for n in map(_admin_name, lines) if n]
+        if not removed:
+            continue
+        problem = None
+        if write:
+            try:
+                path.write_text("".join(kept))
+            except OSError as exc:
+                problem = f"cannot write it: {exc}"
+        changes.append({"file": str(path), "removed": removed,
+                        "written": write and problem is None, **({"problem": problem} if problem else {})})
+    return changes
+
+
+def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
+               env_files: list[Path] = ()) -> dict[str, Any]:
     """Remove the administrator credential's line from every mind's container
     file (a dry run unless `write`). Only those lines go, nothing else changes,
     and a result that no longer parses is never written. The value is never read
@@ -547,9 +587,9 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False) -> di
             continue
         out, removed = [], []
         for line in path.read_text().splitlines(keepends=True):
-            entry = line.strip()
-            if entry.startswith("-") and entry[1:].strip().partition("=")[0] in ADMIN_ENV:
-                removed.append(entry[1:].strip().partition("=")[0])
+            name = _admin_name(line)
+            if name:
+                removed.append(name)
                 continue
             out.append(line)
         if removed:
@@ -561,7 +601,8 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False) -> di
             if write:
                 path.write_text(text)
             changes.append({"file": str(path), "removed": removed, "written": write})
-    return {"ok": True, "changes": changes}
+    changes += drop_admin_from_env_files(list(env_files), write)
+    return {"ok": not any(c.get("problem") for c in changes), "changes": changes}
 
 
 def _default_compose(root: Path) -> list[Path]:
@@ -589,6 +630,9 @@ def _parser() -> argparse.ArgumentParser:
                        "every mind's container file (a dry run unless --write)")
     d.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
     d.add_argument("--compose", action="append", default=[])
+    d.add_argument("--env-file", action="append", default=[],
+                   help="a plain env file to remove it from too (the Skippy and Mordecai "
+                        "ones the credentials page lists); repeatable")
     d.add_argument("--write", action="store_true", help="really edit the files")
     c.add_argument("--strict-pending", action="store_true",
                    help="also fail on what `pending` lists")
@@ -604,12 +648,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             root = Path(os.path.realpath(args.root))
             files = [Path(f) for f in args.compose] or _default_compose(root)
-            report = drop_admin(root, files, args.write)
+            report = drop_admin(root, files, args.write, [Path(f) for f in args.env_file])
         except Stop as exc:
             print(json.dumps({"error": str(exc), "kind": "Stop"}))
             return 2
         print(json.dumps(report, indent=2))
-        return 0
+        return 0 if report["ok"] else 1
     try:
         root = Path(os.path.realpath(args.root))
         files = [Path(f) for f in args.compose] or _default_compose(root)

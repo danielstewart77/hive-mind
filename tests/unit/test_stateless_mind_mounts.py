@@ -324,3 +324,42 @@ def test_drop_admin_removes_only_the_administrator_line_and_the_file_still_parse
 
     code, report = _check(root, "--operators", "nobody", capsys=capsys)
     assert not any(f["entry"] == "COMMS_ADMIN_BEARER_TOKEN" for f in report["findings"])
+
+
+def test_drop_admin_removes_a_dictionary_style_entry_and_leaves_the_rest(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own(root, "ada"))
+    path.write_text(yaml.safe_dump({"services": {"ada": {
+        "environment": {"MIND_NAME": "ada", "MIND_ID": "id-ada", "MIND_KEY_FILE": "/run/mind-key/key",
+                        "COMMS_ADMIN_BEARER_TOKEN": "${COMMS_ADMIN_BEARER_TOKEN}", "KEEP": "1"},
+        "volumes": _own(root, "ada")}}}, sort_keys=False))
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    after = yaml.safe_load(path.read_text())["services"]["ada"]["environment"]
+    assert code == 0 and "COMMS_ADMIN_BEARER_TOKEN" not in after and after["KEEP"] == "1"
+
+
+def test_drop_admin_removes_the_line_from_a_plain_env_file_and_keeps_the_other_lines(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    env = tmp_path / "skippy.env"
+    env.write_text("A=1\nCOMMS_ADMIN_BEARER_TOKEN=not-printed\nB=2\n")
+
+    dry = mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(env)])
+    out = capsys.readouterr().out
+    assert dry == 0 and "COMMS_ADMIN_BEARER_TOKEN" in out and "not-printed" not in out
+    assert "not-printed" in env.read_text()                  # a dry run writes nothing
+
+    mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(env), "--write"])
+    capsys.readouterr()
+    assert env.read_text() == "A=1\nB=2\n"
+
+
+def test_drop_admin_reports_an_env_file_it_cannot_read_and_fails(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(tmp_path / "gone.env")])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and "cannot read it" in out["changes"][0]["problem"]
