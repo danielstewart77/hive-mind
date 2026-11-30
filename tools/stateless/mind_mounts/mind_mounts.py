@@ -577,6 +577,27 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     "is writable, and a mind without the operator role may write only its own "
                     "folder and what is granted on purpose: make it read-only (`:ro`) or ask "
                     "an operator to grant it")
+            # The folder it may write holds the file that defines its own mounts
+            # (container/compose.yaml). A mind that could edit it could remove its
+            # own protection, or widen its mounts, and the next recreate would
+            # carry that out: so that folder is laid read-only over its own folder.
+            # The stack file and this checker live in the checkout, read-only.
+            container_dir = os.path.join(own_folder, "container")
+            volumes_seen = []
+            for source, target, text, writable, is_host in _volume_entries(service):
+                try:
+                    volumes_seen.append((_norm(expand(source, env), path.parent, maps) if is_host else None,
+                                         writable))
+                except Unresolved:
+                    continue
+            gives_own_folder = any(w and wr and _within(container_dir, w)
+                                   for w, wr in volumes_seen)
+            has_own_container_ro = any(w == container_dir and not wr for w, wr in volumes_seen)
+            if gives_own_folder and not has_own_container_ro:
+                add(findings, "mount", f"minds/{name}/container",
+                    "is writable through the mind's own folder: it holds the file that defines this "
+                    "mind's own mounts, so the mind could remove its own protection. Mount "
+                    f"minds/{name}/container read-only over it")
             for key in _PRIVILEGE_KEYS:
                 if service.get(key):
                     add(findings, "privilege", key,
@@ -689,6 +710,7 @@ def make_read_only(root: Path, compose_files: list[Path], env_file: Path | None,
                 continue
             first, stop, item = vol
             made, problems, checkout_ro, has_own, has_training = [], [], False, False, False
+            has_own_container = False
             for i in range(first, stop):
                 entry = lines[i].strip()
                 if not entry.startswith("-"):
@@ -712,6 +734,8 @@ def make_read_only(root: Path, compose_files: list[Path], env_file: Path | None,
                     checkout_ro = True
                 if where == own:
                     has_own = True
+                if where == os.path.join(own, "container") and "ro" in options:
+                    has_own_container = True
                 if where.rstrip("/").endswith("/data/training"):
                     has_training = True
                 if "ro" in options or source == "/dev/null" or (source, target) in allowed or _within(where, own):
@@ -759,6 +783,9 @@ def make_read_only(root: Path, compose_files: list[Path], env_file: Path | None,
             added = []
             if checkout_ro and not has_own:
                 added.append(f"${{HOST_PROJECT_DIR:-.}}/minds/{name}:/usr/src/app/minds/{name}:rw")
+            if (checkout_ro or has_own) and not has_own_container:
+                added.append(f"${{HOST_PROJECT_DIR:-.}}/minds/{name}/container:"
+                             f"/usr/src/app/minds/{name}/container:ro")
             if checkout_ro and not has_training:
                 added.append("${HOST_PROJECT_DIR:-.}/data/training:/usr/src/app/data/training:rw")
             if added:

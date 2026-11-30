@@ -61,6 +61,7 @@ def _fragment(root: Path, name: str, volumes: list[str], environment=()) -> Path
 
 def _own(root: Path, name: str) -> list[str]:
     return [f"{root}/minds/{name}:/usr/src/app/minds/{name}:rw",
+            f"{root}/minds/{name}/container:/usr/src/app/minds/{name}/container:ro",
             f"{root}/keys/{name}:/run/mind-key:ro"]
 
 
@@ -295,6 +296,7 @@ NO_GRANTS: dict = {"*": []}
 
 def _own_ro_checkout(root: Path, name: str, *extra: str) -> list[str]:
     return [f"{root}:/usr/src/app:ro", f"{root}/minds/{name}:/usr/src/app/minds/{name}:rw",
+            f"{root}/minds/{name}/container:/usr/src/app/minds/{name}/container:ro",
             f"{root}/keys/{name}:/run/mind-key:ro", *extra]
 
 
@@ -436,3 +438,33 @@ def test_make_read_only_leaves_a_mind_whose_keyring_has_not_been_moved_exactly_a
 
     assert code == 1 and path.read_text() == before
     assert "keyring is inside the shared checkout" in out["changes"][0]["problems"][0]["problem"]
+
+
+def test_a_mind_that_can_write_the_file_defining_its_own_mounts_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", [f"{root}:/usr/src/app:ro", f"{root}/minds/ada:/usr/src/app/minds/ada:rw",
+                            f"{root}/keys/ada:/run/mind-key:ro"])
+
+    code, report = _check_with(tmp_path, root, NO_GRANTS, capsys)
+
+    assert any(f["entry"] == "minds/ada/container" and "remove its own protection" in f["reasons"][0]
+               for f in report["findings"])
+
+
+def test_make_read_only_lays_the_mind_own_container_folder_read_only_over_its_own_folder(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    keyring = root / "minds" / "ada" / "data" / "keyring" / "python_keyring"
+    keyring.mkdir(parents=True)
+    (keyring / "keyring_pass.cfg").write_text("[x]\n")
+    path = _fragment(root, "ada", [f"{root}:/usr/src/app:rw", f"{root}/keys/ada:/run/mind-key:ro"],
+                     environment=["KEY_RING=/usr/src/app/data/keyring"])
+    grants = {"*": [{"source": f"{root}/data/training", "target": "/usr/src/app/data/training"}]}
+    mind_mounts.GRANTS_FILE = _grants_file(tmp_path, grants)
+
+    mind_mounts.main(["make-read-only", "--root", str(root), "--operators", "nobody", "--write"])
+    capsys.readouterr()
+
+    assert "${HOST_PROJECT_DIR:-.}/minds/ada/container:/usr/src/app/minds/ada/container:ro" \
+        in yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    code, report = _check_with(tmp_path, root, grants, capsys)
+    assert not any("remove its own protection" in r for f in report["findings"] for r in f["reasons"])

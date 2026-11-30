@@ -75,6 +75,9 @@ services:
       - ${HOST_CODE_DIR:?set HOST_CODE_DIR to a clean clone of the repository}:/usr/src/app:ro
       - ${HOST_PROJECT_DIR:-.}/minds/example:/usr/src/app/minds/example:rw
       - ${HOST_PROJECT_DIR:-.}/minds/example/.claude:/home/hivemind/.claude-config:rw
+      # The file that defines this mind's own mounts, read-only over its own
+      # folder: the mind must not be able to remove its own protection.
+      - ${HOST_PROJECT_DIR:-.}/minds/example/container:/usr/src/app/minds/example/container:ro
       # This mind's own key folder and no other mind's.
       - ${HOST_KEY_DIR:?set HOST_KEY_DIR to a folder outside the checkout}/example:/run/mind-key:ro
       # The dsh harness tree, read-only: a launcher must not rewrite the tree
