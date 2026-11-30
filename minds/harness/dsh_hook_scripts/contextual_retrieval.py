@@ -570,30 +570,124 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
     return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
 
 
-#: The memory store refuses a search query over 65,536 bytes, and the time it
-#: takes to turn a message into a vector grows with its length (measured on 29
-#: November 2026: 0.7 seconds at 8,000 bytes, 2.7 at 60,000). A message longer
-#: than MAX_SEARCH_BYTES is searched on its last SEARCH_TAIL_BYTES, which is what
-#: a person means by a long message with the question at the end; the earlier
-#: part, usually pasted material, is left out. The mind is told, in the same
-#: message, that the search was on a cut.
-MAX_SEARCH_BYTES = 60000
-SEARCH_TAIL_BYTES = 8000
+#: The memory store refuses a search query over 65,536 bytes, and no part of a
+#: message may be left out of the search because of that (Daniel, 29 November
+#: 2026: "there is zero cutoff"). A message up to WHOLE_BYTES is searched in one
+#: query. A longer one is split into pieces of about PIECE_BYTES, each ending at a
+#: paragraph, line or sentence break where there is one, each starting
+#: OVERLAP_BYTES before the last one ended so nothing is lost at a join; every
+#: piece is searched, one after another (the shared embedding service answers one
+#: request at a time, so asking in parallel would only starve every other mind),
+#: and the answers are merged by relevance without repeats. If the program's time
+#: runs out first, or a piece fails, the mind is told exactly which parts were and
+#: were not searched.
+WHOLE_BYTES = 60000
+PIECE_BYTES = 32000
+OVERLAP_BYTES = 400
+
+_BREAKS = (b"\n\n", b"\n", b". ", b"? ", b"! ", b"; ", b", ", b" ")
 
 
-def _search_query(prompt: str) -> tuple[str, str]:
-    """``(query, notice)``: the message itself and no notice when it fits, else
-    its last stretch and a plain-words notice saying so."""
-    raw = prompt.encode("utf-8")
-    if len(raw) <= MAX_SEARCH_BYTES:
-        return prompt, ""
-    tail = raw[-SEARCH_TAIL_BYTES:].decode("utf-8", errors="ignore")
-    notice = ("<memory-search-cut>\n"
-              f"This message is {len(raw):,} bytes, more than the memory store accepts "
-              "as a search. The memories shown were searched for on only its last "
-              f"{SEARCH_TAIL_BYTES:,} bytes; everything before that was not searched. "
-              "Say so to the user if it matters.\n</memory-search-cut>")
-    return tail, notice
+def _char_start(raw: bytes, at: int) -> int:
+    """`at`, moved forward to where a character begins."""
+    while at < len(raw) and (raw[at] & 0xC0) == 0x80:
+        at += 1
+    return at
+
+
+def _split_message(text: str, size: int = PIECE_BYTES,
+                   overlap: int = OVERLAP_BYTES) -> list[tuple[int, int, str]]:
+    """``[(first byte, last byte + 1, text)]`` pieces that together cover every
+    byte of the message, each about `size` bytes, each overlapping the one before
+    by `overlap` bytes. A message that fits in one piece is one piece."""
+    raw = text.encode("utf-8")
+    if len(raw) <= size:
+        return [(0, len(raw), text)]
+    pieces: list[tuple[int, int, str]] = []
+    start = 0
+    while True:
+        target = start + size
+        if target >= len(raw):
+            end = len(raw)
+        else:
+            end = 0
+            window_start = start + size // 2
+            for mark in _BREAKS:
+                found = raw.rfind(mark, window_start, target)
+                if found != -1:
+                    end = found + len(mark)
+                    break
+            if not end:
+                end = target
+                while end > window_start and (raw[end] & 0xC0) == 0x80:
+                    end -= 1
+        pieces.append((start, end, raw[start:end].decode("utf-8", errors="replace")))
+        if end >= len(raw):
+            return pieces
+        start = _char_start(raw, max(end - overlap, start + 1))
+
+
+def _search_order(count: int) -> list[int]:
+    """The last piece first (a long message's question is at its end), then the
+    first, then the rest in order."""
+    if count <= 1:
+        return list(range(count))
+    return [count - 1, *range(count - 1)]
+
+
+def _relevance(row: dict) -> float:
+    debug = row.get("debug") or {}
+    for value in (row.get("score"), debug.get("cosine")):
+        if isinstance(value, (int, float)):
+            return float(value)
+    return 0.0
+
+
+def _merge(rows: list[dict], k: int) -> list[dict]:
+    """The most relevant rows of all the pieces, each memory once."""
+    best: dict[str, dict] = {}
+    for row in rows:
+        key = (row.get("content") or "").strip()
+        if key and (key not in best or _relevance(row) > _relevance(best[key])):
+            best[key] = row
+    return sorted(best.values(), key=_relevance, reverse=True)[:k]
+
+
+def _part(piece: tuple[int, int, str], number: int, count: int) -> str:
+    return f"part {number} of {count} (bytes {piece[0]:,} to {piece[1]:,})"
+
+
+def _search_all(prompt: str, search_piece, budget: "Budget | None", k: int,
+                bearer: str = "") -> tuple[list[dict], str]:
+    """``(memories, problem)``: the memories most like the whole message, and, when
+    some of it could not be searched, a plain-words account of what was and was
+    not. ``problem`` is empty when every part was searched."""
+    pieces = _split_message(prompt)
+    count = len(pieces)
+    done: list[int] = []
+    rows: list[dict] = []
+    why = ""
+    for index in _search_order(count):
+        if budget is not None and budget.left() <= 0.3:
+            why = "the program ran out of its own time"
+            break
+        try:
+            rows.extend(search_piece(pieces[index][2]))
+        except Exception as exc:  # noqa: BLE001 - named in the notice
+            why = _reason(exc, bearer)
+            break
+        done.append(index)
+    if not why:
+        return _merge(rows, k), ""
+    if count == 1:
+        return [], why
+    left_out = [i for i in range(count) if i not in done]
+    total = len(prompt.encode("utf-8"))
+    searched = ", ".join(_part(pieces[i], i + 1, count) for i in sorted(done)) or "none"
+    missed = ", ".join(_part(pieces[i], i + 1, count) for i in left_out)
+    return _merge(rows, k), (
+        f"this message is {total:,} bytes, too long for one search, so it was split into "
+        f"{count} parts. Searched: {searched}. NOT searched: {missed}. Why: {why}")
 
 
 def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
@@ -634,12 +728,14 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
         failures[RULES] = _reason(exc, bearer)
 
     k = 5
-    query, cut_notice = _search_query(prompt)
     try:
-        memories = _retrieve(lucent_url, auth, query=query, k=k, min_score=0.50,
-                             mind_id=mind_id, budget=budget)
-        # Hybrid endpoint pre-orders by bucket; preserve that order for clarity.
+        memories, problem = _search_all(
+            prompt, lambda piece: _retrieve(lucent_url, auth, query=piece, k=k, min_score=0.50,
+                                            mind_id=mind_id, budget=budget),
+            budget, k, bearer)
         memory_bullets = _bullets_debug(memories[:k])
+        if problem:
+            failures[SEARCH] = problem
     except Exception as exc:
         failures[SEARCH] = _reason(exc, bearer)
 
@@ -651,8 +747,6 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     blocks = []
     if failures:
         blocks.append(failure_notice(failures))
-    if cut_notice and SEARCH not in failures:
-        blocks.append(cut_notice)
     if standing_bullets:
         blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
     if persons_block:
