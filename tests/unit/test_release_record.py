@@ -366,3 +366,20 @@ def test_check_socket_fails_the_run_while_an_unnamed_holder_runs_and_the_record_
     assert code == 1 and "hive-mind-mcp" in captured.err
     assert json.loads(captured.out)["docker_socket"]["unnamed"] == ["hive-mind-mcp"]
     assert rr.main(["--root", str(root), "--check-socket", "--known-socket-holder", "hive-mind-mcp"]) == 0
+
+
+@pytest.mark.parametrize("source", ["/var/run", "/run", "/", "/var", "/run/user/1000",
+                                    "/run/user/1000/docker.sock", "/run/user", "/var/run/"])
+def test_a_container_holding_the_socket_through_a_parent_folder_or_a_rootless_path_is_listed(source):
+    holder = {"Name": "/sneaky", "State": {"Running": True},
+              "Mounts": [{"Type": "bind", "Source": source, "Destination": "/host", "RW": True}]}
+
+    assert rr.socket_holders([holder], [])["unnamed"] == ["sneaky"]
+
+
+@pytest.mark.parametrize("source", ["/var/run/other", "/run/user/1000/other", "/srv/run", "/var/lib"])
+def test_a_folder_that_does_not_contain_the_socket_is_not_listed(source):
+    holder = {"Name": "/fine", "State": {"Running": True},
+              "Mounts": [{"Type": "bind", "Source": source, "Destination": "/x", "RW": True}]}
+
+    assert rr.socket_holders([holder], [])["holders"] == []

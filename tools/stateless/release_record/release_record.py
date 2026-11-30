@@ -602,6 +602,24 @@ def container_only(name: str, c: dict, cache: dict, images: dict) -> dict:
     }
 
 
+def _reaches_socket(path: str) -> bool:
+    """Whether a host path is a Docker socket or a folder that contains one: the
+    root, /var, /var/run, /run, /run/user, a rootless user's runtime folder
+    (/run/user/<uid>) and the sockets themselves."""
+    p = os.path.normpath(path) if path else ""
+    if not p.startswith("/"):
+        return False
+    if p in _SOCKET_PATHS:
+        return True
+    if any(sock == p or sock.startswith(p.rstrip("/") + "/") for sock in _SOCKET_PATHS):
+        return True
+    parts = p.strip("/").split("/")
+    if parts[:2] == ["run", "user"]:
+        # /run/user, /run/user/<uid>, /run/user/<uid>/docker.sock
+        return len(parts) <= 3 or (len(parts) == 4 and parts[3] == "docker.sock")
+    return False
+
+
 def socket_holders(containers: list[dict], named: list[str]) -> dict:
     """Which running containers mount the host's Docker socket, and which of them
     nobody has named. Read from `docker inspect`, never from a compose file: an
@@ -612,7 +630,7 @@ def socket_holders(containers: list[dict], named: list[str]) -> dict:
         if not (c.get("State") or {}).get("Running"):
             continue
         for m in c.get("Mounts") or []:
-            if str(m.get("Source", "")) in _SOCKET_PATHS or str(m.get("Destination", "")) in _SOCKET_PATHS:
+            if _reaches_socket(str(m.get("Source", ""))) or str(m.get("Destination", "")) in _SOCKET_PATHS:
                 holders.append(str(c.get("Name", "")).lstrip("/"))
                 break
     holders = sorted(set(holders))
