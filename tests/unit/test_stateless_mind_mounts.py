@@ -108,7 +108,7 @@ def test_a_mind_with_the_operator_role_is_never_listed_and_the_role_is_read_from
         tmp_path, capsys):
     root = _install(tmp_path)
     _fragment(root, "ada", [f"{root}:/usr/src/app:rw", *_own(root, "ada")],
-              environment=[f"COMMS_ADMIN_BEARER_TOKEN={ADMIN}"])
+              environment=["SOME_API_KEY=a-credential-an-operator-may-hold"])
     _fragment(root, "bea", [f"{root}:/usr/src/app:rw", *_own(root, "bea")])
 
     code, report = _check(root, "--operators", "id-ada", capsys=capsys)
@@ -468,3 +468,147 @@ def test_make_read_only_lays_the_mind_own_container_folder_read_only_over_its_ow
         in yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
     code, report = _check_with(tmp_path, root, grants, capsys)
     assert not any("remove its own protection" in r for f in report["findings"] for r in f["reasons"])
+
+
+# --- no administrator credential in any container file (story 938) ------------------
+
+def test_a_mind_handed_the_administrator_credential_is_named_even_with_the_operator_role(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _fragment(root, "ada", _own(root, "ada"), environment=[f"COMMS_ADMIN_BEARER_TOKEN={ADMIN}"])
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert code == 1 and report["operators"] == ["ada"]
+    assert [f["entry"] for f in report["findings"]] == ["COMMS_ADMIN_BEARER_TOKEN"]
+    assert "administrator credential" in report["findings"][0]["reasons"][0]
+    assert ADMIN not in json.dumps(report)
+
+
+def test_drop_admin_removes_only_the_administrator_line_and_the_file_still_parses(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = _fragment(root, "ada", _own(root, "ada"),
+                     environment=["COMMS_ADMIN_BEARER_TOKEN=${COMMS_ADMIN_BEARER_TOKEN}", "KEEP=1"])
+    _fragment(root, "bea", _own(root, "bea"))
+    before = path.read_text()
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root)])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before          # a dry run writes nothing
+    assert dry["changes"][0]["removed"] == ["COMMS_ADMIN_BEARER_TOKEN"]
+
+    mind_mounts.main(["drop-admin", "--root", str(root), "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())["services"]["ada"]["environment"]
+    assert after == [e for e in yaml.safe_load(before)["services"]["ada"]["environment"]
+                     if not e.startswith("COMMS_ADMIN_BEARER_TOKEN")]
+    assert "KEEP=1" in after
+
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+    assert not any(f["entry"] == "COMMS_ADMIN_BEARER_TOKEN" for f in report["findings"])
+
+
+def test_drop_admin_removes_a_dictionary_style_entry_and_leaves_the_rest(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own(root, "ada"))
+    path.write_text(yaml.safe_dump({"services": {"ada": {
+        "environment": {"MIND_NAME": "ada", "MIND_ID": "id-ada", "MIND_KEY_FILE": "/run/mind-key/key",
+                        "COMMS_ADMIN_BEARER_TOKEN": "${COMMS_ADMIN_BEARER_TOKEN}", "KEEP": "1"},
+        "volumes": _own(root, "ada")}}}, sort_keys=False))
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    after = yaml.safe_load(path.read_text())["services"]["ada"]["environment"]
+    assert code == 0 and "COMMS_ADMIN_BEARER_TOKEN" not in after and after["KEEP"] == "1"
+
+
+def test_drop_admin_removes_the_line_from_a_plain_env_file_and_keeps_the_other_lines(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    env = tmp_path / "skippy.env"
+    env.write_text("A=1\nCOMMS_ADMIN_BEARER_TOKEN=not-printed\nB=2\n")
+
+    dry = mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(env)])
+    out = capsys.readouterr().out
+    assert dry == 0 and "COMMS_ADMIN_BEARER_TOKEN" in out and "not-printed" not in out
+    assert "not-printed" in env.read_text()                  # a dry run writes nothing
+
+    mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(env), "--write"])
+    capsys.readouterr()
+    assert env.read_text() == "A=1\nB=2\n"
+
+
+def test_drop_admin_reports_an_env_file_it_cannot_read_and_fails(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root), "--env-file", str(tmp_path / "gone.env")])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and "cannot read it" in out["changes"][0]["problem"]
+
+
+# --- the tools' source is out of every mind's reach (story 891) ---------------------
+
+def _with_tools(root: Path) -> Path:
+    tools = root / "modules" / "hive-tools"
+    tools.mkdir(parents=True)
+    (tools / "hitl.py").write_text("# approval\n")
+    return tools
+
+
+def test_a_mind_that_mounts_the_dev_folder_holding_the_tools_source_is_named_even_with_the_operator_role(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert code == 1 and report["operators"] == ["ada"]
+    assert any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_tmpfs_over_the_tools_source_makes_the_same_mount_pass(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+    doc = yaml.safe_load(path.read_text())
+    doc["services"]["ada"]["tmpfs"] = [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    path.write_text(yaml.safe_dump(doc))
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert not any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_hide_tools_adds_the_hiding_entry_to_a_container_file_and_changes_nothing_else(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root)])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before          # a dry run writes nothing
+    assert dry["changes"][0]["add"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())
+    assert after["services"]["ada"]["tmpfs"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    assert after["services"]["ada"]["volumes"] == yaml.safe_load(before)["services"]["ada"]["volumes"]
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])      # nothing more to add
+    assert json.loads(capsys.readouterr().out)["changes"] == []
+
+
+def test_a_mount_of_the_tools_source_itself_cannot_be_hidden_and_is_reported(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    tools = _with_tools(root)
+    _fragment(root, "ada", [f"{tools}:/tools:rw", *_own(root, "ada")])
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root)])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and "remove this mount" in out["changes"][0]["problem"]

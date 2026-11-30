@@ -28,8 +28,12 @@ What it lists, for a mind without the operator role:
   The mind's one key reaches it as the file named by `MIND_KEY_FILE`, which is
   not a credential and is allowed.
 
-Operator minds are never limited: they are left out of the findings and named
-under `operators`. Which minds are operators is read from the hive database
+Operator minds are never limited in that: they are left out of the findings and
+named under `operators`, with one exception that holds for every mind, the
+operator role or not: no mind may reach the Hive Tools source (`modules/hive-tools`
+in the install and in any clone of it), because that is where a person approves
+what a mind may do. A mount that brings it in is a finding unless a `tmpfs`
+hides it. Which minds are operators is read from the hive database
 (`HIVE_DATABASE_URL`, tables board.mind_roles and board.roles); `--operators`
 names them instead. If neither can be had the check stops with exit 2 rather
 than guess.
@@ -69,6 +73,12 @@ import yaml
 PENDING_ENV: dict[str, str] = {}
 #: Environment names that look like credentials and are not.
 ALLOWED_ENV = {"MIND_KEY_FILE", "KEY_RING", "PYTHON_KEYRING_BACKEND"}
+#: The gateway's administrator credential, under every name it has been given.
+#: It opens every person's conversations and mints anyone's credentials: no mind
+#: holds it, the operator role or not (story 938). A mind registers itself with
+#: its own key and every call it makes uses it.
+ADMIN_ENV = ("COMMS_ADMIN_BEARER_TOKEN", "COMMS_ADMIN_TOKEN", "HIVEMIND_ADMIN_TOKEN",
+             "GATEWAY_ADMIN_TOKEN", "ADMIN_BEARER_TOKEN")
 _CREDENTIAL_NAME = re.compile(
     r"TOKEN|SECRET|PASSWORD|PASSWD|BEARER|CREDENTIAL|DATABASE_URL|DATABASE_URI|DSN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|_PAT$|_KEY$|^KEY$")
 #: Names that carry the word but name a setting, not a secret.
@@ -244,6 +254,25 @@ class Secrets:
         for sock in _DOCKER_SOCKETS:
             self.files.append((sock, "the host's Docker socket"))
         self.minds_dir = root / "minds"
+        #: The Hive Tools source, in the install and in any clone of it: no mind
+        #: may reach it, the operator role or not (story 891).
+        self.tools = sorted({os.path.realpath(t / "modules" / "hive-tools")
+                             for t in trees if (t / "modules" / "hive-tools").is_dir()})
+
+    def tools_reasons(self, source: str, target: str, masks: list[str]) -> list[str]:
+        """Why a mount of `source` at `target` brings the Hive Tools source into
+        a mind, given the container paths `masks` that hide what is under them."""
+        why: list[str] = []
+        for path in self.tools:
+            if _within(path, source):
+                seen = os.path.normpath(os.path.join(target, os.path.relpath(path, source)))
+                if target and any(_within(seen, m) and _within(m, os.path.normpath(target))
+                                  for m in masks):
+                    continue
+                why.append(f"the Hive Tools source ({path})")
+            elif _within(source, path):
+                why.append(f"the Hive Tools source ({source})")
+        return why
 
     def reasons(self, source: str, target: str, masks: list[str], mind: str) -> list[str]:
         """Why a mount of `source` at `target` reaches a secret, given the
@@ -520,10 +549,11 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
         for key, service, raw in _mind_services(path, known):
             name = _mind_name(service, env, key)
             ident = _mind_id(service, env, root, name)
-            if ident in operator_set or name in operator_set:
+            is_operator = ident in operator_set or name in operator_set
+            if is_operator:
                 skipped.append(name)
-                continue
-            checked.append(name)
+            else:
+                checked.append(name)
 
             def add(into: list, kind: str, entry: str, reason: str) -> None:
                 # One finding per line of the file; its reasons are listed on it.
@@ -540,6 +570,23 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
             # mounted over it.
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in volumes
                                        if os.path.normpath(s_) == "/dev/null" and t]
+            # The Hive Tools source is out of reach of every mind, the operator
+            # role or not: it is where a person approves what a mind may do.
+            for source, target, text in volumes:
+                try:
+                    where = _norm(expand(source, env), path.parent, maps)
+                except Unresolved:
+                    continue
+                for why in secrets.tools_reasons(where, target, masks):
+                    add(findings, "mount", text, f"reaches {why}")
+            # The administrator credential is no mind's, the operator role or not.
+            for var, text, has_value in _environment(service):
+                if var in ADMIN_ENV and has_value:
+                    add(findings, "environment", text,
+                        "is handed the gateway's administrator credential: no mind holds it, "
+                        "the operator role or not (value not shown)")
+            if is_operator:
+                continue
             for source, target, text in volumes:
                 if os.path.basename(source.rstrip("/")) == "session_token":
                     add(findings, "mount", text, "mounts a session_token file: not its one key")
@@ -618,6 +665,8 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     continue
                 if var in PENDING_ENV:
                     add(pending, "environment", text, PENDING_ENV[var])
+                elif var in ADMIN_ENV:
+                    continue      # named above, for every mind
                 elif _CREDENTIAL_NAME.search(var.upper()):
                     add(findings, "environment", text,
                         "is handed a credential that is not its one key file (value not shown)")
@@ -634,6 +683,183 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
         raise Stop(f"found no mind container file to check under {root}: wrong --root?")
     return {"ok": not findings, "root": str(root), "checked": sorted(set(checked)),
             "operators": sorted(set(skipped)), "findings": findings, "pending": pending}
+
+
+MASK = "size=1k,mode=0"
+
+
+def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
+               maps: list[tuple[str, str]] = (), write: bool = False) -> dict[str, Any]:
+    """For every mind container file, the `tmpfs` entries that would hide the Hive
+    Tools source from it, and with `write` put them in. Only entries to add are
+    written; nothing else in the file changes. A mount that is the tools' source
+    itself (or inside it) cannot be hidden by a mask and is reported, to be
+    removed by hand."""
+    env = {**_env_file(env_file or root / ".env"), **os.environ}
+    maps = [*maps]
+    if env.get("HOST_PROJECT_DIR"):
+        maps.append((os.path.normpath(env["HOST_PROJECT_DIR"]), str(root)))
+    if env.get("HOST_DEV_DIR"):
+        maps.append((os.path.normpath(env["HOST_DEV_DIR"]), str(root.parent)))
+    secrets = Secrets(root, root / "keys", [])
+    minds_dir = root / "minds"
+    known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
+             if minds_dir.is_dir() else set())
+    changes: list[dict] = []
+    for path in compose_files:
+        raw = path.read_text()
+        added: dict[str, list[str]] = {}
+        for key, service, _ in _mind_services(path, known):
+            masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
+                                       if os.path.normpath(s_) == "/dev/null" and t]
+            for source, target, text in _volumes(service):
+                try:
+                    where = _norm(expand(source, env), path.parent, maps)
+                except Unresolved as exc:
+                    changes.append({"mind": key, "file": str(path), "entry": text,
+                                    "problem": f"cannot work out where this points ({exc})"})
+                    continue
+                for tools in secrets.tools:
+                    if _within(where, tools):
+                        changes.append({"mind": key, "file": str(path), "entry": text,
+                                        "problem": "mounts the tools' source itself or a folder in it: "
+                                                   "remove this mount"})
+                    elif _within(tools, where):
+                        seen = os.path.normpath(os.path.join(
+                            target, os.path.relpath(tools, where)))
+                        if any(_within(seen, m) and _within(m, os.path.normpath(target))
+                               for m in masks):
+                            continue
+                        entry = f"{seen}:{MASK}"
+                        if entry not in added.setdefault(key, []):
+                            added[key].append(entry)
+        if added and write:
+            path.write_text(_add_tmpfs(raw, added))
+        for key, entries in added.items():
+            changes.append({"mind": key, "file": str(path), "add": entries, "written": write})
+    return {"ok": not any("problem" in c for c in changes), "changes": changes}
+
+
+def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
+    """The file with each entry added to its service's `tmpfs` list, or a new
+    `tmpfs` list put after its `volumes` list. Every other line is untouched."""
+    lines = raw.splitlines(keepends=True)
+    for service, entries in added.items():
+        s_at = next((i for i, l in enumerate(lines)
+                     if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
+        if s_at is None:
+            raise Stop(f"cannot find the service {service} to edit")
+        s_indent = len(lines[s_at]) - len(lines[s_at].lstrip())
+        end = len(lines)
+        for i in range(s_at + 1, len(lines)):
+            if lines[i].strip() and not lines[i].lstrip().startswith("#") \
+                    and len(lines[i]) - len(lines[i].lstrip()) <= s_indent:
+                end = i
+                break
+        def find(key: str) -> tuple[int, int, str] | None:
+            for i in range(s_at + 1, end):
+                if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")):
+                    k_indent = len(lines[i]) - len(lines[i].lstrip())
+                    stop, item = i + 1, " " * (k_indent + 2)
+                    for j in range(i + 1, end):
+                        if not lines[j].strip():
+                            continue
+                        ind = len(lines[j]) - len(lines[j].lstrip())
+                        # A list may sit at its key's own indent (`volumes:` then
+                        # `- x` under it, as yaml.safe_dump writes it).
+                        if lines[j].lstrip().startswith("#"):
+                            continue
+                        if ind < k_indent or (ind == k_indent and not lines[j].lstrip().startswith("-")):
+                            break
+                        if lines[j].lstrip().startswith("-"):
+                            item = lines[j][:ind]
+                        stop = j + 1
+                    return i, stop, item
+            return None
+        block = find("tmpfs")
+        if block:
+            _, stop, item = block
+            lines[stop:stop] = [f"{item}- {e}\n" for e in entries]
+            continue
+        vols = find("volumes")
+        if vols is None:
+            raise Stop(f"{service} has no volumes list to put the tmpfs list after")
+        v_at, stop, item = vols
+        k_indent = " " * (len(lines[v_at]) - len(lines[v_at].lstrip()))
+        lines[stop:stop] = [f"{k_indent}tmpfs:\n"] + [f"{item}- {e}\n" for e in entries]
+    return "".join(lines)
+
+
+_ADMIN_LINE = re.compile(r"""^\s*(?:-\s*)?["']?(%s)["']?\s*[=:]""" % "|".join(ADMIN_ENV))
+
+
+def _admin_name(line: str) -> str | None:
+    """The administrator variable a line of a container file or an env file sets,
+    in list style (`- NAME=...`), dictionary style (`NAME: ...`) or plain
+    `NAME=...`; None for any other line."""
+    found = _ADMIN_LINE.match(line)
+    return found.group(1) if found else None
+
+
+def drop_admin_from_env_files(paths: list[Path], write: bool = False) -> list[dict]:
+    """Remove the administrator credential's line from plain env files (the
+    Skippy and Mordecai ones the console's credentials page lists). The value is
+    never read or printed. An unreadable file is a problem on the report, never
+    skipped quietly."""
+    changes = []
+    for path in paths:
+        try:
+            lines = path.read_text().splitlines(keepends=True)
+        except OSError as exc:
+            changes.append({"file": str(path), "removed": [], "written": False,
+                            "problem": f"cannot read it: {exc}"})
+            continue
+        kept = [l for l in lines if not _admin_name(l)]
+        removed = [n for n in map(_admin_name, lines) if n]
+        if not removed:
+            continue
+        problem = None
+        if write:
+            try:
+                path.write_text("".join(kept))
+            except OSError as exc:
+                problem = f"cannot write it: {exc}"
+        changes.append({"file": str(path), "removed": removed,
+                        "written": write and problem is None, **({"problem": problem} if problem else {})})
+    return changes
+
+
+def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
+               env_files: list[Path] = ()) -> dict[str, Any]:
+    """Remove the administrator credential's line from every mind's container
+    file (a dry run unless `write`). Only those lines go, nothing else changes,
+    and a result that no longer parses is never written. The value is never read
+    or printed."""
+    minds_dir = root / "minds"
+    known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
+             if minds_dir.is_dir() else set())
+    changes: list[dict] = []
+    for path in compose_files:
+        if not _mind_services(path, known):
+            continue
+        out, removed = [], []
+        for line in path.read_text().splitlines(keepends=True):
+            name = _admin_name(line)
+            if name:
+                removed.append(name)
+                continue
+            out.append(line)
+        if removed:
+            text = "".join(out)
+            try:
+                yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise Stop(f"removing the line from {path} would leave it unreadable: {exc}") from exc
+            if write:
+                path.write_text(text)
+            changes.append({"file": str(path), "removed": removed, "written": write})
+    changes += drop_admin_from_env_files(list(env_files), write)
+    return {"ok": not any(c.get("problem") for c in changes), "changes": changes}
 
 
 def _service_range(lines: list[str], service: str) -> tuple[int, int]:
@@ -843,6 +1069,21 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--operators")
     r.add_argument("--map", action="append", default=[], metavar="HOST=LOCAL")
     r.add_argument("--write", action="store_true", help="really edit the files")
+    h = sub.add_parser("hide-tools", help="hide the Hive Tools source from every mind's "
+                       "container file (a dry run unless --write)")
+    h.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
+    h.add_argument("--compose", action="append", default=[])
+    h.add_argument("--env-file")
+    h.add_argument("--map", action="append", default=[], metavar="HOST=LOCAL")
+    h.add_argument("--write", action="store_true", help="really edit the files")
+    d = sub.add_parser("drop-admin", help="remove the gateway administrator credential from "
+                       "every mind's container file (a dry run unless --write)")
+    d.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
+    d.add_argument("--compose", action="append", default=[])
+    d.add_argument("--env-file", action="append", default=[],
+                   help="a plain env file to remove it from too (the Skippy and Mordecai "
+                        "ones the credentials page lists); repeatable")
+    d.add_argument("--write", action="store_true", help="really edit the files")
     c.add_argument("--strict-pending", action="store_true",
                    help="also fail on what `pending` lists")
     c.add_argument("--map", action="append", default=[], metavar="HOST=LOCAL",
@@ -860,6 +1101,27 @@ def main(argv: list[str] | None = None) -> int:
             report = make_read_only(root, files, Path(args.env_file) if args.env_file else None,
                                     operators(args.operators),
                                     [tuple(m.split("=", 1)) for m in args.map], write=args.write)
+        except Stop as exc:
+            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+    if args.command == "drop-admin":
+        try:
+            root = Path(os.path.realpath(args.root))
+            files = [Path(f) for f in args.compose] or _default_compose(root)
+            report = drop_admin(root, files, args.write, [Path(f) for f in args.env_file])
+        except Stop as exc:
+            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+    if args.command == "hide-tools":
+        try:
+            root = Path(os.path.realpath(args.root))
+            files = [Path(f) for f in args.compose] or _default_compose(root)
+            report = hide_tools(root, files, Path(args.env_file) if args.env_file else None,
+                                [tuple(m.split("=", 1)) for m in args.map], args.write)
         except Stop as exc:
             print(json.dumps({"error": str(exc), "kind": "Stop"}))
             return 2
