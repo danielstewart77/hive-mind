@@ -479,6 +479,30 @@ def _known_persons_block(lucent_url: str, auth: dict[str, str], prompt: str,
     return "<known-persons>\n" + "\n".join(rendered) + "\n</known-persons>"
 
 
+#: The memory store refuses a search query over 65,536 bytes. A message longer
+#: than this is searched on its beginning and its end, which keep the question
+#: and what it is about; the middle, usually pasted material, is left out. The
+#: mind is told, in the same message, that the search was on a cut.
+MAX_SEARCH_BYTES = 60000
+_KEEP_EACH_END = 20000
+
+
+def _search_query(prompt: str) -> tuple[str, str]:
+    """``(query, notice)``: the message itself and no notice when it fits, else
+    its first and last stretches and a plain-words notice saying so."""
+    raw = prompt.encode("utf-8")
+    if len(raw) <= MAX_SEARCH_BYTES:
+        return prompt, ""
+    head = raw[:_KEEP_EACH_END].decode("utf-8", errors="ignore")
+    tail = raw[-_KEEP_EACH_END:].decode("utf-8", errors="ignore")
+    notice = ("<memory-search-cut>\n"
+              f"This message is {len(raw):,} bytes, more than the memory store accepts "
+              "as a search. The memories shown were searched for on only its beginning "
+              "and its end; the middle was not searched. Say so to the user if it "
+              "matters.\n</memory-search-cut>")
+    return head + "\n...\n" + tail, notice
+
+
 def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     """The blocks this message gets, with a notice first for any fetch that failed.
 
@@ -517,8 +541,9 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
         failures[RULES] = _reason(exc, bearer)
 
     k = 5
+    query, cut_notice = _search_query(prompt)
     try:
-        memories = _retrieve(lucent_url, auth, query=prompt, k=k, min_score=0.50,
+        memories = _retrieve(lucent_url, auth, query=query, k=k, min_score=0.50,
                              mind_id=mind_id, budget=budget)
         # Hybrid endpoint pre-orders by bucket; preserve that order for clarity.
         memory_bullets = _bullets_debug(memories[:k])
@@ -533,6 +558,8 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
     blocks = []
     if failures:
         blocks.append(failure_notice(failures))
+    if cut_notice and SEARCH not in failures:
+        blocks.append(cut_notice)
     if standing_bullets:
         blocks.append(f"<standing-rules>\n{standing_bullets}\n</standing-rules>")
     if persons_block:
