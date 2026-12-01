@@ -286,3 +286,70 @@ def test_an_override_file_that_only_adds_a_mount_to_a_minds_service_is_checked(t
     assert code == 1
     assert report["checked"] == ["ada"]
     assert report["findings"] and report["findings"][0]["mind"] == "ada"
+
+
+# --- the tools' source is out of every mind's reach (story 891) ---------------------
+
+def _with_tools(root: Path) -> Path:
+    tools = root / "modules" / "hive-tools"
+    tools.mkdir(parents=True)
+    (tools / "hitl.py").write_text("# approval\n")
+    return tools
+
+
+def test_a_mind_that_mounts_the_dev_folder_holding_the_tools_source_is_named_even_with_the_operator_role(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert code == 1 and report["operators"] == ["ada"]
+    assert any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_tmpfs_over_the_tools_source_makes_the_same_mount_pass(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+    doc = yaml.safe_load(path.read_text())
+    doc["services"]["ada"]["tmpfs"] = [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    path.write_text(yaml.safe_dump(doc))
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert not any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_hide_tools_adds_the_hiding_entry_to_a_container_file_and_changes_nothing_else(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_tools(root)
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root)])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before          # a dry run writes nothing
+    assert dry["changes"][0]["add"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())
+    assert after["services"]["ada"]["tmpfs"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    assert after["services"]["ada"]["volumes"] == yaml.safe_load(before)["services"]["ada"]["volumes"]
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])      # nothing more to add
+    assert json.loads(capsys.readouterr().out)["changes"] == []
+
+
+def test_a_mount_of_the_tools_source_itself_cannot_be_hidden_and_is_reported(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    tools = _with_tools(root)
+    _fragment(root, "ada", [f"{tools}:/tools:rw", *_own(root, "ada")])
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root)])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and "remove this mount" in out["changes"][0]["problem"]

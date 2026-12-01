@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import tempfile
 from dataclasses import dataclass
@@ -534,6 +535,15 @@ def read_mounts(name: str) -> dict[str, Any]:
 
 def _volume_block(lines: list[str], name: str) -> tuple[int, int, str]:
     """The half-open line range of the service's volumes entries, and their indent."""
+    found = _list_block(lines, name, "volumes")
+    assert found is not None
+    return found
+
+
+def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] | None:
+    """The half-open line range of one list under a service (``volumes`` or
+    ``tmpfs``), and the indent of its entries. ``None`` for a ``tmpfs`` list the
+    service does not have; a missing ``volumes`` list is an error."""
     services_at = None
     for index, line in enumerate(lines):
         if re.fullmatch(r"services:\s*", line.rstrip("\n")):
@@ -572,9 +582,11 @@ def _volume_block(lines: list[str], name: str) -> tuple[int, int, str]:
         indent = len(line) - len(line.lstrip())
         if indent <= service_indent:
             break
-        if re.fullmatch(r"\s*volumes:\s*", line.rstrip("\n")):
+        if re.fullmatch(rf"\s*{key}:\s*", line.rstrip("\n")):
             volumes_at = index
             break
+    if volumes_at is None and key != "volumes":
+        return None
     if volumes_at is None:
         raise ValueError(
             "This Mind's volumes are not written as a block list under the "
@@ -597,6 +609,134 @@ def _volume_block(lines: list[str], name: str) -> tuple[int, int, str]:
             entry_indent = line[: len(line) - len(line.lstrip())]
         end = index + 1
     return volumes_at + 1, end, entry_indent or " " * (volumes_indent + 2)
+
+
+# ---------------------------------------------------------------------------
+# The tools' source is never in a mind's container (story 891)
+# ---------------------------------------------------------------------------
+
+#: Where the Hive Tools source sits in the hive-mind checkout. It is the
+#: human-approval boundary and holds the Docker socket's gatekeeper, so no mind
+#: may read or change it, however it gets a folder.
+TOOLS_SOURCE = "modules/hive-tools"
+
+#: What the console lays over every place the tools' source would appear in a
+#: mind: an empty, unreadable, unwritable folder, so nothing of the source is
+#: there. Stash's own fragment hides its other folders the same way.
+MASK_OPTIONS = "size=1k,mode=0"
+
+_MASK_RE = re.compile(r"^(?P<path>/\S*" + re.escape(TOOLS_SOURCE) + r"):" + re.escape(MASK_OPTIONS) + r"$")
+
+#: Variables whose value is a copy of the hive-mind checkout's root.
+_CHECKOUT_VARS = ("HOST_PROJECT_DIR", "HOST_CODE_DIR")
+
+
+def _host_value(var: str, env_file: Path | None) -> str:
+    value = os.getenv(var, "").strip()
+    if value or env_file is None:
+        return value
+    try:
+        text = env_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    found = ""
+    for line in text.splitlines():
+        key, sep, rest = line.strip().partition("=")
+        if sep and key.strip() == var:
+            found = rest.strip().strip("\"'")
+    return found
+
+
+def _tools_below(var: str, env_file: Path | None) -> str:
+    """The tools' source as a path under what ``${var}`` names, or ``""`` when
+    it is somewhere else. Raises when it cannot be told, which is a refusal and
+    never a guess."""
+    if var in _CHECKOUT_VARS:
+        return TOOLS_SOURCE
+    root = _root_for_var(var)
+    if root is None:
+        return ""
+    base = _host_value(root.compose_var, env_file)
+    checkout = hive_mind_project_path()
+    if not base:
+        raise ValueError(
+            f"{root.label} is mounted through ${{{root.compose_var}}}, which is not "
+            "set, so this console cannot tell where the tools' source sits in it "
+            "to hide it")
+    base, checkout = posixpath.normpath(base), posixpath.normpath(checkout)
+    if checkout != base and not checkout.startswith(base.rstrip("/") + "/"):
+        return ""
+    below = posixpath.relpath(checkout, base)
+    return posixpath.normpath(posixpath.join("" if below == "." else below, TOOLS_SOURCE))
+
+
+def inside_tools_source(spec: str, env_file: Path | None = None) -> bool:
+    """Whether a bind spec mounts the tools' source itself or a folder in it."""
+    parts = _split_spec(spec)
+    match = _SOURCE_RE.fullmatch(parts[0]) if parts else None
+    if not match:
+        return False
+    below = _tools_below(match.group("var"), env_file)
+    rel = posixpath.normpath((match.group("rel") or "").strip("/") or ".")
+    return bool(below) and rel != "." and (rel == below or rel.startswith(below + "/"))
+
+
+def required_masks(specs: list[str], env_file: Path | None = None) -> list[str]:
+    """The tmpfs entries that hide the tools' source in a mind that has these
+    mounts: one at each container path where a mount would bring it in."""
+    masks: list[str] = []
+    for spec in specs:
+        parts = _split_spec(spec)
+        match = _SOURCE_RE.fullmatch(parts[0]) if parts else None
+        if not match:
+            continue
+        below = _tools_below(match.group("var"), env_file)
+        if not below:
+            continue
+        rel = posixpath.normpath((match.group("rel") or "").strip("/") or ".")
+        if rel == below or rel.startswith(below + "/"):
+            continue  # a mount inside the source: refused when it is asked for
+        if rel != "." and not below.startswith(rel + "/"):
+            continue  # a folder beside it, not above it
+        rest = below if rel == "." else below[len(rel) + 1:]
+        entry = f"{parts[1].rstrip('/')}/{rest}:{MASK_OPTIONS}"
+        if entry not in masks:
+            masks.append(entry)
+    return masks
+
+
+def _apply_masks(lines: list[str], name: str, wanted: list[str]) -> list[str]:
+    """The fragment's lines with the tools-source masks it needs and no others:
+    only entries this control wrote are touched."""
+    block = _list_block(lines, name, "tmpfs")
+    if block is None:
+        if not wanted:
+            return lines
+        v_start, v_end, indent = _volume_block(lines, name)
+        volumes_line = lines[v_start - 1]
+        key_indent = volumes_line[: len(volumes_line) - len(volumes_line.lstrip())]
+        at = v_end
+        while at > v_start and not lines[at - 1].strip():
+            at -= 1
+        added = [f"{key_indent}tmpfs:\n"] + [f"{indent}- {m}\n" for m in wanted]
+        return lines[:at] + added + lines[at:]
+    start, end, indent = block
+    kept: list[str] = []
+    have: list[str] = []
+    for line in lines[start:end]:
+        spec = _entry_spec(line)
+        if spec is not None and _MASK_RE.fullmatch(spec):
+            if spec in wanted and spec not in have:
+                have.append(spec)
+                kept.append(line)
+            continue
+        kept.append(line)
+    tail = [f"{indent}- {m}\n" for m in wanted if m not in have]
+    at = len(kept)
+    while at > 0 and not kept[at - 1].strip():
+        at -= 1
+    kept[at:at] = tail
+    return lines[:start] + kept + lines[end:]
 
 
 def save_mounts(
@@ -645,6 +785,10 @@ def save_mounts(
             )
         relative = resolve_folder(root, str(row.get("path") or ""))
         spec = mount_spec(root, relative, bool(row["writable"]))
+        if inside_tools_source(spec, target.env_file):
+            raise ValueError(
+                "That folder is part of the Hive Tools source, which no mind may "
+                "see or change; it cannot be given to a mind")
         bind_target = _split_spec(spec)[1]
         if bind_target in seen_targets:
             raise ValueError(
@@ -689,7 +833,15 @@ def save_mounts(
             at -= 1
         rewritten[at:at] = tail
 
-    candidate = "".join(lines[:start] + rewritten + lines[end:])
+    candidate_lines = lines[:start] + rewritten + lines[end:]
+    # The tools' source is hidden wherever these mounts would bring it in. This
+    # is judged from every mount the Mind will have, the ones this control does
+    # not own included, and applied on every save, so a Mind made before this
+    # existed gets it the next time its folders are saved.
+    after_specs = [spec for spec in infrastructure] + wanted
+    candidate_lines = _apply_masks(candidate_lines, target.service,
+                                   required_masks(after_specs, target.env_file))
+    candidate = "".join(candidate_lines)
 
     try:
         parsed = yaml.safe_load(candidate)

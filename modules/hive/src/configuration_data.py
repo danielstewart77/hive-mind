@@ -535,7 +535,10 @@ def scaffold_internal_mind(
                 "cap_drop": ["ALL"],
                 # exec for dsh, which Docker's tmpfs default is not: its
                 # loader copies a native addon under /tmp and loads it there.
-                "tmpfs": ["/tmp:exec,mode=1777" if is_dsh else "/tmp"],
+                # The Hive Tools source is hidden wherever a checkout would
+                # bring it into this mind, from its first start (story 891).
+                "tmpfs": ["/tmp:exec,mode=1777" if is_dsh else "/tmp",
+                          TOOLS_SOURCE_MASK],
                 # The mind server, as every container mind here runs; it
                 # picks the harness from runtime.yaml. The harness modules
                 # have no entry point of their own.
@@ -609,6 +612,12 @@ def scaffold_internal_mind(
         shutil.rmtree(mind_dir, ignore_errors=True)
         raise
     return {"runtime": str(runtime_path), "compose": str(compose_path)}
+
+
+#: The Hive Tools source is the human-approval boundary: no mind may see or
+#: change it. This is laid over the place it would appear in a new mind, an empty
+#: folder that cannot be read or written.
+TOOLS_SOURCE_MASK = "/usr/src/app/modules/hive-tools:size=1k,mode=0"
 
 
 def stack_compose_path() -> Path:

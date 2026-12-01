@@ -907,3 +907,12 @@ def test_a_stack_file_write_that_fails_part_way_leaves_the_old_content_and_no_sc
 
     assert path.read_bytes() == before
     assert not list(tmp_path.glob("*.console-*"))
+
+
+def test_a_mind_made_in_the_console_has_the_tools_source_hidden_from_its_first_start(client):
+    response = _create(client)
+
+    assert response.status_code == 200, response.json()
+    compose = yaml.safe_load(
+        (client.minds_dir / "atlas" / "container" / "compose.yaml").read_text())
+    assert "/usr/src/app/modules/hive-tools:size=1k,mode=0" in compose["services"]["atlas"]["tmpfs"]
