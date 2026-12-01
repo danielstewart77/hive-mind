@@ -369,7 +369,8 @@ def test_check_socket_fails_the_run_while_an_unnamed_holder_runs_and_the_record_
 
 
 @pytest.mark.parametrize("source", ["/var/run", "/run", "/", "/var", "/run/user/1000",
-                                    "/run/user/1000/docker.sock", "/run/user", "/var/run/"])
+                                    "/run/user/1000/docker.sock", "/run/user", "/var/run/",
+                                    "//var//run//", "//", "//run/user//1000"])
 def test_a_container_holding_the_socket_through_a_parent_folder_or_a_rootless_path_is_listed(source):
     holder = {"Name": "/sneaky", "State": {"Running": True},
               "Mounts": [{"Type": "bind", "Source": source, "Destination": "/host", "RW": True}]}

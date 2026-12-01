@@ -606,11 +606,11 @@ def _reaches_socket(path: str) -> bool:
     """Whether a host path is a Docker socket or a folder that contains one: the
     root, /var, /var/run, /run, /run/user, a rootless user's runtime folder
     (/run/user/<uid>) and the sockets themselves."""
-    p = os.path.normpath(path) if path else ""
+    # Docker normalises a path, so `//var//run//` is `/var/run`; os.path.normpath alone
+    # keeps a leading double slash, so every run of slashes is made one first.
+    p = os.path.normpath(re.sub(r"/+", "/", path)) if path else ""
     if not p.startswith("/"):
         return False
-    if p in _SOCKET_PATHS:
-        return True
     if any(sock == p or sock.startswith(p.rstrip("/") + "/") for sock in _SOCKET_PATHS):
         return True
     parts = p.strip("/").split("/")
