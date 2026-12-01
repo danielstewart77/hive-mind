@@ -91,3 +91,36 @@ def test_each_bot_logs_the_surfaces_version_when_it_starts(entry, monkeypatch, c
     asyncio.run(module._run())
 
     assert f"surface {entry} starting on hive-surfaces {version.installed_version()}" in caplog.text
+
+
+@pytest.mark.parametrize("entry", ["telegram", "discord"])
+def test_a_bot_started_with_no_expected_version_says_it_only_reported_the_version(
+        entry, monkeypatch, caplog):
+    import asyncio
+    import importlib
+    import logging
+
+    module = importlib.import_module(f"surfaces.{entry}")
+
+    async def nothing(*args, **kwargs):
+        return None
+    monkeypatch.setattr(module, f"run_{entry}_bot", nothing)
+    monkeypatch.setattr(module.claims, "install_claim_resolver", lambda surface: None)
+    monkeypatch.setattr(module.claims, "adopt_claim", nothing)
+    monkeypatch.setattr(module, "configure", lambda cfg: None)
+    monkeypatch.setattr(module, "surface_config", lambda surface: None)
+    monkeypatch.delenv(version.EXPECT_ENV, raising=False)
+    caplog.set_level(logging.INFO, logger="hive-mind-surfaces")
+
+    asyncio.run(module._run())
+
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(version.EXPECT_ENV in r.getMessage() and "not checked" in r.getMessage()
+               for r in warned)
+
+    # and with a version named that matches, there is nothing to warn about
+    caplog.clear()
+    monkeypatch.setenv(version.EXPECT_ENV, version.installed_version())
+    asyncio.run(module._run())
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING
+                and "not checked" in r.getMessage()]
