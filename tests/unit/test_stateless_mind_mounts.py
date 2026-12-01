@@ -356,6 +356,24 @@ def test_drop_admin_removes_the_line_from_a_plain_env_file_and_keeps_the_other_l
     assert env.read_text() == "A=1\nB=2\n"
 
 
+def test_drop_admin_refuses_to_write_a_result_that_no_longer_parses_and_leaves_the_file_as_it_was(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own(root, "ada"))
+    # An administrator entry that owns a nested block: its line goes, its body stays,
+    # and what is left is not a file that can be read.
+    path.write_text(path.read_text().split("    environment:")[0]
+                    + "    environment:\n      MIND_NAME: ada\n      COMMS_ADMIN_BEARER_TOKEN:\n"
+                      "        nested: 1\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["drop-admin", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and "would leave it unreadable" in out["error"]
+    assert path.read_text() == before
+
+
 def test_drop_admin_reports_an_env_file_it_cannot_read_and_fails(tmp_path, capsys):
     root = _install(tmp_path, minds=("ada",))
 
