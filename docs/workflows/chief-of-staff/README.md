@@ -10,14 +10,12 @@ flowchart TD
   Ok -->|not approved: corrections| Plan
   Ok -->|approved plan| Build[3 Building: coder]
   Build -->|open unmerged pull request| Review[4 Review: reviewer]
-  Review -->|critical or major findings| Build
-  Review -->|minor findings and nits| Owner
-  Review -->|no critical or major finding: coder told to merge| Merged[Merged change]
-  Merged -->|waits on the merge| Deploy[5 Deployment: operator]
+  Review -->|findings of any size| Build
+  Review -->|no critical or major finding: approved| Deploy[5 Merge and deployment: operator]
   Deploy -->|merged and in use| Owner
 ```
 
-The chief of staff carries every hand-off and tells the owner once when the work is finished. Findings go back to the coder until none is critical or major. Deployment starts only when the merge has happened.
+The chief of staff carries every hand-off and tells the owner once when the work is finished. Findings of every size go back to the coder until none is critical or major. The operator then merges what the reviewer approved and puts it in use.
 
 ## Rules every role follows
 
@@ -37,11 +35,15 @@ The chief of staff carries every hand-off and tells the owner once when the work
 14. A board item is its id, not its dotted number. The dotted number is only its current position and changes when the story is moved; name items by id in briefs and reports.
 15. Lanes: committed once the requirements are approved, in progress when building starts, done only after merged and pulled. Abandoned or blocked work goes back to committed with the reason added.
 16. Finished means in use: merged, rebuilt, restarted or recreated, whatever the container or the target needs. A file on disk updated is not a deploy, because a running process keeps what it loaded at startup. Every brief that assigns work carries this as what done means.
-17. The coder returns one open, unmerged pull request. Merging, moving board rows to done and restarting services wait for a review with no critical or major finding and the coder being told to merge; a step that waits on the merge is briefed only after it. Nothing is restarted or recreated while something is running that it would cut off: look for an idle moment.
+17. The coder returns one open, unmerged pull request. Merging, moving board rows to done and restarting services wait for a review with no critical or major finding and are the operator's: the reviewer's approval releases the pull request, and the operator merges what was approved, then rebuilds and restarts. The coder never merges and the reviewer never merges; a step that waits on the merge is briefed only after it. Nothing is restarted or recreated while something is running that it would cut off: look for an idle moment.
 18. Build in your own worktree and branch; never switch branches, commit or edit inside a tree another mind is working in. Once merged, the worktree is deleted, locally and on the remote, and its branch with it. Every brief that assigns code carries that as part of what done means.
 19. A test may never insert anything into production. Code whose job is to write into production is not wrapped by a test: bring the owner the behaviour, what it writes and where, and how it might be tested safely, and report it unprotected meanwhile. An existing such test is deleted.
 20. There is one test standard, a file inside the coder's skill; open it before proposing, writing, changing or deleting a test. Tests protect the approved protected behaviours and nothing else. A behaviour no test can reach is reported as unprotected, never covered by something adjacent.
 21. The ship report names what shipped, anything verified by hand rather than by a test, every requirement added, every behaviour left unprotected, and the worktrees removed.
+
+22. One ledger row per piece of work: a feature, a story or a one-off task, done when that item is done and in use. Every brief goes into a session opened for that brief and attached to the row; a session that has answered a brief is never briefed again. A fix round, a re-review and each operator step is a new session, and the brief carries the repository, the branch, the pull request and the findings, because the branch holds the work and the conversation does not.
+23. A session is deleted as soon as its closing answer has been read and saved. No harvest is asked of it: the ledger, the board and the pull request are the record. The one session kept open is one whose answer ended in a question, and only the answer to that question goes back into it.
+24. The chief of staff never ends a turn with work open and nothing that will wake it: either a session on the row is working with a wake set, or a question to the owner is on the row and in the reply, or the next brief goes out in that turn.
 
 ## What each role's mind needs besides its skills
 
