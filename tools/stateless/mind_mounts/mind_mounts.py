@@ -583,6 +583,8 @@ def uncovered(root: Path, name: str, entries: list[tuple[str, str, str, str, boo
                 seen = os.path.normpath(os.path.join(target, os.path.relpath(protected, where)))
             else:
                 continue
+            if seen is not None and _hidden_by(seen, masks):
+                continue          # inside a hidden source (the tools'): nothing there to protect or mount
             if seen is not None:
                 # A folder above a protected path that is not a mount of its own can be
                 # renamed by the mind (a rename of a folder moves what is under it),

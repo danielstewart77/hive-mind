@@ -798,3 +798,58 @@ def test_protect_refuses_to_write_a_result_that_no_longer_parses_and_leaves_the_
 
     assert code == 2 and "would leave it unreadable" in out["error"]
     assert path.read_text() == before
+
+
+# --- Nagatha, wave 24 f ---
+
+def test_after_hide_tools_protect_adds_no_mount_inside_the_hidden_tools_source_and_the_check_stays_clean_of_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "modules" / "hive-tools" / "docker-compose.yml").write_text("services: {}\n")
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert not [v for v in volumes if "hive-tools" in v], volumes
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert not any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"]), \
+        report["findings"]
+
+
+def test_protect_says_when_it_made_the_override_file_and_not_when_it_was_already_there_or_a_dry_run(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is False
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is True
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is False
+
+
+def test_protect_lays_each_protected_path_over_read_only_through_the_dev_folder_mount_too(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert f"{root}/scripts:/usr/src/app/scripts:ro" in volumes
+    assert f"{root}/scripts:/mnt/dev/{root.name}/scripts:ro" in volumes
