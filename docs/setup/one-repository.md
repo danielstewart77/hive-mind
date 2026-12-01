@@ -418,6 +418,15 @@ inside item 889; nothing here recreates or restarts a mind):
    moves the mind onto it first, or it will not be able to reach the hive), and any
    `env_file`.
 4. Run the check again: it must exit 0 for every mind without the operator role.
+   It also fails, for every mind including operators, on a mind that is handed the
+   gateway's administrator credential or can reach the Hive Tools source
+   (`mind_mounts.py drop-admin` and `hide-tools` list, and with `--write` fix, both).
+   Then run `release_record.py --check-socket`: it lists every running container that
+   holds the host's Docker socket and exits 1 while one other than `hive-tools` is
+   unnamed. An older tools container (`hive-mind-mcp`) is either stopped and removed
+   by the operator, or named on purpose with `--known-socket-holder hive-mind-mcp`
+   (a container outside the hive, such as a dashboard, the same way); the record keeps
+   what was named.
 5. Recreate each edited mind once, a mind at a time, and check it answers. This is
    the only point a container changes.
 

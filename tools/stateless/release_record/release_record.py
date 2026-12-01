@@ -66,6 +66,11 @@ Record fields (the manual for the whole record: docs/setup/release-record.md)
                           read_only, commit, dirty), env_var_names, env_files.
     repos                 each `--repo DIR`: commit and dirty state, for
                           checkouts outside the stack (the inference proxy).
+    docker_socket         which running containers mount the host's Docker
+                          socket (from `docker inspect`), which of them are
+                          allowed (hive-tools, and any named on purpose with
+                          --known-socket-holder) and which are `unnamed`.
+                          `--check-socket` exits 1 when any is unnamed.
     outside_stack         services this record does not cover (the proxy on
                           the host and the edge minds in their own checkouts).
     missing_expected      expected names found nowhere.
@@ -108,6 +113,13 @@ OUTSIDE_STACK = [
     {"name": "skippy", "why": "edge mind in its own checkout"},
     {"name": "mordecai", "why": "edge mind in its own checkout"},
 ]
+#: The one hive service that may hold the host's Docker socket (root-equivalent on
+#: the host). Any other running container that mounts it is listed, and a record
+#: with an unnamed holder fails `--check-socket`. A holder outside the hive (a
+#: dashboard, an older tools container) is either retired or named on purpose
+#: with `--known-socket-holder`, which is a decision and is written in the record.
+SOCKET_HOLDERS_ALLOWED = ("hive-tools",)
+_SOCKET_PATHS = ("/var/run/docker.sock", "/run/docker.sock")
 _PATH_VAR = re.compile(r"(DIR|PATH|HOME|ROOT|FILE)$")
 _HEX = re.compile(r"^[0-9a-f]{7,64}$")
 _GIT_URL = re.compile(r"git\+[a-z+]+://[^\s\"'\\]+")
@@ -590,6 +602,43 @@ def container_only(name: str, c: dict, cache: dict, images: dict) -> dict:
     }
 
 
+def _reaches_socket(path: str) -> bool:
+    """Whether a host path is a Docker socket or a folder that contains one: the
+    root, /var, /var/run, /run, /run/user, a rootless user's runtime folder
+    (/run/user/<uid>) and the sockets themselves."""
+    # Docker normalises a path, so `//var//run//` is `/var/run`; os.path.normpath alone
+    # keeps a leading double slash, so every run of slashes is made one first.
+    p = os.path.normpath(re.sub(r"/+", "/", path)) if path else ""
+    if not p.startswith("/"):
+        return False
+    if any(sock == p or sock.startswith(p.rstrip("/") + "/") for sock in _SOCKET_PATHS):
+        return True
+    parts = p.strip("/").split("/")
+    if parts[:2] == ["run", "user"]:
+        # /run/user, /run/user/<uid>, /run/user/<uid>/docker.sock
+        return len(parts) <= 3 or (len(parts) == 4 and parts[3] == "docker.sock")
+    return False
+
+
+def socket_holders(containers: list[dict], named: list[str]) -> dict:
+    """Which running containers mount the host's Docker socket, and which of them
+    nobody has named. Read from `docker inspect`, never from a compose file: an
+    older container still running holds the socket whatever the files say."""
+    allowed = set(SOCKET_HOLDERS_ALLOWED) | set(named)
+    holders = []
+    for c in containers:
+        if not (c.get("State") or {}).get("Running"):
+            continue
+        for m in c.get("Mounts") or []:
+            if _reaches_socket(str(m.get("Source", ""))) or str(m.get("Destination", "")) in _SOCKET_PATHS:
+                holders.append(str(c.get("Name", "")).lstrip("/"))
+                break
+    holders = sorted(set(holders))
+    return {"holders": holders, "allowed": sorted(allowed),
+            "unnamed": [h for h in holders if h not in allowed],
+            "named_on_purpose": sorted(set(named))}
+
+
 def identity_of(commit: str | None, services: list[dict], read_failed: bool = False) -> dict:
     lines = sorted(f"{s['stack']}/{s['service']}={s['image_id'] or 'none'}" for s in services)
     digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
@@ -602,7 +651,7 @@ def identity_of(commit: str | None, services: list[dict], read_failed: bool = Fa
 
 def build_record(root: Path, compose: list[Path], repos: list[Path],
                  extra_names: list[str], now: datetime.datetime | None = None,
-                 exec_ok: bool = False) -> dict:
+                 exec_ok: bool = False, socket_known: list[str] | None = None) -> dict:
     root = Path(root).resolve()
     now = now or datetime.datetime.now(datetime.timezone.utc)
     notes: list[str] = []
@@ -697,6 +746,7 @@ def build_record(root: Path, compose: list[Path], repos: list[Path],
         "repos": [_public(git_state(Path(r).resolve(), cache)) or {"path": str(r), "commit": None}
                   for r in repos],
         "outside_stack": OUTSIDE_STACK,
+        "docker_socket": socket_holders(containers, socket_known or []),
         "missing_expected": missing,
         "notes": notes,
     }
@@ -724,6 +774,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="also run one fixed read-only python snippet inside each "
                              "running container to read which commit a branch-named "
                              "install fetched (docker exec; off by default)")
+    parser.add_argument("--known-socket-holder", action="append", default=[],
+                        help="a container outside the hive that is allowed to hold the "
+                             "Docker socket, named on purpose (repeatable)")
+    parser.add_argument("--check-socket", action="store_true",
+                        help="exit 1 when a running container holds the Docker socket "
+                             "and is neither hive-tools nor named with --known-socket-holder")
     parser.add_argument("--out", type=Path, default=None,
                         help="also write the record here (never inside a checkout)")
     args = parser.parse_args(argv)
@@ -740,11 +796,16 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     record = build_record(args.root, args.compose, args.repo, args.container,
-                          exec_ok=args.read_installed_commits)
+                          exec_ok=args.read_installed_commits,
+                          socket_known=args.known_socket_holder)
     text = json.dumps(record, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.write_text(text)
     sys.stdout.write(text)
+    if args.check_socket and record["docker_socket"]["unnamed"]:
+        print("release_record: containers holding the Docker socket that nobody named: "
+              + ", ".join(record["docker_socket"]["unnamed"]), file=sys.stderr)
+        return 1
     return 0
 
 
