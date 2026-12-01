@@ -178,6 +178,14 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
 ## Part 3. Verify
 
 - `scripts/release.sh status` shows the commit and the one it would go back to.
+- **The bots run the in-repo surfaces.** A bot container that was not rebuilt keeps
+  the code it was built with. For each bot, run
+  `docker exec <bot> /opt/venv/bin/python3 -m surfaces.version --expect 0.2.0`
+  (the version in `modules/hive-surfaces/pyproject.toml`): it prints the installed
+  version and exits 1 when the package is missing or is another version. Each bot
+  also logs `surface <name> starting on hive-surfaces <version>` when it starts.
+  The voice servers do not install the surfaces package and have nothing to check
+  here; they ask the gateway with the caller's own key.
 - `git -C <checkout> rev-parse HEAD` equals the tag's commit; each of the two
   modules is detached at the commit `git ls-tree HEAD modules` shows.
 - Run the release record again and compare `identity.hive_mind_commit`.
