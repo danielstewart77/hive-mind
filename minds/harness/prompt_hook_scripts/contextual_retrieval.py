@@ -32,10 +32,13 @@ import sys
 import urllib.parse
 import urllib.request
 
-_MIND_NAME = os.environ.get("MIND_NAME", "")
+#: The mind's own folder: ``MIND_ROOT`` if the mind sets it, else the folder two
+#: above this program's hooks folder (``<mind>/.claude/hooks`` or
+#: ``<mind>/.codex/hooks``). Never a container path assumed for a mind that is
+#: not in a container.
 MIND_ROOT = (
     os.environ.get("MIND_ROOT")
-    or (f"/usr/src/app/minds/{_MIND_NAME}" if _MIND_NAME else "/usr/src/app")
+    or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
 # ---------------------------------------------------------------------------
@@ -558,14 +561,18 @@ def _state_dir() -> str:
 
 def _setup() -> tuple[str, str, dict[str, str], str]:
     _load_env()
-    lucent_url = os.environ.get("LUCENT_URL", "http://hive-lucent:8424")
+    lucent_url = (os.environ.get("LUCENT_URL_SELF") or os.environ.get("LUCENT_URL") or "").rstrip("/")
     bearer = os.environ.get("LUCENT_BEARER_TOKEN", "")
     return lucent_url, bearer, ({"Authorization": f"Bearer {bearer}"} if bearer else {}), \
         os.environ.get("MIND_ID", "")
 
 
-def _no_key_notice(*whats: str) -> str:
-    why = "this mind has no key to present to the memory store"
+def _no_key_notice(*whats: str, address: bool = True) -> str:
+    why = ("this mind has no key to present to the memory store "
+           "(set LUCENT_BEARER_TOKEN in its environment or its own .env)"
+           if address else
+           "this mind has no address for the memory store set "
+           "(set LUCENT_URL in its environment or its own .env)")
     return failure_notice({w: why for w in whats})
 
 
@@ -732,6 +739,8 @@ def format_memory(prompt: str, *, budget: "Budget | None" = None) -> str:
         return ""
     budget = budget or Budget(_seconds_for(prompt))
     lucent_url, bearer, auth, _ = _setup()
+    if not lucent_url:
+        return _no_key_notice(SEARCH, PEOPLE, address=False)
     if not bearer:
         return _no_key_notice(SEARCH, PEOPLE)
     failures: dict[str, str] = {}
@@ -920,6 +929,8 @@ def format_standing(event: dict, slot: int, slots: int, *,
     import hashlib
     budget = budget or Budget(DEADLINE_SECONDS)
     lucent_url, bearer, auth, mind_id = _setup()
+    if not lucent_url:
+        return _no_key_notice(RULES, address=False) if slot == 0 else ""
     if not bearer:
         # One notice per message: the first piece speaks for all of them.
         return _no_key_notice(RULES) if slot == 0 else ""
@@ -989,6 +1000,8 @@ def format_injection(prompt: str, *, budget: "Budget | None" = None) -> str:
         return ""
     budget = budget or Budget(_seconds_for(prompt))
     lucent_url, bearer, auth, mind_id = _setup()
+    if not lucent_url:
+        return _no_key_notice(RULES, SEARCH, PEOPLE, address=False)
     if not bearer:
         return _no_key_notice(RULES, SEARCH, PEOPLE)
     notices: list[str] = []

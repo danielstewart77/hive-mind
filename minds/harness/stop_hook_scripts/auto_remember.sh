@@ -34,14 +34,18 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
 [ ! -r "$TRANSCRIPT_PATH" ] && exit 0
 
 (
-    MIND_ROOT="${MIND_ROOT:-/usr/src/app/minds/${MIND_NAME:-}}"
+    # The mind's own folder: set by the mind, else two above this program's
+    # hooks folder (<mind>/.claude/hooks). No container path is assumed.
+    MIND_ROOT="${MIND_ROOT:-$(dirname "$(dirname "$HOOK_DIR")")}"
     if [ -r "$MIND_ROOT/.env" ]; then
         set -a; . "$MIND_ROOT/.env"; set +a
     fi
 
-    LUCENT_URL="${LUCENT_URL:-http://hive-lucent:8424}"
+    # The store's address and keys come from the mind's own environment or .env;
+    # none is guessed. A mind with no address is told so below.
+    LUCENT_URL="${LUCENT_URL_SELF:-${LUCENT_URL:-}}"
     LUCENT_AUTH="Authorization: Bearer ${LUCENT_BEARER_TOKEN:-}"
-    HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://hive-tools:9421}"
+    HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-}"
     HIVE_TOOLS_TOKEN="${HIVE_TOOLS_TOKEN:-}"
     SPECS_DIR="${SPECS_DIR:-$MIND_ROOT/specs/data-classes}"
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
@@ -51,6 +55,13 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s\n' "$(jq -nc --arg ts "$(date -u +%FT%TZ)" --arg sid "$SESSION_ID" \
             '{ts:$ts, session_id:$sid, status:"fail", reason:"no-identity"}')" >> "$LOG_ROOT/runs.jsonl"
         _note "the memory of the last turn" "this mind has no identity set"
+        exit 0
+    fi
+    if [ -z "$LUCENT_URL" ] || [ -z "$HIVE_TOOLS_URL" ]; then
+        mkdir -p "$LOG_ROOT" 2>/dev/null
+        printf '%s\n' "$(jq -nc --arg ts "$(date -u +%FT%TZ)" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"no-store-address"}')" >> "$LOG_ROOT/runs.jsonl"
+        _note "the memory of the last turn" "this mind has no address set for the memory store or the judging service (set LUCENT_URL and HIVE_TOOLS_URL in its environment or its own .env)"
         exit 0
     fi
     MIND_NAME="${MIND_NAME}"                    # short name, log paths only

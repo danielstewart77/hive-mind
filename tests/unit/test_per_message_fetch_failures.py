@@ -230,7 +230,7 @@ def test_a_store_answer_holding_something_that_is_not_a_record_is_named_not_a_cr
 
 def test_the_program_run_as_a_whole_names_any_unexpected_error_and_still_exits_cleanly(tmp_path):
     proc = _run_program([], json.dumps({"prompt": "hi"}),
-                        {"LUCENT_URL": "http://127.0.0.1:9", "MIND_ROOT": "/nonexistent"}, tmp_path)
+                        {"LUCENT_URL": "http://127.0.0.1:9", "LUCENT_URL_SELF": "http://127.0.0.1:9", "MIND_ROOT": "/nonexistent"}, tmp_path)
     assert "could not be reached" in _context(proc)
 
     proc = _run_program(["--standing", "x", "2"], json.dumps({"prompt": "hi"}), {}, tmp_path)
