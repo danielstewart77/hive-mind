@@ -4009,7 +4009,11 @@ async def api_mind_mounts_update(
         )
     try:
         target = mind_mounts.compose_target(name)
-        state = mind_mounts.save_mounts(name, rows, revision)
+        operator = any(r["slug"] == operator_attachment.OPERATOR_ROLE_SLUG
+                       for r in await store.roles_of(await _mind_id_for(name)))
+        state = mind_mounts.save_mounts(name, rows, revision, operator=operator)
+    except mind_mounts.WritableRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except mind_mounts.StaleFragment as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except mind_mounts.NoComposeFile as exc:

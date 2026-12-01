@@ -61,6 +61,7 @@ def _fragment(root: Path, name: str, volumes: list[str], environment=()) -> Path
 
 def _own(root: Path, name: str) -> list[str]:
     return [f"{root}/minds/{name}:/usr/src/app/minds/{name}:rw",
+            f"{root}/minds/{name}/container:/usr/src/app/minds/{name}/container:ro",
             f"{root}/keys/{name}:/run/mind-key:ro"]
 
 
@@ -288,6 +289,197 @@ def test_an_override_file_that_only_adds_a_mount_to_a_minds_service_is_checked(t
     assert report["findings"] and report["findings"][0]["mind"] == "ada"
 
 
+# --- what an operator runs is not writable by a mind without the operator role (story 939) ---
+
+def _operator_things(root: Path) -> None:
+    """What an operator runs, as it is in a checkout, and the edge repository beside it."""
+    for folder in ("scripts", "installer", "modules/hive-tools", "tools/stateless/mind_mounts",
+                   ".git/hooks", "minds/skippy"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    (root / "docker-compose.yml").write_text("services: {}\n")
+    (root / ".git" / "config").write_text("[core]\n")
+    (root.parent / "hive-edge-minds").mkdir(exist_ok=True)
+    (root / "minds" / "skippy" / "runtime.yaml").write_text("name: skippy\nmind_id: id-skippy\n")
+
+
+OVER = ("scripts", "installer", "docker-compose.yml", "tools/stateless/mind_mounts", ".git/hooks",
+        ".git/config", "minds/skippy", "modules/hive-tools", "minds/ada/container")
+
+
+def _writes(root: Path, name: str, *extra: str) -> list[str]:
+    return [f"{root}:/usr/src/app:rw", f"{root.parent}:/mnt/dev:rw", *_own(root, name), *extra]
+
+
+def _overlaid(root: Path, *which: str) -> list[str]:
+    """Each thing laid over read-only on every way in: through the checkout's own mount and
+    through the dev folder, which holds the checkout too."""
+    out = []
+    for rel in which:
+        if rel == "hive-edge-minds":
+            out.append(f"{root.parent}/{rel}:/mnt/dev/{rel}:ro")
+        else:
+            out += [f"{root}/{rel}:/usr/src/app/{rel}:ro",
+                    f"{root}/{rel}:/mnt/dev/{root.name}/{rel}:ro"]
+    return out
+
+
+def _own_mounts(root: Path, *which: str) -> list[str]:
+    """Every folder above each protected path is a mount of its own, on every way in (the
+    checkout's mount and the dev folder's), so none can be renamed from inside."""
+    out: list[str] = [f"{root}:/mnt/dev/{root.name}:rw"]
+    for rel in which:
+        if rel == "hive-edge-minds":
+            continue
+        parts = rel.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            for entry in (f"{root}/{sub}:/usr/src/app/{sub}:rw",
+                          f"{root}/{sub}:/mnt/dev/{root.name}/{sub}:rw"):
+                if entry not in out:
+                    out.append(entry)
+    return out
+
+
+def _named(report) -> set[str]:
+    return {r.split(" reaches ")[1].split(",")[0].rsplit("/", 1)[-1]
+            for f in report["findings"] for r in f["reasons"] if "an operator runs or trusts" in r}
+
+
+def test_a_mind_without_the_operator_role_that_writes_the_checkout_and_dev_folder_is_named_for_each_thing_an_operator_runs(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    reached = [r for f in report["findings"] for r in f["reasons"] if "an operator runs or trusts" in r]
+    assert code == 1
+    for thing in ("scripts", "installer", "docker-compose.yml", "mind_mounts", "hooks", "config",
+                  "minds/skippy", "hive-edge-minds", "container"):
+        assert any(thing in r for r in reached), thing
+
+
+def test_the_same_mind_passes_once_each_of_those_is_laid_over_read_only_and_keeps_its_write_access(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada", *_overlaid(root, *OVER, "hive-edge-minds"),
+                                   *_own_mounts(root, *OVER)))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert not any("an operator runs or trusts" in r for f in report["findings"] for r in f["reasons"]), \
+        report["findings"]
+
+
+def test_one_thing_left_without_its_overlay_is_named_and_nothing_else_is(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    left_out = [o for o in OVER if o != "installer"]
+
+    _fragment(root, "ada", _writes(root, "ada", *_overlaid(root, *left_out, "hive-edge-minds"),
+                                   *_own_mounts(root, *OVER)))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert _named(report) == {"installer"}
+
+
+def test_a_writable_mount_inside_what_an_operator_runs_is_named_even_with_an_overlay_above_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada", *_overlaid(root, *OVER, "hive-edge-minds"),
+                                   f"{root}/scripts:/work/scripts:rw"))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert any("scripts" in r and "must be read-only" in r
+               for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_mind_with_the_operator_role_is_not_held_to_the_list(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)
+
+    assert not any("an operator runs or trusts" in r for f in report["findings"] for r in f["reasons"])
+
+
+def test_a_mind_run_privileged_or_in_the_hosts_process_space_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own(root, "ada"))
+    doc = yaml.safe_load(path.read_text())
+    doc["services"]["ada"].update({"privileged": True, "pid": "host", "cap_add": ["SYS_ADMIN"]})
+    path.write_text(yaml.safe_dump(doc))
+
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+
+    assert {f["entry"] for f in report["findings"] if f["kind"] == "privilege"} == {"privileged", "pid", "cap_add"}
+
+
+def test_a_volume_two_ordinary_minds_can_both_write_is_named(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    for name in ("ada", "bea"):
+        _fragment(root, name, _own(root, name) + ["codex-global:/home/hivemind/.npm-global"])
+
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+
+    assert any("codex-global" in f["entry"] and "one can change what another runs" in f["reasons"][0]
+               for f in report["findings"])
+
+
+def test_protect_adds_the_overlays_to_a_writable_mind_changes_nothing_else_and_leaves_a_dry_run_alone(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"), environment=["KEEP=1"])
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    before = path.read_text()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy"])
+    dry = json.loads(capsys.readouterr().out)
+    assert code == 0 and path.read_text() == before
+    assert dry["changes"][0]["added"]
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+    after = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert f"{root}:/usr/src/app:rw" in after["volumes"] and f"{root.parent}:/mnt/dev:rw" in after["volumes"]
+    assert "KEEP=1" in after["environment"]
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert not any("an operator runs or trusts" in r for f in report["findings"] for r in f["reasons"]), \
+        report["findings"]
+
+
+def test_protect_does_not_mount_a_path_that_is_not_there(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    (root / "scripts").mkdir()
+    path = _fragment(root, "ada", _writes(root, "ada"))
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "nobody", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert any(v.endswith("/usr/src/app/scripts:ro") for v in volumes)
+    assert not any("installer" in v for v in volumes)
+
+
+def test_the_console_list_and_the_checker_list_name_the_same_paths():
+    import re as _re
+    source = (Path(__file__).resolve().parents[2] / "modules" / "hive" / "src" / "mind_mounts.py").read_text()
+    namespace: dict = {}
+    for name in ("PROTECTED_IN_CHECKOUT", "PROTECTED_IN_DEV"):
+        text = _re.search(rf"^{name} = (\(.*?\n?\))\n", source, _re.S | _re.M).group(1)
+        namespace[name] = eval(text)
+    assert namespace["PROTECTED_IN_CHECKOUT"] == tuple(p for p, _ in mind_mounts.PROTECTED_IN_CHECKOUT)
+    assert namespace["PROTECTED_IN_DEV"] == tuple(p for p, _ in mind_mounts.PROTECTED_IN_DEV)
+
+
 # --- no administrator credential in any container file (story 938) ------------------
 
 def test_a_mind_handed_the_administrator_credential_is_named_even_with_the_operator_role(
@@ -448,3 +640,234 @@ def test_a_mount_of_the_tools_source_itself_cannot_be_hidden_and_is_reported(tmp
     out = json.loads(capsys.readouterr().out)
 
     assert code == 1 and "remove this mount" in out["changes"][0]["problem"]
+
+
+# --- the folders above a protected path are mounts of their own; the override file; the order ---
+
+def _full(root: Path, *left_out: str) -> list[str]:
+    keep = [o for o in OVER if o not in left_out]
+    return _writes(root, "ada", *_overlaid(root, *keep, "hive-edge-minds"), *_own_mounts(root, *OVER))
+
+
+def _ancestor_findings(report) -> list[str]:
+    return [r for f in report["findings"] for r in f["reasons"] if "could rename that folder" in r]
+
+
+def test_a_mind_whose_protected_paths_sit_in_folders_that_are_not_mounts_of_their_own_is_named(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    # every protected path is laid over read-only, but no folder above one is a mount
+    _fragment(root, "ada", _writes(root, "ada", *_overlaid(root, *OVER, "hive-edge-minds")))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert code == 1
+    assert any("tools" in r and "its own mount" in r for r in _ancestor_findings(report)), \
+        report["findings"]
+
+
+def test_a_mind_whose_folders_above_each_protected_path_are_mounts_passes_that_part(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _full(root))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert _ancestor_findings(report) == []
+
+
+def test_protect_gives_each_folder_above_a_protected_path_its_own_mount(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert f"{root}/tools/stateless:/usr/src/app/tools/stateless:rw" in volumes
+    assert f"{root}/tools:/usr/src/app/tools:rw" in volumes
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert _ancestor_findings(report) == []
+
+
+def test_without_an_override_file_beside_the_stack_file_a_writing_mind_is_named_and_protect_makes_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _full(root, "docker-compose.override.yml"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert any("docker-compose.override.yml" == f["entry"] for f in report["findings"])
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    assert (root / "docker-compose.override.yml").read_text().strip() == "services: {}"
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert any(v.endswith("docker-compose.override.yml:/usr/src/app/docker-compose.override.yml:ro")
+               for v in volumes)
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert not any(f["entry"] == "docker-compose.override.yml" for f in report["findings"])
+
+
+def test_protect_before_hide_tools_refuses_loudly_and_changes_nothing(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    before = path.read_text()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and "hide-tools" in out["error"]
+    assert path.read_text() == before
+    assert not (root / "docker-compose.override.yml").exists()
+
+
+# --- parts of protect that nothing held (Nagatha, wave 24 e) ---
+
+def test_protect_names_and_does_not_change_a_writable_mount_inside_a_protected_path_and_exits_1(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada", f"{root}/scripts:/work/scripts:rw"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    report = json.loads(capsys.readouterr().out)
+
+    assert code == 1 and report["ok"] is False
+    problems = [p["problem"] for c in report["changes"] for p in c["problems"]]
+    assert any("scripts" in p and "must be read-only" in p for p in problems)
+    assert f"{root}/scripts:/work/scripts:rw" in yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+
+
+def test_protect_lays_the_edge_repository_in_the_dev_folder_over_read_only(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert f"{root.parent}/hive-edge-minds:/mnt/dev/hive-edge-minds:ro" in volumes
+
+
+def test_protect_adds_each_mount_once_when_two_protected_paths_share_a_folder_above_them(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "tools/stateless/release_record").mkdir(parents=True)   # beside mind_mounts
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert len(volumes) == len(set(volumes))
+    assert volumes.count(f"{root}/tools/stateless:/usr/src/app/tools/stateless:rw") == 1
+
+
+def test_protect_exits_0_when_every_mind_is_fully_covered_and_1_when_one_cannot_be_fixed(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    assert mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"]) == 0
+    capsys.readouterr()
+
+    _fragment(root, "ada", _writes(root, "ada", f"{root}/scripts:/work/scripts:rw"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    assert mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy"]) == 1
+
+
+def test_protect_refuses_to_write_a_result_that_no_longer_parses_and_leaves_the_file(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+    # the list the entries go after ends with a quoted entry and no line end: what is added
+    # after it would run on from its closing quote, which is not a file that can be read
+    doc = yaml.safe_load(path.read_text())["services"]["ada"]
+    lines = [f"  ada:", "    tmpfs:"] + [f"      - {t}" for t in doc["tmpfs"]] + ["    volumes:"]
+    lines += [f"      - '{v}'" for v in doc["volumes"]]
+    path.write_text("services:\n" + "\n".join(lines))
+    before = path.read_text()
+    assert yaml.safe_load(before)
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and "would leave it unreadable" in out["error"]
+    assert path.read_text() == before
+
+
+# --- Nagatha, wave 24 f ---
+
+def test_after_hide_tools_protect_adds_no_mount_inside_the_hidden_tools_source_and_the_check_stays_clean_of_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "modules" / "hive-tools" / "docker-compose.yml").write_text("services: {}\n")
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert not [v for v in volumes if "hive-tools" in v], volumes
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert not any("Hive Tools source" in r for f in report["findings"] for r in f["reasons"]), \
+        report["findings"]
+
+
+def test_protect_says_when_it_made_the_override_file_and_not_when_it_was_already_there_or_a_dry_run(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is False
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is True
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    assert json.loads(capsys.readouterr().out)["override_file_made"] is False
+
+
+def test_protect_lays_each_protected_path_over_read_only_through_the_dev_folder_mount_too(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    assert f"{root}/scripts:/usr/src/app/scripts:ro" in volumes
+    assert f"{root}/scripts:/mnt/dev/{root.name}/scripts:ro" in volumes

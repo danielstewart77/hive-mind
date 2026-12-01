@@ -89,6 +89,40 @@ _SKIP_SUFFIXES = (".example", ".sample", ".template", ".dist")
 _NOT_MINDS = {"example", "harness", "__pycache__"}
 
 
+#: What an operator runs or trusts, so what no mind without the operator role may
+#: be able to write, even though it keeps write access to the checkout and the dev
+#: folder for its work (feature 834, Daniel 7:27 and 7:40 PM, 29 November 2026).
+#: Each is laid over read-only on top of the writable mount (Docker puts the more
+#: specific mount above the wider one). Paths are relative to the hive-mind
+#: checkout, or to the Dev folder; `*` matches within one folder. Each entry says
+#: how it was found. This one list is also in the console (modules/hive/src/
+#: mind_mounts.py); a test keeps the two equal.
+PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
+    ("docker-compose*.yml", "the stack file and the compose files: `docker compose` is run from them by every operator and by Hive Tools"),
+    ("docker-compose*.yaml", "the same, spelled .yaml"),
+    ("modules/*/docker-compose*.yml", "each service's own compose file (console, terminal, tools): the release docs run `docker compose -f` on them"),
+    ("minds/*/container", "every mind's container file: it defines that mind's mounts, so a mind that could edit it could remove its own protection"),
+    ("modules/hive-tools", "Hive Tools and its source: the human-approval boundary, and the only holder of the Docker socket"),
+    ("installer", "the installer: an operator runs it with the host's authority (installer/install.sh)"),
+    ("scripts", "the release and hook scripts: scripts/release.sh, install-hooks.sh, pre-push.sh, modules.sh are run by an operator"),
+    ("tools/stateless/mind_mounts", "the check programs: this check and its rewrite command"),
+    ("tools/stateless/release_record", "the release record, run to prove what is installed"),
+    ("tools/stateless/key_migration", "the key migration an operator runs on every mind"),
+    ("tools/stateless/stash_recreate", "the recreate door an operator and Stash run"),
+    (".git/hooks", "the checkout's git hooks: they run, as whoever commits or pushes, on the next git command"),
+    (".git/config", "the checkout's git configuration: aliases, hook paths and remote URLs run or send as whoever uses it"),
+    (".gitmodules", "the submodule list: where an operator's release fetches code from"),
+    ("pre-push*", "the loose copies of the pre-push hook in the checkout's root"),
+)
+PROTECTED_IN_DEV: tuple[tuple[str, str], ...] = (
+    ("hive-edge-minds", "the edge repository's working copy: the code Skippy, Mordecai and the other edge minds run"),
+)
+#: Container settings that give a container the host's power. Never for a mind
+#: without the operator role.
+_PRIVILEGE_KEYS = ("privileged", "cap_add", "devices", "device_cgroup_rules", "userns_mode")
+_HOST_NAMESPACE_KEYS = ("pid", "network_mode", "ipc", "uts")
+
+
 class Stop(Exception):
     """The check could not run; nothing was concluded."""
 
@@ -347,6 +381,35 @@ def _volumes(service: dict) -> list[tuple[str, str, str]]:
     return out
 
 
+def _writable(entry: Any) -> bool:
+    """Whether a volume entry as written lets the container write it. Read-only
+    is only the exact word `ro` among the options, or `read_only: true`; anything
+    else, including a missing mode, is writable."""
+    if isinstance(entry, dict):
+        return not entry.get("read_only")
+    parts = _split_volume(str(entry))
+    options = parts[2].split(",") if len(parts) > 2 else []
+    return "ro" not in options
+
+
+def _volume_entries(service: dict) -> list[tuple[str, str, str, bool, bool]]:
+    """(source as written, target, entry text, writable, is_host_path) of every
+    volume, named volumes included."""
+    out = []
+    for entry in service.get("volumes") or []:
+        if isinstance(entry, dict):
+            source, target = str(entry.get("source") or ""), str(entry.get("target") or "")
+            text = json.dumps(entry, sort_keys=True)
+            host = entry.get("type") == "bind"
+        else:
+            text = str(entry)
+            parts = _split_volume(text)
+            source, target = parts[0], (parts[1] if len(parts) > 1 else "")
+            host = bool(source) and source[0] in "/.~$"
+        out.append((source, target, text, _writable(entry), host))
+    return out
+
+
 def _tmpfs(service: dict) -> list[str]:
     raw = service.get("tmpfs") or []
     raw = [raw] if isinstance(raw, (str, dict)) else raw
@@ -464,12 +527,96 @@ def operators(named: str | None) -> set[str]:
                    f"({type(exc).__name__}); name them with --operators") from exc
 
 
+# ── what an operator runs ─────────────────────────────────────────────
+
+
+def _hidden_by(seen: str, masks: list[str]) -> bool:
+    return any(_within(seen, m) for m in masks)
+
+
+def protected_paths(root: Path, operator_folders: list[str] = ()) -> list[tuple[str, str]]:
+    """(host path, why) for everything on the list that this machine has: the
+    entries of PROTECTED_IN_CHECKOUT inside `root`, those of PROTECTED_IN_DEV
+    beside it, and the folder of every operator mind. A pattern is matched
+    against what is there; an entry with no pattern is listed only if it
+    exists: a mount of a path that is not there makes Docker create it, root-owned."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(path: str, why: str) -> None:
+        path = os.path.normpath(path)
+        if path not in seen:
+            seen.add(path)
+            out.append((path, why))
+
+    for base, entries in ((root, PROTECTED_IN_CHECKOUT), (root.parent, PROTECTED_IN_DEV)):
+        for pattern, why in entries:
+            if any(c in pattern for c in "*?["):
+                for hit in sorted(glob.glob(str(base / pattern))):
+                    add(os.path.realpath(hit) if os.path.islink(hit) else hit, why)
+            elif (base / pattern).exists():
+                add(str(base / pattern), why)
+    for folder in operator_folders:
+        add(str(root / "minds" / folder), "an operator mind's own folder: its hooks, settings and code run with the operator's authority")
+    return out
+
+
+def uncovered(root: Path, name: str, entries: list[tuple[str, str, str, str, bool]],
+              masks: list[str], operator_folders: list[str]) -> list[dict]:
+    """Where a writable mount of a mind without the operator role reaches something
+    an operator runs, with nothing laid over it. `entries` are (source as written,
+    where it is on the host, container path, text, writable) for every host mount.
+    Each result says the protected host path, why, the mount that reaches it, the
+    container path it appears at (None for a mount inside it, which no overlay can
+    fix)."""
+    own = os.path.realpath(root / "minds" / _folder_case(root / "minds", name))
+    found: list[dict] = []
+    for protected, why in protected_paths(root, operator_folders):
+        if _within(protected, own) and not protected.endswith("/container"):
+            continue          # its own folder is its to write
+        for raw, where, target, text, writable in entries:
+            if not writable:
+                continue
+            if _within(where, protected):
+                seen = None           # a writable mount of it, or inside it: no overlay can fix that
+            elif _within(protected, where):
+                seen = os.path.normpath(os.path.join(target, os.path.relpath(protected, where)))
+            else:
+                continue
+            if seen is not None and _hidden_by(seen, masks):
+                continue          # inside a hidden source (the tools'): nothing there to protect or mount
+            if seen is not None:
+                # A folder above a protected path that is not a mount of its own can be
+                # renamed by the mind (a rename of a folder moves what is under it),
+                # and then a new file or checker made at the old path. So every folder
+                # between this writable mount and the protected path must be a mount.
+                rel_parts = os.path.relpath(protected, where).split(os.sep)[:-1]
+                for depth in range(1, len(rel_parts) + 1):
+                    host_dir = os.path.normpath(os.path.join(where, *rel_parts[:depth]))
+                    seen_dir = os.path.normpath(os.path.join(target, *rel_parts[:depth]))
+                    if any(w == host_dir and tg == seen_dir for _r, w, tg, _t, _wr in entries):
+                        continue
+                    found.append({"protected": protected, "why": why, "text": text,
+                                  "seen": seen, "raw": raw, "where": where, "ancestor": host_dir,
+                                  "ancestor_seen": seen_dir})
+            if seen is not None and (
+                    _hidden_by(seen, masks)
+                    or any(not wr and _within(seen, tg)
+                           and os.path.normpath(os.path.join(w, os.path.relpath(seen, tg))) == protected
+                           for _r, w, tg, _t, wr in entries)):
+                continue
+            found.append({"protected": protected, "why": why, "text": text, "seen": seen,
+                          "raw": raw, "where": where})
+    return found
+
+
 # ── the check ─────────────────────────────────────────────────────────
 
 
 def check(root: Path, compose_files: list[Path], env_file: Path | None,
           key_root: Path | None, extra_secrets: list[str],
           operator_set: set[str], maps: list[tuple[str, str]] = ()) -> dict[str, Any]:
+    named_writers: dict[str, list[str]] = {}
     env = {**_env_file(env_file or root / ".env"), **os.environ}
     # Where this machine's paths are, as the compose files name them: the
     # install folder (HOST_PROJECT_DIR) is this root, whatever the host calls it.
@@ -484,10 +631,20 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
     pending: list[dict] = []
     skipped: list[str] = []
     checked: list[str] = []
+    override_reachers: list[str] = []
 
     minds_dir = root / "minds"
     known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
              if minds_dir.is_dir() else set())
+    # Every operator mind's folder is on the list. A folder is an operator's when its
+    # name or the mind id in its runtime.yaml is in the operator set: that finds
+    # Skippy and Mordecai too, who have no container file.
+    operator_folders: list[str] = []
+    if minds_dir.is_dir():
+        for folder in sorted(p for p in minds_dir.iterdir() if p.is_dir() and p.name not in _NOT_MINDS):
+            if folder.name in operator_set or folder.name.lower() in operator_set \
+                    or _mind_id({}, env, root, folder.name) in operator_set:
+                operator_folders.append(folder.name)
     for path in compose_files:
         for key, service, raw in _mind_services(path, known):
             name = _mind_name(service, env, key)
@@ -543,6 +700,38 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     continue
                 for why in secrets.reasons(where, target, masks, name):
                     add(findings, "mount", text, f"reaches {why}")
+            # The mounts rule (story 939): a mind without the operator role keeps
+            # write access to the checkout and the dev folder to do its work, but
+            # may not be able to write anything an operator runs or trusts. For
+            # every writable mount that reaches such a path, a read-only mount of
+            # that path must lie over it; otherwise the path is named.
+            for source, target, text, writable, is_host in _volume_entries(service):
+                if not is_host and writable:
+                    named_writers.setdefault(source, []).append(name)
+            entries = _host_entries(service, path, env, maps)
+            if any(wr and _within(str(root), w) for _r, w, _t, _x, wr in entries):
+                override_reachers.append(name)
+            for hit in uncovered(root, name, entries, masks, operator_folders):
+                if "ancestor" in hit:
+                    add(findings, "mount", hit["text"],
+                        f"is writable and {hit['ancestor']} above {hit['protected']} is not a mount "
+                        f"of its own at {hit['ancestor_seen']}: the mind could rename that folder "
+                        "and put its own file where the protected one was (an operator runs or "
+                        "trusts it: " + hit["why"] + "); give that folder its own mount")
+                    continue
+                add(findings, "mount", hit["text"],
+                    f"is writable and reaches {hit['protected']}, which an operator runs or trusts "
+                    f"({hit['why']}): "
+                    + ("this mount is inside it and must be read-only" if hit["seen"] is None
+                       else "lay a read-only mount of it over this one"))
+            for key in _PRIVILEGE_KEYS:
+                if service.get(key):
+                    add(findings, "privilege", key,
+                        f"sets {key}: only an operator mind may run with the host's power")
+            for key in _HOST_NAMESPACE_KEYS:
+                if str(service.get(key) or "").lower() == "host":
+                    add(findings, "privilege", key,
+                        f"shares the host's {key}: only an operator mind may")
             for follow in ("volumes_from", "extends"):
                 if service.get(follow):
                     add(findings, "mount", follow,
@@ -560,6 +749,25 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 elif _CREDENTIAL_NAME.search(var.upper()):
                     add(findings, "environment", text,
                         "is handed a credential that is not its one key file (value not shown)")
+    # A plain `docker compose up` reads docker-compose.override.yml, and a mind that
+    # can write the checkout could create it. It must be there, laid over read-only.
+    if checked and (root / "docker-compose.yml").is_file() \
+            and not (root / "docker-compose.override.yml").exists() and override_reachers:
+        findings.append({"mind": ", ".join(sorted(set(override_reachers))), "file": "", "line": None,
+                         "entry": "docker-compose.override.yml", "kind": "mount",
+                         "reasons": ["there is no docker-compose.override.yml beside the stack file, "
+                                     "so a mind that writes the checkout could create one that a plain "
+                                     "`docker compose up` reads: run `protect --write`, which makes an "
+                                     "empty one and lays it over read-only"]})
+    # A named volume more than one ordinary mind can write is a place one mind can
+    # change what another runs (the shared codex install).
+    for volume, minds in sorted(named_writers.items()):
+        if len(set(minds)) > 1:
+            findings.append({"mind": ", ".join(sorted(set(minds))), "file": "", "line": None,
+                             "entry": volume, "kind": "mount",
+                             "reasons": [f"the volume {volume} is writable by {len(set(minds))} "
+                                         "minds without the operator role: one can change what "
+                                         "another runs; mount it read-only"]})
     if not checked and not skipped:
         raise Stop(f"found no mind container file to check under {root}: wrong --root?")
     return {"ok": not findings, "root": str(root), "checked": sorted(set(checked)),
@@ -743,6 +951,180 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
     return {"ok": not any(c.get("problem") for c in changes), "changes": changes}
 
 
+def _service_range(lines: list[str], service: str) -> tuple[int, int]:
+    start = next((i for i, l in enumerate(lines)
+                  if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
+    if start is None:
+        raise Stop(f"cannot find the service {service} to edit")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].strip() and not lines[i].lstrip().startswith("#") \
+                and len(lines[i]) - len(lines[i].lstrip()) <= indent:
+            end = i
+            break
+    return start, end
+
+
+def _list_range(lines: list[str], start: int, end: int, key: str) -> tuple[int, int, str] | None:
+    """(first line of the entries, line after the last entry, entry indent)."""
+    for i in range(start + 1, end):
+        if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")):
+            k = len(lines[i]) - len(lines[i].lstrip())
+            stop, item = i + 1, " " * (k + 2)
+            for j in range(i + 1, end):
+                if not lines[j].strip() or lines[j].lstrip().startswith("#"):
+                    continue
+                ind = len(lines[j]) - len(lines[j].lstrip())
+                if ind < k or (ind == k and not lines[j].lstrip().startswith("-")):
+                    break
+                if lines[j].lstrip().startswith("-"):
+                    item = lines[j][:ind]
+                stop = j + 1
+            return i + 1, stop, item
+    return None
+
+
+def _overlay_entry(protected: str, root: Path, env: dict[str, str]) -> str | None:
+    """The read-only volume line that lays `protected` over a writable mount, spelt
+    the way the container files spell host paths (${HOST_PROJECT_DIR:-.} for the
+    checkout, ${HOST_DEV_DIR} for the dev folder); None when it is under neither."""
+    p = os.path.normpath(protected)
+    if _within(p, str(root)):
+        rel = os.path.relpath(p, str(root))
+        return f"${{HOST_PROJECT_DIR:-.}}/{rel}:/usr/src/app/{rel}:ro"
+    if _within(p, str(root.parent)):
+        rel = os.path.relpath(p, str(root.parent))
+        return f"${{HOST_DEV_DIR}}/{rel}:/mnt/dev/{rel}:ro"
+    return None
+
+
+def _host_entries(service: dict, path: Path, env: dict[str, str],
+                  maps: list[tuple[str, str]]) -> list[tuple[str, str, str, str, bool]]:
+    """(source as written, where it is on the host, container path, text, writable)
+    of every host mount of a service that can be placed."""
+    out = []
+    for source, target, text, writable, is_host in _volume_entries(service):
+        if not is_host or source == "/dev/null":
+            continue
+        try:
+            out.append((source, _norm(expand(source, env), path.parent, maps),
+                        os.path.normpath(target), text, writable))
+        except Unresolved:
+            continue
+    return out
+
+
+def _masks(service: dict) -> list[str]:
+    return _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
+                              if os.path.normpath(s_) == "/dev/null" and t]
+
+
+def protect(root: Path, compose_files: list[Path], env_file: Path | None,
+            operator_set: set[str], maps: list[tuple[str, str]] = (),
+            write: bool = False) -> dict[str, Any]:
+    """For every mind without the operator role, the read-only mounts that lay what an operator runs
+    over its writable checkout and dev folder, and with `write` put them in. Only
+    entries are added: nothing already there is changed or removed, no folder is
+    moved, a path that is not there is not mounted (Docker would create it,
+    root-owned), and a result that does not parse is never written. A writable
+    mount that is inside something an operator runs cannot be fixed by an overlay:
+    it is a `problem`, left exactly as it is."""
+    env = {**_env_file(env_file or root / ".env"), **os.environ}
+    maps = [*maps]
+    if env.get("HOST_PROJECT_DIR"):
+        maps.append((os.path.normpath(env["HOST_PROJECT_DIR"]), str(root)))
+    if env.get("HOST_DEV_DIR"):
+        maps.append((os.path.normpath(env["HOST_DEV_DIR"]), str(root.parent)))
+    minds_dir = root / "minds"
+    known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
+             if minds_dir.is_dir() else set())
+    operator_folders = [p.name for p in sorted(minds_dir.iterdir())
+                        if p.is_dir() and p.name not in _NOT_MINDS
+                        and (p.name in operator_set or p.name.lower() in operator_set
+                             or _mind_id({}, env, root, p.name) in operator_set)] \
+        if minds_dir.is_dir() else []
+    # hide-tools first: laid over a mind that still reaches the tools' source, the
+    # overlays would look finished while the source is still in reach.
+    secrets = Secrets(root, root / "keys", [])
+    for path in compose_files:
+        for key, service, _ in _mind_services(path, known):
+            name = _mind_name(service, env, key)
+            if _mind_id(service, env, root, name) in operator_set or name in operator_set:
+                continue
+            masks = _masks(service)
+            for source, target, text in _volumes(service):
+                try:
+                    where = _norm(expand(source, env), path.parent, maps)
+                except Unresolved:
+                    continue
+                if secrets.tools_reasons(where, target, masks):
+                    raise Stop(f"{name} ({path}) still reaches the Hive Tools source ({text}): "
+                               "run hide-tools --write first, then protect; nothing was changed")
+    changes: list[dict] = []
+    override = root / "docker-compose.override.yml"
+    made_override = False
+    if write and (root / "docker-compose.yml").is_file() and not override.exists():
+        override.write_text("services: {}\n")
+        made_override = True
+    for path in compose_files:
+        lines = path.read_text().splitlines(keepends=True)
+        touched = False
+        for key, service, _ in _mind_services(path, known):
+            name = _mind_name(service, env, key)
+            if _mind_id(service, env, root, name) in operator_set or name in operator_set:
+                continue
+            entries = _host_entries(service, path, env, maps)
+            masks = _masks(service)
+            volumes_to_add: list[str] = []
+            masks_to_add: list[str] = []
+            problems: list[dict] = []
+            for hit in uncovered(root, name, entries, masks, operator_folders):
+                if "ancestor" in hit:
+                    rel = os.path.relpath(hit["ancestor"], hit["where"])
+                    entry = f"{hit['raw'].rstrip('/')}/{rel}:{hit['ancestor_seen']}:rw"
+                    if entry not in volumes_to_add:
+                        volumes_to_add.append(entry)
+                elif hit["seen"] is None:
+                    problems.append({"entry": hit["text"], "problem":
+                                     f"is writable inside {hit['protected']}: it must be read-only; not changed"})
+                else:
+                    rel = os.path.relpath(hit["protected"], hit["where"])
+                    src = hit["raw"].rstrip("/") + ("" if rel == "." else "/" + rel)
+                    entry = f"{src}:{hit['seen']}:ro"
+                    if entry not in volumes_to_add:
+                        volumes_to_add.append(entry)
+            if not (volumes_to_add or masks_to_add or problems):
+                continue
+            for list_key, wanted in (("tmpfs", masks_to_add), ("volumes", volumes_to_add)):
+                if not wanted:
+                    continue
+                s_at, s_end = _service_range(lines, key)
+                found = _list_range(lines, s_at, s_end, list_key)
+                if found is None:
+                    problems.append({"entry": key, "problem":
+                                     f"has no {list_key} list to add to; not changed"})
+                    continue
+                _first, stop, item = found
+                lines[stop:stop] = [f"{item}- {e}\n" for e in wanted]
+                touched = True
+            changes.append({"mind": name, "file": str(path),
+                            "added": volumes_to_add + masks_to_add, "problems": problems,
+                            "written": False})
+        if touched and write:
+            text = "".join(lines)
+            try:
+                yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise Stop(f"the change to {path} would leave it unreadable: {exc}") from exc
+            path.write_text(text)
+            for c in changes:
+                if c["file"] == str(path) and c["added"]:
+                    c["written"] = True
+    return {"ok": not any(c["problems"] for c in changes), "changes": changes,
+            "override_file_made": made_override}
+
+
 def _default_compose(root: Path) -> list[Path]:
     files = sorted(Path(p) for p in glob.glob(str(root / "minds" / "*" / "container" / "compose.yaml")))
     stack = root / "docker-compose.yml"
@@ -764,6 +1146,14 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--key-root")
     c.add_argument("--secret", action="append", default=[])
     c.add_argument("--operators")
+    r = sub.add_parser("protect", help="lay what an operator runs over every ordinary mind's "
+                       "writable checkout and dev folder (a dry run unless --write)")
+    r.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
+    r.add_argument("--compose", action="append", default=[])
+    r.add_argument("--env-file")
+    r.add_argument("--operators")
+    r.add_argument("--map", action="append", default=[], metavar="HOST=LOCAL")
+    r.add_argument("--write", action="store_true", help="really edit the files")
     h = sub.add_parser("hide-tools", help="hide the Hive Tools source from every mind's "
                        "container file (a dry run unless --write)")
     h.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
@@ -789,6 +1179,18 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "protect":
+        try:
+            root = Path(os.path.realpath(args.root))
+            files = [Path(f) for f in args.compose] or _default_compose(root)
+            report = protect(root, files, Path(args.env_file) if args.env_file else None,
+                                    operators(args.operators),
+                                    [tuple(m.split("=", 1)) for m in args.map], write=args.write)
+        except Stop as exc:
+            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
     if args.command == "drop-admin":
         try:
             root = Path(os.path.realpath(args.root))

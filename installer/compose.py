@@ -616,6 +616,10 @@ def render(home: Home, answers: dict, host: Host) -> Rendered:
     svc["working_dir"] = APP
     svc["volumes"] = [bind(repo("hive-mind"), APP, "ro"),
                       bind(mind_dir, app_mind),
+                      # The file that defines this mind's own mounts: read-only
+                      # over its own folder, so the mind cannot remove its own
+                      # protection (story 891, Daniel's 7:27 PM rule).
+                      bind(mind_dir / "container", f"{app_mind}/container", "ro"),
                       bind(home.dsh, dsh.MOUNT, "ro")]
     if one_key:
         # This mind's key folder, and no other mind's, read-only: replacing the

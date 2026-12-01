@@ -611,6 +611,116 @@ def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] |
     return volumes_at + 1, end, entry_indent or " " * (volumes_indent + 2)
 
 
+class WritableRefused(ValueError):
+    """A writable folder was asked for a mind without the operator role that is, or
+    is inside, something an operator runs or trusts."""
+
+
+# ---------------------------------------------------------------------------
+# What an operator runs is never writable by a mind without the operator role
+# (story 939; Daniel, 7:27 and 7:40 PM, 29 November 2026)
+# ---------------------------------------------------------------------------
+
+#: The same list as PROTECTED_IN_CHECKOUT and PROTECTED_IN_DEV in
+#: tools/stateless/mind_mounts/mind_mounts.py, where each entry says how it was
+#: found; a test keeps the two equal. Paths are relative to the hive-mind
+#: checkout and to the Dev folder.
+PROTECTED_IN_CHECKOUT = (
+    "docker-compose*.yml", "docker-compose*.yaml", "modules/*/docker-compose*.yml",
+    "minds/*/container", "modules/hive-tools", "installer", "scripts",
+    "tools/stateless/mind_mounts", "tools/stateless/release_record",
+    "tools/stateless/key_migration", "tools/stateless/stash_recreate",
+    ".git/hooks", ".git/config", ".gitmodules", "pre-push*",
+)
+PROTECTED_IN_DEV = ("hive-edge-minds",)
+
+
+def _checkout_rel(var: str, env_file: Path | None) -> str | None:
+    """Where the hive-mind checkout is below what `${var}` names: "." when the
+    variable is the checkout itself, a relative path when the checkout is inside
+    it, None when it is somewhere else."""
+    if var in _CHECKOUT_VARS:
+        return "."
+    root = _root_for_var(var)
+    if root is None:
+        return None
+    base = _host_value(root.compose_var, env_file)
+    if not base:
+        return None
+    base, checkout = posixpath.normpath(base), posixpath.normpath(hive_mind_project_path())
+    if checkout == base:
+        return "."
+    if not checkout.startswith(base.rstrip("/") + "/"):
+        return None
+    return posixpath.relpath(checkout, base)
+
+
+def _protected_below(var: str, env_file: Path | None) -> list[str]:
+    """What an operator runs, as paths below what `${var}` names, for what this
+    console can see (a pattern that matches nothing is not listed: a mount of a
+    path that is not there makes Docker create it)."""
+    root = _root_for_var(var)
+    found: list[str] = []
+    checkout = _checkout_rel(var, env_file)
+    if root is not None:
+        base = Path(root.console_path)
+        for name in PROTECTED_IN_DEV:
+            found.append(name)
+        if checkout not in (None, "."):
+            for pattern in PROTECTED_IN_CHECKOUT:
+                if pattern == TOOLS_SOURCE:
+                    continue          # hidden by a mask, not an overlay
+                for hit in sorted(base.glob(f"{checkout}/{pattern}")):
+                    found.append(posixpath.relpath(str(hit), str(base)))
+    elif checkout == ".":
+        base = Path(hive_mind_project_path())
+        for pattern in PROTECTED_IN_CHECKOUT:
+            if pattern == TOOLS_SOURCE:
+                continue
+            found.extend(posixpath.relpath(str(hit), str(base)) for hit in sorted(base.glob(pattern)))
+    return [p for p in dict.fromkeys(found) if p != "."]
+
+
+def _under(inner: str, outer: str) -> bool:
+    return outer in ("", ".") or inner == outer or inner.startswith(outer.rstrip("/") + "/")
+
+
+def refuses_writable(spec: str, env_file: Path | None = None) -> str | None:
+    """Why a writable mount of this spec may not be given to a mind without the
+    operator role: it is, or is inside, something an operator runs. None when it
+    is fine (a folder above such a path is fine: the path is laid over read-only)."""
+    parts = _split_spec(spec)
+    match = _SOURCE_RE.fullmatch(parts[0]) if parts else None
+    if not match:
+        return None
+    rel = posixpath.normpath((match.group("rel") or "").strip("/") or ".")
+    for protected in _protected_below(match.group("var"), env_file):
+        if rel != "." and _under(rel, protected):
+            return protected
+    return None
+
+
+def required_overlays(specs: list[str], env_file: Path | None = None) -> list[str]:
+    """The read-only mounts that lay what an operator runs over each writable mount
+    in `specs` that is above it, one at each container path."""
+    out: list[str] = []
+    for spec in specs:
+        parts = _split_spec(spec)
+        match = _SOURCE_RE.fullmatch(parts[0]) if parts else None
+        if not match or parts[2] == "ro":
+            continue
+        rel = posixpath.normpath((match.group("rel") or "").strip("/") or ".")
+        for protected in _protected_below(match.group("var"), env_file):
+            if not _under(protected, rel) or protected == rel:
+                continue
+            inside = protected if rel == "." else protected[len(rel) + 1:]
+            var_part = parts[0] if rel == "." else parts[0][: -len(rel) - 1]
+            entry = f"{var_part}/{protected}:{parts[1].rstrip('/')}/{inside}:ro"
+            if entry not in out:
+                out.append(entry)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # The tools' source is never in a mind's container (story 891)
 # ---------------------------------------------------------------------------
@@ -740,7 +850,7 @@ def _apply_masks(lines: list[str], name: str, wanted: list[str]) -> list[str]:
 
 
 def save_mounts(
-    name: str, rows: list[dict[str, Any]], revision: str
+    name: str, rows: list[dict[str, Any]], revision: str, operator: bool = False
 ) -> dict[str, Any]:
     """Write the chosen folders into this Mind's fragment.
 
@@ -785,6 +895,14 @@ def save_mounts(
             )
         relative = resolve_folder(root, str(row.get("path") or ""))
         spec = mount_spec(root, relative, bool(row["writable"]))
+        if row["writable"] and not operator:
+            inside = refuses_writable(spec, target.env_file)
+            if inside:
+                raise WritableRefused(
+                    f"{root.label}{'/' + relative if relative else ''} cannot be given to this "
+                    f"mind to write: it is {inside}, which an operator runs or trusts, and only "
+                    "a mind that holds the operator role may write that. Give it read access "
+                    "or give the mind the operator role.")
         if inside_tools_source(spec, target.env_file):
             raise ValueError(
                 "That folder is part of the Hive Tools source, which no mind may "
@@ -841,6 +959,19 @@ def save_mounts(
     after_specs = [spec for spec in infrastructure] + wanted
     candidate_lines = _apply_masks(candidate_lines, target.service,
                                    required_masks(after_specs, target.env_file))
+    # What an operator runs is laid over, read-only, on every writable folder above
+    # it, unless the mind holds the operator role. Entries already there are kept.
+    overlays: list[str] = []
+    if not operator:
+        have = {(_split_spec(spec) or ("", ""))[1] for spec in after_specs}
+        overlays = [o for o in required_overlays(wanted, target.env_file)
+                    if _split_spec(o)[1] not in have]
+        if overlays:
+            v_start, v_end, v_indent = _volume_block(candidate_lines, target.service)
+            at = v_end
+            while at > v_start and not candidate_lines[at - 1].strip():
+                at -= 1
+            candidate_lines[at:at] = [f"{v_indent}- {o}{newline}" for o in overlays]
     candidate = "".join(candidate_lines)
 
     try:
@@ -853,7 +984,8 @@ def save_mounts(
         raise ValueError(
             "That save would drop a mount this Mind needs to boot: " + ", ".join(dropped)
         )
-    if [spec for spec in after if _project_row(spec) is not None] != wanted:
+    if [spec for spec in after if _project_row(spec) is not None] != \
+            wanted + [o for o in overlays if _project_row(o) is not None]:
         raise ValueError(
             "That save did not write the folders that were chosen, so nothing "
             "was written at all — this fragment's volumes are in a shape this "
