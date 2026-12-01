@@ -1021,6 +1021,13 @@ class TestTheConfigurationReadIsGuarded:
 
 
 class TestARefusedRegistrationAfterARename:
+    @pytest.fixture(autouse=True)
+    def _comms_env(self, monkeypatch):
+        # Without the gateway's address and a mind key the loop skips registering, so
+        # the test must set both itself and not lean on the machine it runs on.
+        monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+        monkeypatch.setenv("MIND_KEY", "admin")
+
     @pytest.mark.asyncio
     async def test_a_registration_the_gateway_refuses_at_first_is_retried_in_seconds_and_then_registers(
         self, runtime_file
