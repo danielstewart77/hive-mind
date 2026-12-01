@@ -583,6 +583,20 @@ def uncovered(root: Path, name: str, entries: list[tuple[str, str, str, str, boo
                 seen = os.path.normpath(os.path.join(target, os.path.relpath(protected, where)))
             else:
                 continue
+            if seen is not None:
+                # A folder above a protected path that is not a mount of its own can be
+                # renamed by the mind (a rename of a folder moves what is under it),
+                # and then a new file or checker made at the old path. So every folder
+                # between this writable mount and the protected path must be a mount.
+                rel_parts = os.path.relpath(protected, where).split(os.sep)[:-1]
+                for depth in range(1, len(rel_parts) + 1):
+                    host_dir = os.path.normpath(os.path.join(where, *rel_parts[:depth]))
+                    seen_dir = os.path.normpath(os.path.join(target, *rel_parts[:depth]))
+                    if any(w == host_dir and tg == seen_dir for _r, w, tg, _t, _wr in entries):
+                        continue
+                    found.append({"protected": protected, "why": why, "text": text,
+                                  "seen": seen, "raw": raw, "where": where, "ancestor": host_dir,
+                                  "ancestor_seen": seen_dir})
             if seen is not None and (
                     _hidden_by(seen, masks)
                     or any(not wr and _within(seen, tg)
@@ -615,6 +629,7 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
     pending: list[dict] = []
     skipped: list[str] = []
     checked: list[str] = []
+    override_reachers: list[str] = []
 
     minds_dir = root / "minds"
     known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
@@ -692,7 +707,16 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 if not is_host and writable:
                     named_writers.setdefault(source, []).append(name)
             entries = _host_entries(service, path, env, maps)
+            if any(wr and _within(str(root), w) for _r, w, _t, _x, wr in entries):
+                override_reachers.append(name)
             for hit in uncovered(root, name, entries, masks, operator_folders):
+                if "ancestor" in hit:
+                    add(findings, "mount", hit["text"],
+                        f"is writable and {hit['ancestor']} above {hit['protected']} is not a mount "
+                        f"of its own at {hit['ancestor_seen']}: the mind could rename that folder "
+                        "and put its own file where the protected one was (an operator runs or "
+                        "trusts it: " + hit["why"] + "); give that folder its own mount")
+                    continue
                 add(findings, "mount", hit["text"],
                     f"is writable and reaches {hit['protected']}, which an operator runs or trusts "
                     f"({hit['why']}): "
@@ -723,6 +747,16 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 elif _CREDENTIAL_NAME.search(var.upper()):
                     add(findings, "environment", text,
                         "is handed a credential that is not its one key file (value not shown)")
+    # A plain `docker compose up` reads docker-compose.override.yml, and a mind that
+    # can write the checkout could create it. It must be there, laid over read-only.
+    if checked and (root / "docker-compose.yml").is_file() \
+            and not (root / "docker-compose.override.yml").exists() and override_reachers:
+        findings.append({"mind": ", ".join(sorted(set(override_reachers))), "file": "", "line": None,
+                         "entry": "docker-compose.override.yml", "kind": "mount",
+                         "reasons": ["there is no docker-compose.override.yml beside the stack file, "
+                                     "so a mind that writes the checkout could create one that a plain "
+                                     "`docker compose up` reads: run `protect --write`, which makes an "
+                                     "empty one and lays it over read-only"]})
     # A named volume more than one ordinary mind can write is a place one mind can
     # change what another runs (the shared codex install).
     for volume, minds in sorted(named_writers.items()):
@@ -1008,7 +1042,29 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
                         and (p.name in operator_set or p.name.lower() in operator_set
                              or _mind_id({}, env, root, p.name) in operator_set)] \
         if minds_dir.is_dir() else []
+    # hide-tools first: laid over a mind that still reaches the tools' source, the
+    # overlays would look finished while the source is still in reach.
+    secrets = Secrets(root, root / "keys", [])
+    for path in compose_files:
+        for key, service, _ in _mind_services(path, known):
+            name = _mind_name(service, env, key)
+            if _mind_id(service, env, root, name) in operator_set or name in operator_set:
+                continue
+            masks = _masks(service)
+            for source, target, text in _volumes(service):
+                try:
+                    where = _norm(expand(source, env), path.parent, maps)
+                except Unresolved:
+                    continue
+                if secrets.tools_reasons(where, target, masks):
+                    raise Stop(f"{name} ({path}) still reaches the Hive Tools source ({text}): "
+                               "run hide-tools --write first, then protect; nothing was changed")
     changes: list[dict] = []
+    override = root / "docker-compose.override.yml"
+    made_override = False
+    if write and (root / "docker-compose.yml").is_file() and not override.exists():
+        override.write_text("services: {}\n")
+        made_override = True
     for path in compose_files:
         lines = path.read_text().splitlines(keepends=True)
         touched = False
@@ -1022,7 +1078,12 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
             masks_to_add: list[str] = []
             problems: list[dict] = []
             for hit in uncovered(root, name, entries, masks, operator_folders):
-                if hit["seen"] is None:
+                if "ancestor" in hit:
+                    rel = os.path.relpath(hit["ancestor"], hit["where"])
+                    entry = f"{hit['raw'].rstrip('/')}/{rel}:{hit['ancestor_seen']}:rw"
+                    if entry not in volumes_to_add:
+                        volumes_to_add.append(entry)
+                elif hit["seen"] is None:
                     problems.append({"entry": hit["text"], "problem":
                                      f"is writable inside {hit['protected']}: it must be read-only; not changed"})
                 else:
@@ -1058,7 +1119,8 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
             for c in changes:
                 if c["file"] == str(path) and c["added"]:
                     c["written"] = True
-    return {"ok": not any(c["problems"] for c in changes), "changes": changes}
+    return {"ok": not any(c["problems"] for c in changes), "changes": changes,
+            "override_file_made": made_override}
 
 
 def _default_compose(root: Path) -> list[Path]:
