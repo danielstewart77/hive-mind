@@ -373,15 +373,35 @@ def check_idle() -> list[str]:
     return reasons
 
 
+def _own_key() -> str:
+    """The chief's own key, read where the chief itself reads it.
+
+    This runs through `docker exec`, a new process of the container, which has
+    only what the container was created with: the name of the key's file
+    (`MIND_KEY_FILE`), never the key, which the running mind server sets in its
+    own process alone. Reading `MIND_KEY` here found nothing and fell back to
+    the old per-mind value, which the gateway refuses. So the file is read, the
+    same way the mind server reads it, and the old value is used only by a
+    container with no key file at all (one not yet moved)."""
+    sys.path.insert(0, str(REPO))
+    try:
+        from core import mind_key
+    except ImportError:
+        return (os.environ.get("MIND_KEY") or "").strip()
+    env = dict(os.environ)
+    mind_key.refresh(env)
+    return mind_key.resolve(env, "COMMS_BEARER_TOKEN")
+
+
 def _gateway_request(path: str, *, payload: dict | None = None,
              timeout: float = 30.0) -> Any:
     """The request for one call to the gateway from inside the chief's
     container, and the timeout to make it with. Nothing is sent here."""
     url = (os.environ.get("COMMS_URL") or "").strip().rstrip("/")
-    token = (os.environ.get("MIND_KEY") or os.environ.get("COMMS_BEARER_TOKEN") or "").strip()
+    token = _own_key()
     if not url or not token:
-        raise Refused("COMMS_URL and the chief's own key (MIND_KEY) are not set "
-                      "in this container")
+        raise Refused("COMMS_URL and the chief's own key are not set in this "
+                      "container, so the gateway cannot be asked whether the chief is idle")
     request = urllib.request.Request(
         f"{url}{path}",
         data=None if payload is None else json.dumps(payload).encode(),
