@@ -126,3 +126,29 @@ def test_invalid_or_occupied_name_creates_no_rename(rename_setup, monkeypatch):
         assert refused.status_code == 409
         assert mind_rename.latest(ident) is None
         assert testing.run(core.get_mind(ident))['name'] == 'original'
+
+
+def test_the_identity_check_of_a_renamed_mind_uses_its_own_key_found_by_its_old_name_before_the_registry_changes(
+        rename_setup, monkeypatch):
+    """The registry still holds the old address while the renamed runtime is
+    checked. The key must be found by the names the mind is known by, and sent
+    only to the mind's own new address."""
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'RENAME_DIR', root / 'rename-operations')
+    seen = []
+
+    def respond(request):
+        seen.append((str(request.url), request.headers.get('authorization')))
+        return httpx.Response(200, json={'configuration': {'name': 'renamed', 'mind_id': ident}})
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', httpx.MockTransport(respond))
+    asked = []
+    monkeypatch.setattr(configuration_data, 'key_held_for',
+                        lambda name: asked.append(name) or ('the-key' if name == 'original' else None))
+    operation = {'old': 'original', 'new': 'renamed', 'mind_id': ident}
+
+    configuration = testing.run(mind_rename._runtime(operation, 'renamed'))
+
+    assert configuration['name'] == 'renamed'
+    assert asked == ['original']                 # found by the old name, no registry lookup
+    assert seen == [('http://renamed:8420/runtime', 'Bearer the-key')]

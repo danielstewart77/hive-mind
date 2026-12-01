@@ -871,6 +871,44 @@ def test_the_container_a_new_mind_is_made_with_passes_the_mounts_check_with_no_s
     assert code == 0 and report["findings"] == [], report["findings"]
 
 
+def test_adding_a_mind_to_the_stack_keeps_the_same_file_so_the_tools_mount_of_it_stays_attached(
+        tmp_path, monkeypatch):
+    """The tools service holds the stack file through a single-file mount. A new
+    file swapped in detaches that mount, and every later rename then fails to
+    write it. The same inode must hold the new content."""
+    path = _stack(tmp_path, "ada")
+    monkeypatch.setenv("HIVE_MIND_STACK_COMPOSE", str(path))
+    before = path.stat().st_ino
+
+    assert configuration_data.include_mind_in_stack("atlas") is True
+
+    assert path.stat().st_ino == before
+    assert "minds/atlas/container/compose.yaml" in path.read_text()
+    assert not list(tmp_path.glob("*.console-*"))
+
+
+def test_a_stack_file_write_that_fails_part_way_leaves_the_old_content_and_no_scratch_file(
+        tmp_path, monkeypatch):
+    path = _stack(tmp_path, "ada")
+    monkeypatch.setenv("HIVE_MIND_STACK_COMPOSE", str(path))
+    before = path.read_bytes()
+    real_fsync = configuration_data.os.fsync
+    calls = {"n": 0}
+
+    def failing_fsync(fd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        return real_fsync(fd)
+    monkeypatch.setattr(configuration_data.os, "fsync", failing_fsync)
+
+    with pytest.raises(OSError):
+        configuration_data.include_mind_in_stack("atlas")
+
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob("*.console-*"))
+
+
 def test_a_mind_made_in_the_console_has_the_tools_source_hidden_from_its_first_start(client):
     response = _create(client)
 

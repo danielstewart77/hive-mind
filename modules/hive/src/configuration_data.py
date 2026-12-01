@@ -678,25 +678,35 @@ def _install_stack_file(path: Path, rewritten: str, name: str, verb: str) -> Non
         raise ValueError(
             f"{verb} {name} would lose the include list of {path}, so it "
             "was left alone")
-    # Written whole, through a neighbour and a rename, so a failure part way
-    # cannot leave the running stack's definition truncated.
-    scratch = path.with_name(path.name + ".console-new")
+    # Written in place, into the same file, never by swapping a new file in. The
+    # tools service holds this one file through a single-file mount of its own,
+    # and a swap leaves that mount on the old, now detached file: the tools then
+    # see the file through their read-only view of the dev root, and every
+    # rename after any mind creation fails to write it ("Read-only file
+    # system") until the tools are restarted. The result was parsed above, so a
+    # file that would not load is never written. A copy of what was there is
+    # kept beside it first, and put back if the write fails part way, so a
+    # failure cannot leave the running stack's definition truncated.
+    saved = path.with_name(path.name + ".console-before")
+    original = path.read_bytes()
     try:
-        scratch.write_text(rewritten)
-        stat = path.stat()
-        os.chmod(scratch, stat.st_mode & 0o7777)
-        try:
-            # This console runs as root and the stack file is in the
-            # operator's own checkout. A new inode owned by root is a file
-            # he can no longer edit, and neither can the skill that
-            # generates it.
-            os.chown(scratch, stat.st_uid, stat.st_gid)
-        except (OSError, AttributeError):
-            pass
-        os.replace(scratch, path)
+        saved.write_bytes(original)
+        with path.open("r+b") as stream:
+            stream.write(rewritten.encode("utf-8"))
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
     except BaseException:
-        scratch.unlink(missing_ok=True)
+        try:
+            with path.open("r+b") as stream:
+                stream.write(original)
+                stream.truncate()
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            saved.unlink(missing_ok=True)
         raise
+    saved.unlink(missing_ok=True)
 
 
 def include_mind_in_stack(name: str) -> bool:

@@ -273,26 +273,42 @@ def rename_files(root, operation):
 
 
 def rollback_files(root, operation):
+    """Put back what the rename moved. Each part is tried whatever became of the
+    one before it, so one write that cannot be made does not leave the rest
+    undone; what failed is raised together at the end."""
     old, new = operation['old'], operation['new']
     source, target = root / 'minds' / old, root / 'minds' / new
     directory = _directory(root, operation['operation_id'])
-    if target.exists():
-        if source.exists():
-            raise ValueError('Both folders exist; recovery needs inspection')
-        target.rename(source)
-    for relative, backup in (('runtime.yaml', 'runtime.backup'), ('container/compose.yaml', 'compose.backup')):
+    problems = []
+
+    def attempt(what, step):
+        try:
+            step()
+        except (ValueError, OSError) as exc:
+            problems.append(f'{what}: {exc}')
+
+    def move_folder_back():
+        if target.exists():
+            if source.exists():
+                raise ValueError('Both folders exist; recovery needs inspection')
+            target.rename(source)
+
+    def restore_file(relative, backup):
         if (directory / backup).exists():
             # Write in place so runtime ownership/mode are preserved.
             if relative == 'container/compose.yaml':
                 _write_compose(root, old, (directory / backup).read_text())
             else:
                 (source / relative).write_bytes((directory / backup).read_bytes())
-    _patch_environment(root, new, old)
-    _patch_stack(root, new, old)
-    try:
-        _move_key_folder(root, new, old)
-    except (OSError, ValueError):
-        pass
+
+    attempt('the mind\'s folder', move_folder_back)
+    for relative, backup in (('runtime.yaml', 'runtime.backup'), ('container/compose.yaml', 'compose.backup')):
+        attempt(relative, lambda r=relative, b=backup: restore_file(r, b))
+    attempt('the install\'s settings file', lambda: _patch_environment(root, new, old))
+    attempt('the stack file', lambda: _patch_stack(root, new, old))
+    attempt('the mind\'s key folder', lambda: _move_key_folder(root, new, old))
+    if problems:
+        raise ValueError('; '.join(problems))
 
 
 def _docker(root, arguments):
@@ -303,8 +319,41 @@ def _docker(root, arguments):
     return result.stdout.strip()
 
 
-def _compose(root, name):
-    return ['compose', '-f', str(root / 'docker-compose.yml'), 'up', '-d', '--no-deps', '--no-build', '--pull', 'never', name]
+def _wrapper(root, operation):
+    """A small stack file of this operation's own that holds this one mind.
+
+    The hive's stack file names the approver credential file, which this
+    service is deliberately not given, so `docker compose` against the whole
+    stack cannot load here: validating it, or bringing a service up from it,
+    fails with "env file ... approver.env not found". The renamed mind needs
+    none of that. This file includes only the renamed mind's own fragment and
+    carries the stack's networks and volumes, which the fragment refers to.
+    Nothing is added to what this service holds."""
+    new = operation['new']
+    stack = yaml.safe_load((root / 'docker-compose.yml').read_text()) or {}
+    document = {'include': [{'path': str(root / 'minds' / new / 'container' / 'compose.yaml')}]}
+    for key in ('networks', 'volumes'):
+        if stack.get(key):
+            document[key] = stack[key]
+    path = _directory(root, operation['operation_id']) / 'stack.yml'
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_text(yaml.safe_dump(document, sort_keys=False))
+    os.chmod(path, 0o600)
+    return path
+
+
+def _compose_base(root, operation, wrapper):
+    """The `docker compose` words that load this mind alone, in the project the
+    original container belongs to (read from it, never assumed)."""
+    base = ['compose', '--project-directory', str(root), '--env-file', str(root / '.env'),
+            '-f', str(wrapper)]
+    project = operation.get('compose_project')
+    return (['compose', '-p', project, *base[1:]]) if project else base
+
+
+def _compose(root, operation, wrapper):
+    return [*_compose_base(root, operation, wrapper), 'up', '-d', '--no-deps', '--no-build',
+            '--pull', 'never', operation['new']]
 
 
 def transition(root, operation):
@@ -321,6 +370,7 @@ def transition(root, operation):
     if original['Config'].get('Labels', {}).get('com.docker.compose.service') != old:
         raise ValueError('The running container does not belong to this Mind')
     operation['image_id'] = original['Image']
+    operation['compose_project'] = original['Config'].get('Labels', {}).get('com.docker.compose.project', '')
     operation['was_running'] = bool(original['State']['Running'])
     if not operation['was_running']:
         raise ValueError('Start this Mind before requesting its rename')
@@ -337,8 +387,9 @@ def transition(root, operation):
         document = yaml.safe_load(compose_path.read_text())
         document['services'][new]['image'] = operation['image_id']
         _write_compose(root, new, yaml.safe_dump(document, sort_keys=False))
-        _docker(root, ['compose', '-f', str(root / 'docker-compose.yml'), 'config', '--quiet'])
-        _docker(root, _compose(root, new))
+        wrapper = _wrapper(root, operation)
+        _docker(root, [*_compose_base(root, operation, wrapper), 'config', '--quiet'])
+        _docker(root, _compose(root, operation, wrapper))
         operation['stage'] = 'running'
         save(root, operation)
         return operation
@@ -354,18 +405,40 @@ def rollback(root, operation):
         return operation
     operation['stage'] = 'recovering'
     save(root, operation)
-    # rm -f targets only the new container and keeps every persistent mount.
-    inspected = subprocess.run(['docker', 'inspect', 'hive-mind-' + operation['new']], cwd=root, capture_output=True, text=True, timeout=120)
-    if inspected.returncode == 0:
-        container = json.loads(inspected.stdout)[0]
-        if container['Config'].get('Labels', {}).get('hive.rename.operation') != operation['operation_id']:
-            raise ValueError('The destination container belongs to another operation')
-        _docker(root, ['rm', '-f', 'hive-mind-' + operation['new']])
-    rollback_files(root, operation)
+    # Every step is tried whatever became of the one before it, and the original
+    # mind is started last of all, always. A write that fails (a file that cannot
+    # be put back) must never be the reason the mind stays stopped: it is
+    # reported at the end, with the mind running, and recovery can be run again.
+    problems = []
+
+    def attempt(what, step):
+        try:
+            step()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            problems.append(f'{what}: {exc}')
+
+    def remove_new_container():
+        # rm -f targets only the new container and keeps every persistent mount.
+        inspected = subprocess.run(['docker', 'inspect', 'hive-mind-' + operation['new']], cwd=root, capture_output=True, text=True, timeout=120)
+        if inspected.returncode == 0:
+            container = json.loads(inspected.stdout)[0]
+            if container['Config'].get('Labels', {}).get('hive.rename.operation') != operation['operation_id']:
+                raise ValueError('The destination container belongs to another operation')
+            _docker(root, ['rm', '-f', 'hive-mind-' + operation['new']])
+
+    attempt('removing the renamed container', remove_new_container)
+    attempt('putting the mind\'s files back', lambda: rollback_files(root, operation))
     if operation.get('was_running'):
         # Keep the original stopped container until commit. Recovery starts
         # its exact image/configuration, even if a mutable tag changed.
-        _docker(root, ['start', 'hive-mind-' + operation['old']])
+        attempt('starting the original mind', lambda: _docker(root, ['start', 'hive-mind-' + operation['old']]))
+    if problems:
+        # Not rolled back: the stage stays `recovering`, so the page offers
+        # recovery again, and what failed is named for the operator.
+        operation['problems'] = problems
+        save(root, operation)
+        raise ValueError('Rollback did not finish: ' + '; '.join(problems))
+    operation.pop('problems', None)
     operation['stage'] = 'rolled_back'
     save(root, operation)
     return operation
