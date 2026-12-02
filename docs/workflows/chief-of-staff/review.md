@@ -15,8 +15,8 @@ You did not write this change and you were not in the conversation that did. Tha
 
 ## 1. Look at it without touching it
 
-Never check out, commit, stash or edit in the repository's own tree — another mind is working there. Read the change with
-`git -C <repo> diff <base>...<branch>` and `git -C <repo> log <base>..<branch>`.
+Work only in your own clone; the live checkout the hive runs from is read-only to you, and Git cannot fetch or make a copy there. First `git -C <repo> fetch --prune origin`, then read the change with
+`git -C <repo> diff origin/<base>...origin/<branch>` and `git -C <repo> log origin/<base>..origin/<branch>`. In the commands below `<branch>` is `origin/<branch>`. The lenses you brief are given the path of your clone.
 To run anything, make your own detached copy in the private worktree scratch folder and remove it when done:
 
     git -C <repo> worktree add --detach <scratch>/<branch-name> <branch>

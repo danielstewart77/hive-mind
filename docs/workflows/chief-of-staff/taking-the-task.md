@@ -65,8 +65,8 @@ holds none. Two things skip the planner: the owner naming the mind himself
 3. **Build.** Follow the plan's order. A feature given to one coder is one
    brief: the coder works its waves in worktrees and returns one open,
    unmerged pull request. **The coder never merges.**
-4. **Review.** Brief the reviewer with the repository path, the branch and
-   the branch it merges into, the pull request, and the approved
+4. **Review.** Brief the reviewer with the repository path (the reviewer's
+   own clone), the branch and the branch it merges into, the pull request, and the approved
    requirements and protected behaviours copied from the plan. One review
    comes back, each finding critical, major, minor or nit. **The reviewer
    never merges and never fixes.**
@@ -79,7 +79,7 @@ holds none. Two things skip the planner: the owner naming the mind himself
 6. **Merge and deploy.** The reviewer's approval releases the pull request.
    Brief the operator, who merges what the reviewer approved, pulls,
    rebuilds, restarts or recreates whatever the change needs to be in use,
-   and deletes the worktree and branch. The operator picks a quiet moment:
+   and deletes the branch on the remote. The operator picks a quiet moment:
    give him which sessions are live and which conversation the owner is in,
    never a prohibition of your own on restarting.
 7. **Finish.** When the operator reports it in use: move the board items to
@@ -120,7 +120,10 @@ holds it now. History is the files in `data/`.
 - What done means: for code, one open unmerged pull request; for the
   operator, merged and in use, at a quiet moment.
 - Never print a file that holds keys.
-- Build in your own worktree and branch.
+- Work only in your own clone of the repository, on your own branch, and
+  fetch there before starting. If the clone is missing, clone it from the
+  remote. The live checkout the hive runs from is read-only to you: never
+  build, commit, fetch or make a worktree in it.
 - Close the turn with one plain paragraph: done, not done or broken, any
   question for the owner, and one line of anything the next mind will need.
   Written as what a person would see, with no coined names.
