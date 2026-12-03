@@ -888,3 +888,20 @@ def test_protect_lays_each_protected_path_over_read_only_through_the_dev_folder_
     volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
     assert f"{root}/scripts:/usr/src/app/scripts:ro" in volumes
     assert f"{root}/scripts:/mnt/dev/{root.name}/scripts:ro" in volumes
+
+
+def test_a_git_pointer_file_is_refused_loudly_rather_than_laid_as_a_single_file_mount(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _full(root))
+    git = root / ".git"
+    if git.is_dir():
+        import shutil
+        shutil.rmtree(git)
+    git.write_text("gitdir: /elsewhere/.git/worktrees/x\n")
+
+    with pytest.raises(mind_mounts.Stop, match="pointer file"):
+        mind_mounts.protected_paths(root)
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert code == 2 and "pointer file" in report["error"]

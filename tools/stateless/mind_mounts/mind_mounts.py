@@ -109,7 +109,7 @@ PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
     ("tools/stateless/release_record", "the release record, run to prove what is installed"),
     ("tools/stateless/key_migration", "the key migration an operator runs on every mind"),
     ("tools/stateless/stash_recreate", "the recreate door an operator and Stash run"),
-    (".git", "the checkout's whole Git folder: hooks, configuration and aliases run, as whoever uses git there, on the next git command; a read-only mount laid on a single file inside a writable folder was silently dropped in a running container, so the whole folder is protected"),
+    (".git", "the whole Git folder: its hooks and configuration run on the next git command; a single-file mount is dropped, so the folder is protected"),
     (".gitmodules", "the submodule list: where an operator's release fetches code from"),
     ("pre-push*", "the loose copies of the pre-push hook in the checkout's root"),
 )
@@ -548,6 +548,10 @@ def protected_paths(root: Path, operator_folders: list[str] = ()) -> list[tuple[
             seen.add(path)
             out.append((path, why))
 
+    if (root / ".git").is_file():
+        raise Stop(f"{root / '.git'} is a pointer file (a worktree), not a folder: a read-only "
+                   "mount of a single file is silently dropped by Docker, so it cannot be "
+                   "protected; run this on the main checkout, whose .git is a folder")
     for base, entries in ((root, PROTECTED_IN_CHECKOUT), (root.parent, PROTECTED_IN_DEV)):
         for pattern, why in entries:
             if any(c in pattern for c in "*?["):
