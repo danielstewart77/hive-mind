@@ -630,7 +630,7 @@ PROTECTED_IN_CHECKOUT = (
     "minds/*/container", "modules/hive-tools", "installer", "scripts",
     "tools/stateless/mind_mounts", "tools/stateless/release_record",
     "tools/stateless/key_migration", "tools/stateless/stash_recreate",
-    ".git/hooks", ".git/config", ".gitmodules", "pre-push*",
+    ".git", ".gitmodules", "pre-push*",
 )
 PROTECTED_IN_DEV = ("hive-edge-minds",)
 

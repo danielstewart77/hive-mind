@@ -578,6 +578,34 @@ def test_a_writable_grant_of_a_folder_an_operator_runs_is_refused_for_a_mind_wit
     assert client.fragment.read_text() == before
 
 
+def test_a_writable_grant_of_the_git_folder_is_refused_for_a_mind_without_the_operator_role(
+        client, monkeypatch):
+    checkout = _a_checkout_inside_dev(client, monkeypatch)
+    (checkout / ".git" / "hooks").mkdir(parents=True)
+    client.roles["operator"] = False
+    before = client.fragment.read_text()
+
+    for inside in ("hive_mind/.git", "hive_mind/.git/hooks", "hive_mind/.git/objects"):
+        response = _save(client, [{"root": "dev", "path": inside, "writable": True}])
+        assert response.status_code == 403, (inside, response.json())
+        assert "hive_mind/.git" in response.json()["detail"]
+    assert client.fragment.read_text() == before
+
+
+def test_a_writable_grant_of_a_folder_above_the_git_folder_gets_the_whole_git_folder_laid_over_read_only(
+        client, monkeypatch):
+    checkout = _a_checkout_inside_dev(client, monkeypatch)
+    (checkout / ".git" / "hooks").mkdir(parents=True)
+    client.roles["operator"] = False
+
+    response = _save(client, [{"root": "dev", "path": "", "writable": True}])
+
+    assert response.status_code == 200, response.json()
+    volumes = _volumes(client)
+    assert "${HOST_DEV_DIR}/hive_mind/.git:/mnt/dev/hive_mind/.git:ro" in volumes
+    assert not [v for v in volumes if "/.git/" in v]
+
+
 def test_a_read_only_grant_of_a_folder_an_operator_runs_is_still_given(client, monkeypatch):
     _a_checkout_inside_dev(client, monkeypatch)
     client.roles["operator"] = False

@@ -109,8 +109,7 @@ PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
     ("tools/stateless/release_record", "the release record, run to prove what is installed"),
     ("tools/stateless/key_migration", "the key migration an operator runs on every mind"),
     ("tools/stateless/stash_recreate", "the recreate door an operator and Stash run"),
-    (".git/hooks", "the checkout's git hooks: they run, as whoever commits or pushes, on the next git command"),
-    (".git/config", "the checkout's git configuration: aliases, hook paths and remote URLs run or send as whoever uses it"),
+    (".git", "the checkout's whole Git folder: hooks, configuration and aliases run, as whoever uses git there, on the next git command; a read-only mount laid on a single file inside a writable folder was silently dropped in a running container, so the whole folder is protected"),
     (".gitmodules", "the submodule list: where an operator's release fetches code from"),
     ("pre-push*", "the loose copies of the pre-push hook in the checkout's root"),
 )
