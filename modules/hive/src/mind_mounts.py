@@ -893,6 +893,15 @@ def save_mounts(
                 f"{root.label} is mounted through ${{{root.compose_var}}}, which "
                 f"{target.env_file} does not define — set it there first"
             )
+        asked = str(row.get("path") or "").strip().strip("/")
+        if row["writable"] and not operator and ".git" in asked.split("/"):
+            # Judged before the name rule, which turns any dot-leading name away
+            # as malformed and would hide the real reason.
+            raise WritableRefused(
+                f"{root.label}/{asked} cannot be given to this mind to write: a Git folder "
+                "is protected, because what is written in it runs when an operator uses "
+                "the checkout, and only a mind that holds the operator role may write that. "
+                "Give it read access or give the mind the operator role.")
         relative = resolve_folder(root, str(row.get("path") or ""))
         spec = mount_spec(root, relative, bool(row["writable"]))
         if row["writable"] and not operator:
