@@ -894,14 +894,18 @@ def save_mounts(
                 f"{target.env_file} does not define — set it there first"
             )
         asked = str(row.get("path") or "").strip().strip("/")
-        if row["writable"] and not operator and ".git" in asked.split("/"):
-            # Judged before the name rule, which turns any dot-leading name away
-            # as malformed and would hide the real reason.
+        segments = asked.split("/")
+        # Judged before the name rule, which turns any dot-leading name away as
+        # malformed and would hide the real reason. A path that is absolute or
+        # climbs with `..` is left to resolve_folder, so the root and containment
+        # refusals still come first for it.
+        if (row["writable"] and not operator and ".git" in segments and ".." not in segments
+                and not str(row.get("path") or "").strip().startswith(("/", "\\"))):
             raise WritableRefused(
                 f"{root.label}/{asked} cannot be given to this mind to write: a Git folder "
                 "is protected, because what is written in it runs when an operator uses "
-                "the checkout, and only a mind that holds the operator role may write that. "
-                "Give it read access or give the mind the operator role.")
+                "the checkout. It is changed only by an operator on the host, and no "
+                "folder grant makes it writable. It can be given read access.")
         relative = resolve_folder(root, str(row.get("path") or ""))
         spec = mount_spec(root, relative, bool(row["writable"]))
         if row["writable"] and not operator:

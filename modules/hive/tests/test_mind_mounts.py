@@ -589,6 +589,22 @@ def test_a_writable_grant_of_the_git_folder_is_refused_for_a_mind_without_the_op
         response = _save(client, [{"root": "dev", "path": inside, "writable": True}])
         assert response.status_code == 403, (inside, response.json())
         assert "hive_mind/.git" in response.json()["detail"]
+        detail = response.json()["detail"]
+        assert "only by an operator on the host" in detail
+        assert "operator role" not in detail
+    assert client.fragment.read_text() == before
+
+
+def test_a_writable_grant_of_a_path_climbing_out_of_the_root_to_a_git_folder_is_refused_as_outside_not_as_protected(
+        client, monkeypatch):
+    _a_checkout_inside_dev(client, monkeypatch)
+    client.roles["operator"] = False
+    before = client.fragment.read_text()
+
+    for asked in ("../../.git", "/etc/.git"):
+        response = _save(client, [{"root": "dev", "path": asked, "writable": True}])
+        assert response.status_code == 400, (asked, response.json())
+        assert "protected" not in response.json()["detail"]
     assert client.fragment.read_text() == before
 
 
