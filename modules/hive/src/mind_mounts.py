@@ -905,7 +905,7 @@ def save_mounts(
                 f"{root.label}/{asked} cannot be given to this mind to write: a Git folder "
                 "is protected, because what is written in it runs when an operator uses "
                 "the checkout. It is changed only by an operator on the host, and no "
-                "folder grant makes it writable. It can be given read access.")
+                "folder grant makes it writable.")
         relative = resolve_folder(root, str(row.get("path") or ""))
         spec = mount_spec(root, relative, bool(row["writable"]))
         if row["writable"] and not operator:

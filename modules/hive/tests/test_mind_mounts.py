@@ -582,6 +582,7 @@ def test_a_writable_grant_of_the_git_folder_is_refused_for_a_mind_without_the_op
         client, monkeypatch):
     checkout = _a_checkout_inside_dev(client, monkeypatch)
     (checkout / ".git" / "hooks").mkdir(parents=True)
+    (checkout / ".git" / "objects").mkdir()
     client.roles["operator"] = False
     before = client.fragment.read_text()
 
@@ -592,6 +593,13 @@ def test_a_writable_grant_of_the_git_folder_is_refused_for_a_mind_without_the_op
         detail = response.json()["detail"]
         assert "only by an operator on the host" in detail
         assert "operator role" not in detail
+        # A read-only grant of these is refused by the name rule, so the message
+        # must not offer read access.
+        assert "read access" not in detail.lower()
+        assert "read-only" not in detail.lower()
+    for inside in ("hive_mind/.git", "hive_mind/.git/hooks", "hive_mind/.git/objects"):
+        response = _save(client, [{"root": "dev", "path": inside, "writable": False}])
+        assert response.status_code == 400, (inside, response.json())
     assert client.fragment.read_text() == before
 
 
