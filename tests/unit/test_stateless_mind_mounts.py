@@ -294,7 +294,7 @@ def test_an_override_file_that_only_adds_a_mount_to_a_minds_service_is_checked(t
 def _operator_things(root: Path) -> None:
     """What an operator runs, as it is in a checkout, and the edge repository beside it."""
     for folder in ("scripts", "installer", "modules/hive-tools", "tools/stateless/mind_mounts",
-                   ".git/hooks", "minds/skippy"):
+                   ".git", "minds/skippy"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     (root / "docker-compose.yml").write_text("services: {}\n")
     (root / ".git" / "config").write_text("[core]\n")
@@ -302,8 +302,8 @@ def _operator_things(root: Path) -> None:
     (root / "minds" / "skippy" / "runtime.yaml").write_text("name: skippy\nmind_id: id-skippy\n")
 
 
-OVER = ("scripts", "installer", "docker-compose.yml", "tools/stateless/mind_mounts", ".git/hooks",
-        ".git/config", "minds/skippy", "modules/hive-tools", "minds/ada/container")
+OVER = ("scripts", "installer", "docker-compose.yml", "tools/stateless/mind_mounts", ".git",
+        "minds/skippy", "modules/hive-tools", "minds/ada/container")
 
 
 def _writes(root: Path, name: str, *extra: str) -> list[str]:
@@ -355,9 +355,26 @@ def test_a_mind_without_the_operator_role_that_writes_the_checkout_and_dev_folde
 
     reached = [r for f in report["findings"] for r in f["reasons"] if "an operator runs or trusts" in r]
     assert code == 1
-    for thing in ("scripts", "installer", "docker-compose.yml", "mind_mounts", "hooks", "config",
+    for thing in ("scripts", "installer", "docker-compose.yml", "mind_mounts", ".git",
                   "minds/skippy", "hive-edge-minds", "container"):
         assert any(thing in r for r in reached), thing
+
+
+def test_a_mind_that_mounts_the_git_folder_writable_is_named_for_the_whole_folder_not_its_hooks_or_settings(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    # Everything else is laid over read-only, so only the Git folder can be named.
+    others = tuple(o for o in OVER if o != ".git")
+    _fragment(root, "ada", _writes(root, "ada", *_overlaid(root, *others, "hive-edge-minds"),
+                                   *_own_mounts(root, *others)))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    reached = [r for f in report["findings"] for r in f["reasons"] if "an operator runs or trusts" in r]
+    assert code == 1
+    assert any(r.split(" reaches ")[1].split(",")[0] == str(root / ".git") for r in reached), reached
+    assert not any("/.git/" in r for r in reached), reached
 
 
 def test_the_same_mind_passes_once_each_of_those_is_laid_over_read_only_and_keeps_its_write_access(
@@ -871,3 +888,20 @@ def test_protect_lays_each_protected_path_over_read_only_through_the_dev_folder_
     volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
     assert f"{root}/scripts:/usr/src/app/scripts:ro" in volumes
     assert f"{root}/scripts:/mnt/dev/{root.name}/scripts:ro" in volumes
+
+
+def test_a_git_pointer_file_is_refused_loudly_rather_than_laid_as_a_single_file_mount(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    _fragment(root, "ada", _full(root))
+    git = root / ".git"
+    if git.is_dir():
+        import shutil
+        shutil.rmtree(git)
+    git.write_text("gitdir: /elsewhere/.git/worktrees/x\n")
+
+    with pytest.raises(mind_mounts.Stop, match="pointer file"):
+        mind_mounts.protected_paths(root)
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+    assert code == 2 and "pointer file" in report["error"]
