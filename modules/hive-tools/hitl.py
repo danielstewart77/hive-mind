@@ -88,7 +88,8 @@ class HITLRefused(Exception):
     """
 
     def __init__(self, request_id: str, status: str, decided_by: str | None,
-                 waited: int, unannounced: str | None = None) -> None:
+                 waited: int, unannounced: str | None = None,
+                 unconfirmed: str | None = None) -> None:
         self.request_id = request_id
         self.status = status
         self.decided_by = decided_by
@@ -110,6 +111,13 @@ class HITLRefused(Exception):
             self.message += (
                 f" The approval request could not be announced on chat: "
                 f"{unannounced.rstrip('.')}. Say so, so it can be fixed.")
+        elif unconfirmed:
+            # The site does not know either way, so the mind is not told the
+            # owner was not told: it is told that it is not known.
+            self.message += (
+                f" It is not known whether the owner was told on chat: "
+                f"{unconfirmed.rstrip('.')}. Do not say the owner was not "
+                "told; say it is not confirmed, so it can be fixed.")
         super().__init__(self.message)
 
 
@@ -175,11 +183,14 @@ async def _check_hitl(
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":
         return caller_mind
+    await _unconfirm_stuck()
     # A person who denied it plainly knew of it, so a notice the bot had not
     # yet sent is no fault worth telling the mind; one that failed is.
+    said = await _unannounced(request_id, only_failed=status == "denied")
+    kind, why = said if said else (None, None)
     raise HITLRefused(request_id, status, decided_by, wait_seconds(),
-                      await _unannounced(request_id,
-                                         only_failed=status == "denied"))
+                      unannounced=why if kind == "failed" else None,
+                      unconfirmed=why if kind == "unconfirmed" else None)
 
 
 def wait_seconds() -> int:
@@ -241,6 +252,7 @@ async def _held(request_id: str, expires_at: int,
             if row is None:
                 return "expired", None
             now = _now()
+            await _unconfirm_stuck()
             status = effective_status(row, now)
             if status != "pending":
                 return status, row.get("decided_by")
@@ -591,9 +603,27 @@ async def announce_approval(tool_name: str, caller_mind: str,
                         "be recorded either", request_id, exc_info=True)
 
 
-async def _unannounced(request_id: str, only_failed: bool = False) -> str | None:
-    """Why the owner was not told on chat about a request that ended without
-    a yes, or None when they were. Said to the mind that asked."""
+async def _unconfirm_stuck() -> None:
+    """Record every notice the bot took and never reported on, past the time
+    allowed, as unconfirmed, and log each where it will be seen. The mind that
+    asked reads it from the record when its request ends. A failure to do so
+    is logged, never swallowed quietly."""
+    try:
+        for row in await store.unconfirm_stuck_announcements(_now()):
+            log.warning("HITL request %s: the bot took the notice for %s and "
+                        "never reported whether it was sent",
+                        row["id"], row["caller_mind"])
+    except Exception:  # noqa: BLE001
+        log.warning("HITL: could not check for notices the bot never "
+                    "reported on", exc_info=True)
+
+
+async def _unannounced(request_id: str, only_failed: bool = False
+                       ) -> tuple[str, str] | None:
+    """What is known of how the owner was told on chat about a request that
+    ended without a yes: `("failed", why)` when the notice is known not to
+    have gone, `("unconfirmed", why)` when it is not known either way, or None
+    when they were told. Said to the mind that asked."""
     try:
         row = await store.request(request_id)
     except Exception:  # noqa: BLE001
@@ -606,10 +636,18 @@ async def _unannounced(request_id: str, only_failed: bool = False) -> str | None
     if state == "delivered":
         return None
     if state == "failed":
-        return str(row.get("announce_detail") or "no reason was recorded.")
+        return "failed", str(row.get("announce_detail") or
+                             "no reason was recorded.")
+    if state == "unconfirmed":
+        return "unconfirmed", str(row.get("announce_detail") or
+                                  "the bot never said whether it was sent.")
     if only_failed:
         return None
-    if state in ("queued", "sending"):
-        return ("the mind's chat bot did not confirm it was sent before "
-                "this ended.")
+    if state == "sending":
+        return "unconfirmed", ("the mind's chat bot took the notice and had "
+                               "not said whether it was sent before this "
+                               "ended.")
+    if state == "queued":
+        return "unconfirmed", ("the mind's chat bot had not collected the "
+                               "notice before this ended.")
     return None

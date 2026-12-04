@@ -97,7 +97,7 @@ def test_the_queue_lists_newest_first_without_the_captured_bodies() -> None:
     # private - the captured body, which is what holds the credentials, and
     # the body the replayed tool answered with, and the notice text, which
     # only the bot collecting it needs.
-    assert columns == ["announce_detail", "announce_state",
+    assert columns == ["announce_at", "announce_detail", "announce_state",
                        "caller_mind", "created_at", "decided_at",
                        "decided_by", "expires_at", "id", "outcome_at", "outcome_ok",
                        "outcome_status", "status", "tool_method",

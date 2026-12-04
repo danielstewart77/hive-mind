@@ -226,6 +226,16 @@ ANNOUNCE_QUEUED = "queued"
 ANNOUNCE_SENDING = "sending"
 ANNOUNCE_DELIVERED = "delivered"
 ANNOUNCE_FAILED = "failed"
+#: A notice the bot took and never reported on. Not known to have been sent
+#: and not known to have been missed: a report that was lost looks the same.
+#: A late report from the bot still settles it either way.
+ANNOUNCE_UNCONFIRMED = "unconfirmed"
+
+#: How long a notice may stay "sending" before it is recorded as unconfirmed.
+#: The bot's own sending takes at most three tries a few seconds apart, and
+#: its report one request of ten seconds, so a minute is well past honest
+#: slowness and still inside the 110 seconds a call is held for.
+ANNOUNCE_UNCONFIRMED_AFTER_SECONDS = 60
 
 #: How many waiting notices one collection hands over. A bot polls every few
 #: seconds, so a larger backlog drains over a few polls rather than in one
@@ -266,7 +276,7 @@ async def claim_announcements(caller_mind: str, now: int, *,
             f"count, or leave it out for {ANNOUNCE_BATCH}.")
     return await _fetch(
         unit,
-        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $3 '
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $3, "announce_at" = $2 '
         'WHERE "id" IN (SELECT "id" FROM ' + qualified(REQUESTS) + ' '
         'WHERE lower("caller_mind") = lower($1) AND "announce_state" = $4 '
         'AND "status" = $5 AND "expires_at" >= $2 '
@@ -282,19 +292,38 @@ async def settle_announcement(request_id: str, delivered: bool,
     """Record how a notice went: delivered, or failed and why.
 
     Settled once: a notice already delivered or failed is not rewritten, so a
-    late second report cannot turn a failure into a success or back. With
+    late second report cannot turn a failure into a success or back. One only
+    recorded as unconfirmed is still open to the bot's late word. With
     `caller_mind`, only that mind's own request is touched.
     """
     state = ANNOUNCE_DELIVERED if delivered else ANNOUNCE_FAILED
     sql = (f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $2, '
            '"announce_detail" = $3 WHERE "id" = $1 '
-           'AND "announce_state" IN ($4, $5)')
+           'AND "announce_state" IN ($4, $5, $6)')
     args: list[Any] = [request_id, state, None if delivered else detail,
-                       ANNOUNCE_QUEUED, ANNOUNCE_SENDING]
+                       ANNOUNCE_QUEUED, ANNOUNCE_SENDING,
+                       ANNOUNCE_UNCONFIRMED]
     if caller_mind is not None:
-        sql += ' AND lower("caller_mind") = lower($6)'
+        sql += ' AND lower("caller_mind") = lower($7)'
         args.append(caller_mind)
     return await _execute(unit, sql, *args)
+
+
+async def unconfirm_stuck_announcements(now: int, *,
+                                        after: int = ANNOUNCE_UNCONFIRMED_AFTER_SECONDS,
+                                        unit: Unit | None = None) -> list[Row]:
+    """Record every notice the bot took more than `after` seconds before
+    `now` and never reported on, with the reason, so none stays "sending"
+    forever. Returns the `id` and `caller_mind` of each one changed."""
+    reason = (f"the mind's chat bot took the notice but did not say within "
+              f"{after} seconds whether Telegram sent it, so it is not known "
+              "whether the owner was told.")
+    return await _fetch(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $1, '
+        '"announce_detail" = $2 WHERE "announce_state" = $3 '
+        'AND "announce_at" <= $4 RETURNING "id", "caller_mind"',
+        ANNOUNCE_UNCONFIRMED, reason, ANNOUNCE_SENDING, now - after)
 
 
 # ------------------------------------------------------------------- grants

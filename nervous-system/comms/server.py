@@ -1493,6 +1493,9 @@ async def get_mind_announcements(request: Request, mind_id: str):
     if not row or (keys is not None
                    and not user_access.mind_is_named_in(keys, row["mind_id"])):
         raise HTTPException(404, "No such mind")
+    for stuck in await tools_ops.unconfirm_stuck_announcements(int(time.time())):
+        log.warning("approval notice %s for %s was taken by a bot and never "
+                    "reported on", stuck["id"], stuck["caller_mind"])
     waiting = await tools_ops.claim_announcements(str(row["name"]), int(time.time()))
     if not waiting:
         return []

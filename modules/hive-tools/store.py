@@ -338,6 +338,11 @@ async def settle_announcement(request_id: str, delivered: bool,
         request_id, delivered, detail, unit=_live()))["rows"])
 
 
+async def unconfirm_stuck_announcements(now: int) -> list[Row]:
+    """Record notices the bot took and never reported on as unconfirmed."""
+    return await tools.unconfirm_stuck_announcements(now, unit=_live())
+
+
 # ------------------------------------------------------------------- grants
 
 async def active_grant(tool_name: str, caller_mind: str,
