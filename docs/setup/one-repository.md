@@ -470,6 +470,17 @@ whenever it saves a mind's folders. No Docker socket, no privileged mode and no
 host process or network space for such a mind, and no volume two of them can both
 write (the shared codex install: mount it read-only for one of them).
 
+The checkout's top folder also holds five names `docker compose` reads without
+being told: `compose.yaml`, `compose.yml`, `compose.override.yml`,
+`compose.override.yaml` and `docker-compose.override.yml`. They are on the same
+list, so `protect` lays each over read-only wherever a mind mounts the checkout,
+and the console does the same when it saves a mind's folders, for the files that
+exist. A mind made on the hive site gets the five lines only once the separate fix to
+that folder save is merged; until then a save can be refused for some layouts and the
+lines are not laid. The files and the immutable flag are root's, by hand, on every machine
+that runs the code: see "The five top-folder files" under the work machine below.
+Nothing in this repository creates, changes or clears them.
+
 ## The work machine (the other machine)
 
 Written, not performed. There, there is no installer stack from this repository
@@ -480,6 +491,64 @@ that machine's console, from that machine, with the key in hand. The hive-data
 package and the chat surfaces install alone at a named tag, so a mind on another
 machine needs only them:
 `pip install "hive-data @ git+https://github.com/danielstewart77/hive-mind.git@hive-data-vX.Y.Z#subdirectory=modules/hive-data"`.
+
+### The five top-folder files (root, by hand, once per machine)
+
+Daniel, 4 December 2026 3:13 PM CST: "Yes.", to root marking the five files so that
+nobody can delete or replace them. Only root can set the flag; no script or installer
+step does it. These steps assume the compose files sit in the top folder of the
+hive-mind checkout (`CHECKOUT`), as on the host here, and that `CHECKOUT` is what
+minds mount. A machine that keeps them elsewhere, or mounts a different folder, is
+not covered by what is written here: do the same by hand in the folder `docker compose`
+is run from there, and a person who knows that machine decides how the lines are laid.
+Read this before step 1. Step 1 makes an empty `compose.yaml` and `compose.yml`, and
+Docker (tested in a throwaway folder with Compose 2.29.7) reads an empty `compose.yaml` or
+`compose.yml` in preference to `docker-compose.yml`: a plain `docker compose` there stops with
+"empty compose file". So name the stack every time with `-f docker-compose.yml`, as the release
+steps do. Setting `COMPOSE_FILE=docker-compose.yml` in the checkout's `.env` should do the same
+without the flag: Skippy reported that this host's `.env` sets it and that this is why Compose
+here still reads the same stack, but nobody has tried it with the empty files in place, and
+Docker is not installed on the host this was written on. An empty override file alone, with no
+stack file, gives "no configuration file provided".
+
+On a machine that has never had it done, before the checkout is mounted into any mind:
+
+1. Make the four empty files, as root:
+   `cd CHECKOUT && sudo touch compose.yaml compose.yml compose.override.yml compose.override.yaml`
+2. Make sure `docker-compose.override.yml` exists too. If it does not, `sudo touch` it:
+   an empty override file is accepted by `docker compose` when a stack file is beside it
+   (tested with Compose 2.29.7 in a throwaway folder). Then set owner and mode on all five:
+   `sudo chown root:root compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+   and `sudo chmod 444 compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+3. Set the immutable flag on all five:
+   `sudo chattr +i compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+   and check with `lsattr compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`:
+   an `i` in each line's flags means set. A delete, rename-over, write or chmod is then
+   refused with "Operation not permitted", even for root; that refusal is the flag working.
+4. Hide the Hive Tools source, then lay the mounts. `protect` refuses until `hide-tools`
+   has run, and needs to know which minds hold the operator role: either `HIVE_DATABASE_URL`
+   is set in the environment, or name them with `--operators ID,ID`. Run each first as a
+   dry run, then with `--write`:
+   `python3 tools/stateless/mind_mounts/mind_mounts.py hide-tools --root CHECKOUT --write`
+   and `python3 tools/stateless/mind_mounts/mind_mounts.py protect --root CHECKOUT --operators ID,ID --write`.
+   It adds a read-only line for each name at every path where a mind mounts the checkout
+   and changes nothing already there. A name whose file is missing is not mounted: it is
+   reported as a problem and the exit code is 1, so do steps 1 to 3 first.
+5. Recreate every mind that mounts the checkout, one at a time. A mount is only in a
+   container once it is recreated.
+6. On the host run `python3 tools/stateless/mind_mounts/mind_mounts.py check --live --root CHECKOUT --operators ID,ID`.
+   Clean is exit 0 and `"ok": true` with no finding. A finding names the mind (or `host`
+   for a file) and the name: a missing or dropped read-only mount, a file that is missing,
+   or one that no longer carries the flag. A mind whose running container the check
+   cannot find is also a finding, not a clean answer: it looks for the service's
+   `container_name`, or `hive-mind-` and the service name. Start the mind, or if its container
+   is named otherwise, the check cannot judge it and a person looks at its mounts by hand.
+
+To change or delete one of the five, root clears the flag, makes the change, and sets it
+again: `sudo chattr -i FILE`, the change, `sudo chattr +i FILE`. Replacing or deleting a
+file a mind has mounted removes that mount in every running container without any
+message, so after clearing the flag recreate every mind that mounts the checkout, then
+run step 6.
 
 ## A mind on another machine, and a person's own key
 
