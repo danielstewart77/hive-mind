@@ -287,9 +287,11 @@ a { color: inherit; }
     color: var(--console-text);
 }
 .field textarea { min-height: 90px; resize: vertical; }
-#mind-roles { display: grid; gap: 6px; }
-#mind-roles .checkbox-row { display: flex; align-items: flex-start; gap: 6px; cursor: pointer; }
-#mind-roles input[type="checkbox"] {
+/* The New Mind form only: the Mind page has a section with the same id,
+   hidden until it applies, and a display set on it would show it always. */
+.field > #mind-roles { display: grid; gap: 6px; }
+.field > #mind-roles .checkbox-row { display: flex; align-items: flex-start; gap: 6px; cursor: pointer; }
+.field > #mind-roles input[type="checkbox"] {
     flex: none;
     font: inherit;
     width: 1em;
