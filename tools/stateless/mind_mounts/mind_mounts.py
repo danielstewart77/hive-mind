@@ -1268,7 +1268,9 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
         changes.append({"mind": "host", "file": str(root / n), "added": [], "written": False,
                         "problems": [{"entry": n, "problem":
                                       f"{root / n} is missing, so nothing was laid for it: root makes "
-                                      "the file and sets the immutable flag by hand, then run protect again"}]})
+                                      "the file and sets the immutable flag by hand (the steps are in "
+                                      "docs/setup/one-repository.md, under 'The five top-folder files'), "
+                                      "then run protect again"}]})
     return {"ok": not any(c["problems"] for c in changes), "changes": changes,
             "override_file_made": made_override}
 

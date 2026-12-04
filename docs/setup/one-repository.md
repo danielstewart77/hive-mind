@@ -501,6 +501,16 @@ hive-mind checkout (`CHECKOUT`), as on the host here, and that `CHECKOUT` is wha
 minds mount. A machine that keeps them elsewhere, or mounts a different folder, is
 not covered by what is written here: do the same by hand in the folder `docker compose`
 is run from there, and a person who knows that machine decides how the lines are laid.
+Read this before step 1. Step 1 makes an empty `compose.yaml` and `compose.yml`, and
+Docker (tested in a throwaway folder with Compose 2.29.7) reads an empty `compose.yaml` or
+`compose.yml` in preference to `docker-compose.yml`: a plain `docker compose` there stops with
+"empty compose file". So name the stack every time with `-f docker-compose.yml`, as the release
+steps do. Setting `COMPOSE_FILE=docker-compose.yml` in the checkout's `.env` should do the same
+without the flag: Skippy reported that this host's `.env` sets it and that this is why Compose
+here still reads the same stack, but nobody has tried it with the empty files in place, and
+Docker is not installed on the host this was written on. An empty override file alone, with no
+stack file, gives "no configuration file provided".
+
 On a machine that has never had it done, before the checkout is mounted into any mind:
 
 1. Make the four empty files, as root:
@@ -533,12 +543,6 @@ On a machine that has never had it done, before the checkout is mounted into any
    cannot find is also a finding, not a clean answer: it looks for the service's
    `container_name`, or `hive-mind-` and the service name. Start the mind, or if its container
    is named otherwise, the check cannot judge it and a person looks at its mounts by hand.
-
-Two things Docker does, tested in a throwaway folder with Compose 2.29.7: an empty
-`compose.yaml` or `compose.yml` is read in preference to `docker-compose.yml`, and a plain
-`docker compose` there stops with "empty compose file"; so on this host always name the
-stack with `-f docker-compose.yml`, as the release steps do. An empty override file alone,
-with no stack file, gives "no configuration file provided".
 
 To change or delete one of the five, root clears the flag, makes the change, and sets it
 again: `sudo chattr -i FILE`, the change, `sudo chattr +i FILE`. Replacing or deleting a
