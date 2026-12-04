@@ -34,16 +34,18 @@ def signed_in_client(monkeypatch, username="browser"):
 
 
 def _router(client, closing):
+    origin = str(client.base_url).rstrip("/")
+
     def handle(route, request):
         url = request.url
         # A page polls on a timer; one that fires while the browser is being
         # closed must not reach a database the test is about to drop.
         if closing or any(host in url for host in _DROPPED):
             return route.abort()
-        if not url.startswith(ORIGIN):
+        if not url.startswith(origin + "/"):
             return route.continue_()
         headers = {k: v for k, v in request.headers.items() if k.lower() != "host"}
-        response = client.request(request.method, url[len(ORIGIN):],
+        response = client.request(request.method, url[len(origin):],
                                   headers=headers, content=request.post_data_buffer)
         route.fulfill(
             status=response.status_code,
