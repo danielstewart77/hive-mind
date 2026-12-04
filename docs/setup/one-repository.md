@@ -473,15 +473,11 @@ write (the shared codex install: mount it read-only for one of them).
 The checkout's top folder also holds five names `docker compose` reads without
 being told: `compose.yaml`, `compose.yml`, `compose.override.yml`,
 `compose.override.yaml` and `docker-compose.override.yml`. They are on the same
-list, so `protect` lays each over read-only wherever a mind mounts the checkout
+list, so `protect` lays each over read-only wherever a mind mounts the checkout,
 and the console does the same when it saves a mind's folders, for the files that
-exist. Root makes the four new ones (empty) and sets the immutable flag on all
-five (`chattr +i`); nothing in this repository creates, changes or clears them.
-Without the flag, deleting or replacing a file on the host silently removes its
-mount inside a running mind. `mind_mounts.py check --live`, run on the host,
-reads each running mind's mounts and `lsattr` and names the mind and the file
-for a mount that is missing or dropped, and a file that is missing or has lost
-the flag.
+exist. The files and the immutable flag are root's, by hand, on every machine
+that runs the code: see "The five top-folder files" under the work machine below.
+Nothing in this repository creates, changes or clears them.
 
 ## The work machine (the other machine)
 
@@ -493,6 +489,41 @@ that machine's console, from that machine, with the key in hand. The hive-data
 package and the chat surfaces install alone at a named tag, so a mind on another
 machine needs only them:
 `pip install "hive-data @ git+https://github.com/danielstewart77/hive-mind.git@hive-data-vX.Y.Z#subdirectory=modules/hive-data"`.
+
+### The five top-folder files (root, by hand, once per machine)
+
+Daniel, 4 December 2026 3:13 PM CST: "Yes.", to root marking the five files so that
+nobody can delete or replace them. Only root can set the flag; no script or installer
+step does it. On a machine that has never had it done, in the checkout's top folder
+(`CHECKOUT` is the hive-mind checkout), before the checkout is mounted into any mind:
+
+1. Make the four empty files, as root:
+   `cd CHECKOUT && sudo touch compose.yaml compose.yml compose.override.yml compose.override.yaml`
+2. Make sure `docker-compose.override.yml` exists too (`sudo touch` it if not; an
+   empty one is `services: {}`), then set owner and mode on all five, as on the host here:
+   `sudo chown root:root compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+   and `sudo chmod 444 compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+3. Set the immutable flag on all five:
+   `sudo chattr +i compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`
+   and check with `lsattr compose.yaml compose.yml compose.override.yml compose.override.yaml docker-compose.override.yml`:
+   an `i` in each line's flags means set. A delete, rename-over, write or chmod is then
+   refused with "Operation not permitted", even for root; that refusal is the flag working.
+4. Lay the mounts: `python3 tools/stateless/mind_mounts/mind_mounts.py protect --root CHECKOUT`
+   (a dry run), then again with `--write`. It adds a read-only line for each name at every
+   path where a mind mounts the checkout and changes nothing already there.
+5. Recreate every mind that mounts the checkout, one at a time. A mount is only in a
+   container once it is recreated.
+6. On the host run `python3 tools/stateless/mind_mounts/mind_mounts.py check --live --root CHECKOUT`.
+   Clean is exit 0 and `"ok": true` with no finding. A finding names the mind (or `host`
+   for a file) and the name: a missing or dropped read-only mount, a file that is missing,
+   or one that no longer carries the flag. A mind that is not running is listed under
+   `not_running` and is not judged; run the check again once it is up.
+
+To change or delete one of the five, root clears the flag, makes the change, and sets it
+again: `sudo chattr -i FILE`, the change, `sudo chattr +i FILE`. Replacing or deleting a
+file a mind has mounted removes that mount in every running container without any
+message, so after clearing the flag recreate every mind that mounts the checkout, then
+run step 6.
 
 ## A mind on another machine, and a person's own key
 
