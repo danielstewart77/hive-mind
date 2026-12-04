@@ -365,8 +365,10 @@ async def _canvas_of(owner: str) -> list[dict]:
                     "canvas.existing_owner to the person's username.")
             if first == key:
                 elements = _read_canvas_file(legacy)
-    _canvas_by_owner[key] = elements
-    return elements
+    # Another first use may have loaded and drawn on this canvas while this
+    # one waited on the database. The one already held wins, so a drawing
+    # made on it is never replaced by a second copy read from the file.
+    return _canvas_by_owner.setdefault(key, elements)
 
 
 def _save_canvas_state(owner: str, elements: list[dict]) -> None:
@@ -7035,17 +7037,46 @@ async def api_design_trim_graph(
     }
 
 
-async def _own_mind_for_design(actor: dict, mind: str) -> None:
-    """A mind's disk is read for the design page only for the mind's own
-    person, or an administrator: a person names a mind here and must not read
-    another person's source through it."""
-    if actor.get("is_admin"):
-        return
-    found = route_access.find_mind(await _broker_minds_safe(), mind)
-    owner = route_access.owner_of(found)
-    if owner is None or owner != auth.normalize_username(
-            str(actor.get("username") or "")):
+async def _design_minds(mind: str) -> list[dict]:
+    """The registered minds for a design route naming `mind`, or the plain
+    truth when the gateway did not answer: it is not known whether the mind
+    exists, which is not the same as the mind not existing."""
+    try:
+        raw = await _gateway_json("/broker/minds")
+    except Exception as exc:  # noqa: BLE001 - said in words, never "unknown mind"
+        log_event(log, "design.minds.unavailable", level=logging.ERROR,
+                  component="hive-control-plane", mind=mind, error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=f"The gateway did not answer ({exc}), so it is not known "
+                   f"whether the mind {mind!r} exists.") from exc
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=502,
+            detail="The gateway answered with something that is not a list "
+                   f"of minds, so it is not known whether the mind {mind!r} "
+                   "exists.")
+    return [m for m in raw if isinstance(m, dict)]
+
+
+async def _design_mind_gateway_url(actor: dict, mind: str) -> str:
+    """The gateway of a mind named on a design route, after checking the mind
+    is the actor's own (an administrator's reach is every mind's)."""
+    minds = await _design_minds(mind)
+    found = route_access.find_mind(minds, mind)
+    if found is None:
         raise HTTPException(status_code=404, detail="That Mind is not registered")
+    if not actor.get("is_admin"):
+        owner = route_access.owner_of(found)
+        if owner is None or owner != auth.normalize_username(
+                str(actor.get("username") or "")):
+            raise HTTPException(status_code=404,
+                                detail="That Mind is not registered")
+    wanted = route_access.normalize_mind_name(mind)
+    for entry in minds:
+        if route_access.normalize_mind_name(entry.get("name")) == wanted:
+            return str(entry.get("gateway_url") or "")
+    raise HTTPException(status_code=404, detail="That Mind is not registered")
 
 
 @app.get(f"{DESIGN_PREFIX}/symbols")
@@ -7072,8 +7103,7 @@ async def api_design_symbol(
             status_code=400,
             detail="Name the repository — this host holds more than one checkout",
         )
-    await _own_mind_for_design(actor, mind)
-    gateway_url = await _mind_gateway_url(mind)
+    gateway_url = await _design_mind_gateway_url(actor, mind)
     return await mind_symbols.resolve(gateway_url, repo, path, name)
 
 
@@ -7081,8 +7111,7 @@ async def api_design_symbol(
 async def api_design_symbol_roots(
     mind: str, actor: dict = Depends(require_design_writer)
 ):
-    await _own_mind_for_design(actor, mind)
-    gateway_url = await _mind_gateway_url(mind)
+    gateway_url = await _design_mind_gateway_url(actor, mind)
     return await mind_symbols.roots(gateway_url)
 
 

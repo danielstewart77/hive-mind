@@ -23,6 +23,9 @@ def push(msg):
     except urllib.error.HTTPError as exc:
         sys.exit(f"The canvas refused the push ({exc.code}): "
                  f"{exc.read().decode('utf-8', 'replace')}")
+    except urllib.error.URLError as exc:
+        sys.exit(f"The connection to {BASE} was refused or failed "
+                 f"({exc.reason}), so nothing was pushed to the canvas.")
 
 def clear_slide(n):
     push({"type":"clear","slide":n})

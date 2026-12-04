@@ -285,7 +285,12 @@ def test_the_symbol_route_refuses_to_guess_which_repository(mind):
     assert "repository" in response.json()["detail"].lower()
 
 
-def test_the_symbol_route_takes_the_repository_from_a_single_target_session(mind):
+def test_the_symbol_route_takes_the_repository_from_a_single_target_session(
+        mind, monkeypatch):
+    async def no_minds(path, params=None):
+        return []  # the gateway answers, and holds no such Mind
+
+    monkeypatch.setattr(main_mod, "_gateway_json", no_minds)
     created = mind.post(
         f"{main_mod.DESIGN_PREFIX}/sessions",
         json={"title": "Design", "repos": ["/only/one"]},

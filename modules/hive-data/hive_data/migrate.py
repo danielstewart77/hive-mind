@@ -617,28 +617,48 @@ async def _board_owner_preview(connection, plan: dict[str, Any],
             plan["problems"] = [*plan["problems"], *problems]
 
 
-async def _say_ownerless_rows(connection, plan: dict[str, Any]) -> None:
-    """Once the step has run, name any board row that has no owner.
+#: What a step gives an owner to: the step, and the table and the words that
+#: name its rows. A row an older release writes after the step has no owner.
+_OWNED_ROWS = (
+    ("board_per_person", "board.work_items", "board rows"),
+    ("design_per_person", "board.design_sessions", "design sessions"),
+    ("design_per_person", "board.design_notices", "design notices"),
+)
 
-    An older release still running during a rollout writes rows without one,
-    and such a row is on nobody's board. The step has already run and will not
-    run again, so this is the only place anyone is told.
+
+async def _ownerless_rows(connection, pending: list[Step]) -> list[str]:
+    """Name, with counts, the rows that belong to nobody.
+
+    An older release still running during a rollout writes rows without an
+    owner, and such a row is on nobody's list. The step has already run and
+    will not run again, so this is the only place anyone is told. A step that
+    is still to run is left out: it is about to give its rows an owner.
     """
-    if any(step.name == _BOARD_OWNER_STEP for step in plan["run"]):
-        return
-    has_column = await connection.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
-        "WHERE table_schema = 'board' AND table_name = 'work_items' "
-        "AND column_name = 'owner')")
-    if not has_column:
-        return
-    count = await connection.fetchval(
-        "SELECT count(*) FROM board.work_items WHERE owner IS NULL")
-    if count:
-        plan["notices"] = [*plan.get("notices", []), (
-            f"{count} board rows have no owner, so they are on nobody's board "
-            "and nobody can see them. An older release wrote them; they need "
-            "an owner given by hand.")]
+    waiting = {step.name for step in pending}
+    said: list[str] = []
+    for step_name, table, words in _OWNED_ROWS:
+        if step_name in waiting:
+            continue
+        schema, name = table.split(".")
+        has_column = await connection.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = $1 AND table_name = $2 "
+            "AND column_name = 'owner')", schema, name)
+        if not has_column:
+            continue
+        count = await connection.fetchval(
+            f"SELECT count(*) FROM {table} WHERE owner IS NULL")
+        if count:
+            said.append(
+                f"{count} {words} have no owner, so they are on nobody's "
+                "list and nobody can see them. An older release wrote them; "
+                "they need an owner given by hand.")
+    return said
+
+
+async def _say_ownerless_rows(connection, plan: dict[str, Any]) -> None:
+    plan["notices"] = [*plan.get("notices", []),
+                       *await _ownerless_rows(connection, plan["run"])]
 
 
 async def check(dsn: str, *, chosen: list[Step] | None = None,
@@ -716,9 +736,12 @@ async def apply(dsn: str, *, chosen: list[Step] | None = None,
                                       applied) from error
             applied.append(step.version)
         version = await connection.fetchval(f"SELECT max(version) FROM {RECORD}")
+        said = [n for n in notices if n.startswith("step ")]
+        # Whether or not the steps said anything: rows nobody owns are told
+        # on every apply, because nothing else tells anyone.
+        said += await _ownerless_rows(connection, [])
         return {"ok": True, "adopted": adopted, "applied": applied,
-                "version": version,
-                "notices": [n for n in notices if n.startswith("step ")]}
+                "version": version, "notices": said}
     finally:
         await connection.close()
 
