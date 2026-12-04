@@ -79,9 +79,12 @@ def _console() -> str:
 
 
 def _token() -> str:
-    token = (os.getenv("MIND_KEY") or "").strip()
+    # An install from before a mind held one key gives the mind the same
+    # credential under its gateway name, and the console accepts it there.
+    token = (os.getenv("MIND_KEY") or os.getenv("COMMS_BEARER_TOKEN") or "").strip()
     if not token:
-        raise Refused("MIND_KEY is unset: it is this mind's own key, and "
+        raise Refused("MIND_KEY is unset, and so is the older "
+                      "COMMS_BEARER_TOKEN: it is this mind's own key, and "
                       "without it the console answers every call with 401.")
     return token
 
