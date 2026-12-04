@@ -906,6 +906,9 @@ window.addEventListener("DOMContentLoaded", async function () {
             const saved = await h.requestJson("/api/minds/" + encodeURIComponent(section.dataset.mindName) + "/roles", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role_ids: ids})});
             await renderRoles(section.dataset.mindName);
             if (saved.attachments && saved.attachments.detail) status.textContent = saved.attachments.detail;
+            if (saved.attachments && saved.attachments.operator_host_mount) {
+                status.textContent += " Add this read-only Operator SSH mount to the Mind’s Compose service and recreate it: " + saved.attachments.operator_host_mount;
+            }
         } catch (error) { status.textContent = error.message; }
         finally { this.disabled = false; }
     });

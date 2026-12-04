@@ -64,6 +64,7 @@ import mind_mounts
 import mind_runtime
 import mind_skills
 import operator_attachment
+import operator_host
 import mind_soul
 import mind_symbols
 import provider_data
@@ -1341,10 +1342,15 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
     # managed Mind holds.
     managed = bool(role_ids) or body.get("roles_managed") is True
     if role_ids:
-        known = {r["id"] for r in await store.roles_list()}
+        known = {r["id"]: r["slug"] for r in await store.roles_list()}
         unknown = [i for i in role_ids if i not in known]
         if unknown:
             raise HTTPException(status_code=400, detail=f"No such role: {unknown[0]}")
+
+    gives_operator = bool(role_ids) and any(
+        known[i] == operator_attachment.OPERATOR_ROLE_SLUG for i in role_ids)
+    if gives_operator and not user.get("is_admin"):
+        raise HTTPException(403, "Only a signed-in Hive administrator can grant Operator")
 
     owner = await _new_mind_owner(body, user)
 
@@ -1444,13 +1450,20 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         # earlier a failed creation would leave an id managed for good.
         if managed:
             step = "Its role assignment"
-            creation.mark("roles")
-            await store.set_mind_roles(mind_id, role_ids)
-            # Made holding the operator role: its fragment says so before its
-            # container is first made from it, so there is nothing to re-make.
-            if any(r["slug"] == operator_attachment.OPERATOR_ROLE_SLUG
-                   for r in await store.roles_of(mind_id)):
-                await asyncio.to_thread(operator_attachment.reconcile, name, True)
+            async with operator_host.serialize_role_changes():
+                creation.mark("roles")
+                await store.set_mind_roles(mind_id, role_ids)
+                if gives_operator:
+                    if operator_host.configured():
+                        step = "Provisioning Operator host access"
+                        creation.mark("operator_host")
+                        operator_host.prepare(mind_id)
+                        result = operator_attachment.reconcile(name, True, operator_host.volume(mind_id))
+                        if not result["applicable"]:
+                            raise ValueError("The Operator credential cannot be attached to this Mind")
+                        operator_host.activate(mind_id)
+                    else:
+                        await asyncio.to_thread(operator_attachment.reconcile, name, True)
     except Exception as exc:  # noqa: BLE001 - every failure unmakes the mind
         why = str(getattr(exc, "detail", "") or exc) or type(exc).__name__
         try:
@@ -4986,9 +4999,17 @@ async def api_delete_role(role_id: str, user: dict = Depends(require_admin_or_ro
                    "management holds it. It can be edited.")
     # Read before the delete, which takes the holdings with it: the minds
     # that held the operator role lose what it attached.
-    holders = (await store.role_holders(rid)
-               if role["slug"] == operator_attachment.OPERATOR_ROLE_SLUG else [])
-    await store.delete_role(rid)
+    if role["slug"] == operator_attachment.OPERATOR_ROLE_SLUG:
+        if not user.get("is_admin"):
+            raise HTTPException(403, "Only a signed-in Hive administrator can delete Operator")
+        async with operator_host.serialize_role_changes():
+            holders = await store.role_holders(rid)
+            for mind_id in holders:
+                operator_host.revoke(mind_id)
+            await store.delete_role(rid)
+    else:
+        holders = []
+        await store.delete_role(rid)
     log_event(log, "role.deleted", **_actor_fields(user), role_id=rid, slug=role["slug"])
     answer: dict = {"ok": True}
     if holders:
@@ -5167,12 +5188,39 @@ async def api_set_mind_roles(name: str, body: dict, user: dict = Depends(require
     ids = body.get("role_ids") if isinstance(body, dict) else None
     if not isinstance(ids, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
         raise HTTPException(status_code=400, detail="role_ids must be a list of role ids")
-    known = {r["id"] for r in await store.roles_list()}
-    missing = [i for i in ids if i not in known]
-    if missing:
-        raise HTTPException(status_code=400, detail=f"No such role: {missing[0]}")
     mind_id = await _mind_id_for(name)
-    await store.set_mind_roles(mind_id, ids)
+    async with operator_host.serialize_role_changes():
+        known = {r["id"]: r["slug"] for r in await store.roles_list()}
+        missing = [i for i in ids if i not in known]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"No such role: {missing[0]}")
+        operator = operator_attachment.OPERATOR_ROLE_SLUG
+        had_operator = any(r["slug"] == operator for r in await store.roles_of(mind_id))
+        wants_operator = any(known[i] == operator for i in ids)
+        if (had_operator or wants_operator) and not user.get("is_admin"):
+            raise HTTPException(403, "Only a signed-in Hive administrator can change an Operator's roles")
+        if (had_operator or wants_operator) and mind_creation.is_open(name):
+            raise HTTPException(409, "Wait for this Mind's creation to finish before changing Operator")
+        host_volume = None
+        if operator_host.configured():
+            try:
+                if had_operator and not wants_operator:
+                    operator_host.revoke(mind_id)
+                if wants_operator:
+                    operator_host.prepare(mind_id)
+                    host_volume = operator_host.volume(mind_id)
+            except (ValueError, OSError):
+                raise HTTPException(
+                    409, "Operator host credentials could not be prepared. Check the host setup and console mounts."
+                ) from None
+        await store.set_mind_roles(mind_id, ids)
+        if host_volume:
+            try:
+                operator_host.activate(mind_id)
+            except (ValueError, OSError):
+                raise HTTPException(
+                    409, "The role was saved, but SSH authorization could not be installed. Check the host setup and save again."
+                ) from None
     log_event(log, "mind.roles.set", **_actor_fields(user), mind_name=name, role_ids=ids)
     answer = {"ok": True, "grants": await store.grants_for(mind_id)}
     answer.update(await _attach_for_roles(name, mind_id, user))
@@ -5192,20 +5240,25 @@ async def _attach_for_roles(name: str, mind_id: str, user: dict) -> dict:
     operator = any(r["slug"] == operator_attachment.OPERATOR_ROLE_SLUG
                    for r in await store.roles_of(mind_id))
     try:
-        result = await asyncio.to_thread(operator_attachment.reconcile, name, operator)
+        host_volume = operator_host.active_volume(mind_id) if operator else None
+        mount = (host_volume,) if host_volume else ()
+        result = await asyncio.to_thread(operator_attachment.reconcile, name, operator, *mount)
     except (operator_attachment.AttachmentRefused, ValueError, OSError) as exc:
         return {"attachments": {
             "changed": False, "recreated": False,
             "detail": f"The roles are saved, but this mind's attachments were not changed: {exc}"}}
     if not result["changed"]:
         return {"attachments": {"changed": False, "recreated": False,
-                                "detail": result.get("detail", "")}}
+                                "detail": result.get("detail", ""),
+                                **({"operator_host_mount": host_volume}
+                                   if operator and host_volume and not result["applicable"] else {})}}
     log_event(log, "mind.attachments.changed", **_actor_fields(user), mind_name=name,
               operator=operator)
     target = mind_mounts.compose_target(name)
     made = ("The roles are saved and this mind's compose file now carries "
-            + ("the install's skills folder, writable, and the operator's credential"
+            + ("the install's skills folder, writable, and the console address"
                if operator else "the install's skills folder, read-only")
+            + (", plus the Operator SSH bundle" if host_volume else "")
             + ". This mind is being re-made from it")
     try:
         recreate = await _hive_tools_request(

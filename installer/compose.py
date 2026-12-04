@@ -150,6 +150,8 @@ WORKFLOW_SKILLS = "install/workflow-skills"
 KEY_FILE = "key"
 #: Where the console sees the key root, read-write.
 CONSOLE_KEY_ROOT = "/mind_keys"
+OPERATOR_HOST_DIR = Path("/var/lib/hive-operator")
+OPERATOR_CONSOLE_DIR = "/operator_host"
 
 
 def on_one_key(home: Home, answers: dict) -> bool:
@@ -533,6 +535,14 @@ def render(home: Home, answers: dict, host: Host) -> Rendered:
                           bind(home.keys, CONSOLE_KEY_ROOT),
                           bind(repo("hive-tools"), "/hive_tools_repo", "ro"),
                           bind(home.env_file, site.ENV_FILE_MOUNT, kind=files)]
+        # Root-only, opt-in host setup: the console can issue/revoke SSH
+        # keys only if an administrator installed this separate key store.
+        if (OPERATOR_HOST_DIR / "known_hosts").is_file():
+            svc["environment"].update({
+                "HIVE_OPERATOR_HOST_ROOT": OPERATOR_CONSOLE_DIR,
+                "HIVE_OPERATOR_HOST_SOURCE": str(OPERATOR_HOST_DIR),
+            })
+            svc["volumes"].append(bind(OPERATOR_HOST_DIR, OPERATOR_CONSOLE_DIR))
 
     if "terminal" in pieces:
         env = {"TERMINAL_HOST": "0.0.0.0", "HIVE_DATABASE_URL": dsn,

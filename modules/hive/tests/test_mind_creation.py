@@ -85,7 +85,7 @@ class _Recorder:
                 held = [m["id"] for m in self.registered]
                 if (request.method, path) == ("POST", "broker/minds"):
                     self.registered.append(
-                        {"id": payload["mind_id"], "name": payload["name"]})
+                        {"id": payload["mind_id"], "name": payload["name"], "owner": payload.get("owner")})
                 elif (request.method, path) == ("GET", "broker/minds"):
                     return JSONResponse(self.registered)
                 elif request.method == "DELETE" and path.startswith("broker/minds/"):
@@ -419,6 +419,96 @@ def test_a_mind_made_holding_the_operator_role_is_made_with_the_folder_writable_
     assert f"{folder}:ro" not in service["volumes"]
     assert not any(e.startswith("ROLES_PUSH_TOKEN") for e in service["environment"])
     assert "HIVE_SITE_URL=http://hive-site:8710" in service["environment"]
+
+
+@pytest.fixture
+def operator_host_store(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    root = tmp_path / "operator-host"
+    (root / "authorized").mkdir(parents=True)
+    (root / "private").mkdir()
+    host_key = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    (root / "known_hosts").write_bytes(b"hive-operator " + host_key + b"\n")
+    (root / "source_network").write_text("172.28.0.0/16\n")
+    monkeypatch.setenv("HIVE_OPERATOR_HOST_ROOT", str(root))
+    monkeypatch.setenv("HIVE_OPERATOR_HOST_SOURCE", "/var/lib/hive-operator")
+    monkeypatch.setenv("HIVE_MIND_UID", str(os.getuid()))
+    monkeypatch.setenv("HIVE_MIND_GID", str(os.getgid()))
+    return root
+
+
+def _seed_operator_role():
+    import roles_data
+    import store
+
+    testing.run(roles_data.seed())
+    return next(r["id"] for r in testing.run(store.roles_list()) if r["slug"] == "operator")
+
+
+def test_scaffolding_operators_attaches_separate_valid_host_credentials(client, operator_host_store):
+    from cryptography.hazmat.primitives import serialization
+
+    operator = _seed_operator_role()
+    identities = set()
+    for name in ("atlas", "bravo"):
+        response = _create(client, name=name, role_ids=[operator])
+        assert response.status_code == 200, response.text
+        mind_id = response.json()["mind_id"]
+        key_path = operator_host_store / "private" / mind_id / "identity"
+        assert key_path.stat().st_mode & 0o777 == 0o600
+        public = serialization.load_ssh_private_key(key_path.read_bytes(), None).public_key()
+        public = public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        line = (operator_host_store / "authorized" / (mind_id + ".pub")).read_bytes()
+        assert line.startswith(b'from="172.28.0.0/16",restrict,pty ' + public + b" ")
+        fragment = client.minds_dir / name / "container" / "compose.yaml"
+        volumes = yaml.safe_load(fragment.read_text())["services"][name]["volumes"]
+        assert f"/var/lib/hive-operator/private/{mind_id}:/run/hive-operator:ro" in volumes
+        identities.add(public)
+    assert len(identities) == 2
+
+
+def test_revoking_operator_blocks_new_host_logins_before_container_recreation(
+    client, operator_host_store, monkeypatch, hive_tools,
+):
+    operator = _seed_operator_role()
+    response = _create(client)
+    assert response.status_code == 200, response.text
+    mind_id = response.json()["mind_id"]
+    auth_record = operator_host_store / "authorized" / (mind_id + ".pub")
+    assert not auth_record.exists()
+    monkeypatch.setattr(main_mod, "_broker_minds_safe", AsyncMock(
+        return_value=[{"id": mind_id, "name": "atlas", "owner": "daniel"}]))
+    assert client.put("/api/minds/atlas/roles", json={"role_ids": [operator]}).status_code == 200
+    assert auth_record.exists()
+    hive_tools.hitl = "pending-recreation"
+
+    response = client.put("/api/minds/atlas/roles", json={"role_ids": []})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["attachments"]["operation_id"] == "pending-recreation"
+    assert not auth_record.exists()
+
+
+def test_a_mind_owner_without_admin_cannot_grant_host_operator(
+    client, operator_host_store, monkeypatch,
+):
+    operator = _seed_operator_role()
+    owner = accounts.make_user("mind-owner", "owner-password", is_admin=False, replace=True)
+    response = _create(client, owner="mind-owner")
+    assert response.status_code == 200, response.text
+    mind_id = response.json()["mind_id"]
+    monkeypatch.setattr(main_mod, "_broker_minds_safe", AsyncMock(
+        return_value=[{"id": mind_id, "name": "atlas", "owner": "mind-owner"}]))
+    client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(owner))
+    assert client.put("/api/minds/atlas/roles", json={"role_ids": []}).status_code == 200
+
+    response = client.put("/api/minds/atlas/roles", json={"role_ids": [operator]})
+
+    assert response.status_code == 403
+    assert not (operator_host_store / "authorized" / (mind_id + ".pub")).exists()
 
 
 def test_a_mind_made_from_the_console_is_not_locked_and_its_settings_card_reaches_it_with_its_own_key(
