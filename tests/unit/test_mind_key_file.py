@@ -58,6 +58,25 @@ def test_a_replaced_key_is_the_mind_s_key_on_its_next_request_with_no_restart(fo
         assert os.environ[name] == SECOND, name
 
 
+def test_a_replaced_inference_key_does_not_change_the_hive_credential(folder):
+    os.environ.update(HIVE_PROVIDER_URL="https://example.invalid", HIVE_PROVIDER_API="anthropic",
+                      HIVE_PROVIDER_KIND="anthropic")
+    _place(folder, ENV_KEY)
+    inference = folder.with_name("inference-key")
+    _place(inference, FIRST)
+    assert runtime_api._own_key() == ENV_KEY
+    assert os.environ["OPENAI_API_KEY"] == FIRST
+
+    _place(inference, SECOND)
+
+    assert runtime_api._own_key() == ENV_KEY
+    for name in ("COMMS_BEARER_TOKEN", "LUCENT_BEARER_TOKEN", "HIVE_TOOLS_TOKEN"):
+        assert os.environ[name] == ENV_KEY
+    for name in ("MIND_PROXY_KEY", "OPENAI_API_KEY", "DSH_API_KEY",
+                 "HIVE_PROVIDER_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+        assert os.environ[name] == SECOND
+
+
 def test_a_mind_whose_file_is_not_there_at_start_runs_on_the_key_in_its_environment(folder):
     os.environ["MIND_KEY"] = ENV_KEY
 

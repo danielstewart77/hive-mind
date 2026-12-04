@@ -242,6 +242,13 @@ RESTART_BY_FILE: dict[str, str] = {
 #: The label of a mind's own key file (not an env file): `env_key` then holds
 #: the mind's name. Never in `ENV_FILES`; see `mind_key_files`.
 KEY_FILE_LABEL = "key_file"
+INFERENCE_FILE_LABEL = "inference_key_file"
+SHARED_INFERENCE_WARNING = (
+    "This Mind shares an inference key. Its usage is billed to the same key, "
+    "and revoking that key can stop inference for other Minds. This Mind has a "
+    "separate Hive credential, but the shared key may still grant access as "
+    "another Mind if that Mind also uses it for Hive services."
+)
 
 
 @dataclass(frozen=True)
@@ -389,6 +396,8 @@ def locate(service: Service, holder: str, *, old_only: bool = False) -> Location
     one = one_key_variable(holder)
     held: list[Location] = []
     own_label = own_file_label(holder)
+    if not old_only and service.key == "proxy" and has_separate_inference_key(holder):
+        return None
     if not old_only and mind_key_files.exists(holder):
         # Its key file is the key; any line left in an env file is a leftover
         # the retirement removes, and never wins.
@@ -654,8 +663,7 @@ async def mint(
     """Give one holder a value and write it where that holder reads it.
 
     `value` is a value the person supplied, used byte for byte; left out, one
-    is generated. A mind's creation always supplies one: the hive does not
-    invent a mind's key.
+    is generated. A mind's creation always supplies its chosen Hive credential.
 
     `role` and `mind_id` are passed explicitly, never left to be inferred. A
     holder minted before its broker row exists is typed `person` by comms,
@@ -982,7 +990,7 @@ _OWN_FILE_HOLDERS = {label: holder for holder, label in SERVICES["comms"].own_fi
                      if label != "hive_tools"}
 
 
-def key_places() -> list[tuple[str, str, str]]:
+def key_places(*, include_separate_inference: bool = False) -> list[tuple[str, str, str]]:
     """Every place on this machine a mind's proxy key may be kept, as
     `(place, variable, value)`, by name and never printed.
 
@@ -1012,13 +1020,17 @@ def key_places() -> list[tuple[str, str, str]]:
             existing = _loaded_value(Location(label, variable))
             if existing:
                 found.append((f"{label}:{variable}", variable, existing))
+    key_files = [(False, KEY_FILE_LABEL, "MIND_KEY")]
+    if include_separate_inference:
+        key_files.append((True, INFERENCE_FILE_LABEL, "MIND_PROXY_KEY"))
     for name in mind_key_files.names():
-        try:
-            existing = mind_key_files.read(name)
-        except mind_key_files.KeyFileError:
-            raise Unreadable(f"{mind_key_files.path(name)}") from None
-        if existing:
-            found.append((f"{KEY_FILE_LABEL}:{name}", "MIND_KEY", existing))
+        for inference, label, variable in key_files:
+            try:
+                existing = mind_key_files.read(name, inference=inference)
+            except mind_key_files.KeyFileError:
+                raise Unreadable(f"{mind_key_files.path(name, inference=inference)}") from None
+            if existing:
+                found.append((f"{label}:{name}", variable, existing))
     for path in _mind_runtime_files():
         try:
             import yaml
@@ -1046,18 +1058,18 @@ def proxy_key_places(value: str, *, own: str | None = None) -> list[str]:
     own_name = own.strip().lower() if own else None
     own_file = own_file_label(own) if own else None
     found: list[str] = []
-    for place, variable, existing in key_places():
+    for place, variable, existing in key_places(include_separate_inference=True):
         head = place.partition(":")[0]
-        if head in ENV_FILES or head == KEY_FILE_LABEL:
+        if head in ENV_FILES or head in (KEY_FILE_LABEL, INFERENCE_FILE_LABEL):
             # This mind's own places: its named variables, a variable that
             # names it (`ADA_PROXY_KEY`), its own key file, and the whole of a
             # file it has to itself (an edge mind's own `.env`).
-            if (variable in mine or (head != KEY_FILE_LABEL and head == own_file)
+            if (variable in mine or (head in ENV_FILES and head == own_file)
                     or (own_name and holder_from_place(place) == own_name)):
                 continue
         elif own_name and head == own_name:
             continue
-        if secrets.compare_digest(existing, value):
+        if secrets.compare_digest(existing.encode(), value.encode()):
             found.append(place)
     return found
 
@@ -1082,23 +1094,7 @@ def mind_proxy_key_sources(name: str) -> list[tuple[str, str]]:
 async def provision_mind(
     name: str, mind_id: str, owner: str, *, proxy_key: str | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Give a brand-new containerised mind its one key, recorded once.
-
-    The person pasted the key; the hive invents nothing. The record of keys
-    in the hive database is made to hold exactly that value as this mind (the
-    gateway, the memory store and the tools all read it), and
-    it is written once, to the mind's own key file (`mind_key_files`), which
-    its generated compose file mounts. Nothing is written to the install's
-    `.env`. The proxy is sent nothing: the key is already its client's.
-
-    Role and provenance are stated, never inferred. A mind is minted before it
-    has a broker row, and comms types a holder it cannot find as a `person`;
-    the memory store keys a mind's rows by the uuid every hook sends.
-
-    A service refusing the value because another holder has it raises
-    `KeyHeldByAnother` (a 400 for the page); the caller's undo removes
-    whatever landed on the services before it.
-    """
+    """Store a new mind's inference key and register its unique Hive identity."""
     if not proxy_key:
         raise MintRefused(KEY_MISSING_MESSAGE)
     if name.strip().lower() in TOOLS_RESERVED_HOLDERS:
@@ -1110,32 +1106,29 @@ async def provision_mind(
     minted: list[dict[str, Any]] = []
     failures: list[str] = []
     held = False
-    # The page's early "does another mind hold this key" read is not the guard
-    # on its own: two creations pasting one key both pass it before either has
-    # written anything. The guard is this read and the line that records the
-    # key, made together under the rotation lock, first and before any service
-    # is told: the second creation finds the first's line and is refused here
-    # with nothing of its own written.
     if not mind_key_files.configured():
         raise MintRefused(NO_KEY_ROOT_MESSAGE)
+    # Reserve the key while holding the lock so concurrent creations can
+    # share inference without assigning the same Hive credential.
     async with _ROTATION_LOCK:
-        _refuse_if_another_holds(proxy_key, name)
-        minted.append(_store_mind_proxy_key_locked(name, owner, proxy_key, creating=True))
+        shared = await _is_shared_inference_key(proxy_key, name)
+        identity = secrets.token_urlsafe(32) if shared else proxy_key
+        if shared:
+            _write_inference_key(name, proxy_key)
+            minted.append({"service": "proxy", "holder": name, "shared": True})
+        else:
+            minted.append(_store_mind_proxy_key_locked(name, owner, identity, creating=True))
     # One write: the record of keys the gateway, the memory store and the
     # tools all read. There is no second or third registration to fail.
     service = SERVICES["comms"]
     try:
-        minted.append(
-            await mint(
-                service,
-                name,
-                owner,
-                role="mind",
-                mind_id=mind_id,
-                location=key_file_location(name),
-                value=proxy_key,
-            )
+        registered = await mint(
+            service, name, owner, role="mind", mind_id=mind_id,
+            location=key_file_location(name), value=identity,
         )
+        if shared:
+            registered.pop("preview", None)
+        minted.append(registered)
     except Exception as exc:
         if "already held by" in str(exc):
             held = True
@@ -1158,6 +1151,51 @@ def _plain_key(supplied: Any, what: str) -> str:
     return value
 
 
+def has_separate_inference_key(name: str) -> bool:
+    try:
+        return mind_key_files.path(name, inference=True).is_file()
+    except mind_key_files.KeyFileError:
+        return False
+
+
+def _write_inference_key(name: str, value: str) -> None:
+    try:
+        mind_key_files.write(name, value, inference=True)
+    except mind_key_files.KeyFileError as exc:
+        raise MintRefused(str(exc)) from None
+
+
+async def _is_shared_inference_key(value: str, own: str) -> bool:
+    from hive_data import broker_ops, core
+
+    # Never forward an administrative credential to an inference endpoint.
+    for service in SERVICES.values():
+        admin = service.admin_token()
+        if admin and secrets.compare_digest(admin.encode(), value.encode()):
+            raise KeyHeldByAnother("That key is a service credential. Paste an inference key.")
+    holder = await broker_ops.holder_of_digest(_digest(value))
+    if holder:
+        row = await core.get_credential(holder)
+        if row and row["role"] != "mind":
+            raise KeyHeldByAnother("That key is a service credential. Paste an inference key.")
+    try:
+        places = proxy_key_places(value, own=own)
+    except Unreadable:
+        raise MintRefused("The Mind credential file could not be read") from None
+    if any(place.partition(":")[2] == "PROXY_CREDENTIAL_ADMIN_KEY" for place in places):
+        raise KeyHeldByAnother("That key is a service credential. Paste an inference key.")
+    return bool(places or (holder and holder != own))
+
+
+async def save_separate_inference_key(name: str, value: str) -> str | None:
+    async with _ROTATION_LOCK:
+        shared = await _is_shared_inference_key(value, name)
+        if not has_separate_inference_key(name):
+            raise MintRefused("This Mind no longer has a separate inference key")
+        _write_inference_key(name, value)
+    return SHARED_INFERENCE_WARNING if shared else None
+
+
 def _refuse_if_another_holds(value: str, own: str | None) -> None:
     try:
         places = proxy_key_places(value, own=own)
@@ -1172,18 +1210,21 @@ def _refuse_if_another_holds(value: str, own: str | None) -> None:
 
 async def validate_mind_proxy_key(
     supplied: Any, *, for_mind: str | None = None, stored_here: bool = True,
+    allow_shared: bool = False,
 ) -> tuple[str, None]:
     """Verify a pasted mind key before anything is written.
 
-    A key is required. One another mind already holds is refused, not
-    warned about. This read uses the supplied key, never the
+    This read uses the supplied key, never the
     credential-management API, and never echoes its response.
     """
     value = _plain_key(supplied, "proxy key")
     path = ENV_FILES.get(MIND_ENV_LABEL)
     if stored_here and (path is None or not path.is_file()):
         raise MintRefused("This Hive is not configured to store Mind proxy keys yet")
-    _refuse_if_another_holds(value, for_mind)
+    if allow_shared and for_mind:
+        await _is_shared_inference_key(value, for_mind)
+    else:
+        _refuse_if_another_holds(value, for_mind)
     service = SERVICES["proxy"]
     try:
         async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_S) as client:
@@ -1555,7 +1596,7 @@ def holder_from_place(place: str) -> str | None:
     """The mind a `label:VARIABLE` or `mind:VARIABLE` place from
     `proxy_key_places` belongs to, so a refusal can name it."""
     head, _, variable = place.partition(":")
-    if head == KEY_FILE_LABEL:
+    if head in (KEY_FILE_LABEL, INFERENCE_FILE_LABEL):
         return variable or None
     if head not in ENV_FILES:
         return head or None
@@ -2046,7 +2087,7 @@ async def inference_cut_off_step(name: str) -> dict[str, Any]:
     connection = await provider_data.connection_for_mind(name.strip().lower())
     if connection and connection["id"] != "hive-proxy":
         return {"offered": False, "where": str(connection.get("name") or "its provider")}
-    if not SERVICES["proxy"].admin_token():
+    if has_separate_inference_key(name) or not SERVICES["proxy"].admin_token():
         return {"offered": False, "where": "whoever runs the inference proxy"}
     return {"offered": True, "where": "the inference proxy"}
 
@@ -2060,6 +2101,10 @@ async def _service_url(service: Service) -> str:
 
 async def _require_managed_proxy(service: Service, holder: str) -> None:
     if service.key == "proxy":
+        if has_separate_inference_key(holder):
+            raise MintRefused(
+                "This Mind has a separate inference key. Manage it with the provider, "
+                "then paste it on the Mind's page")
         import provider_data
         connection = await provider_data.connection_for_mind(holder)
         if connection and connection["id"] != "hive-proxy":
@@ -2068,12 +2113,11 @@ async def _require_managed_proxy(service: Service, holder: str) -> None:
 
 async def accept_mind_provider_token(
     supplied: Any, *, for_mind: str | None = None, stored_here: bool = True,
+    allow_shared: bool = False,
 ) -> tuple[str, None]:
     """Accept a mind's key on a direct or custom provider; ask no upstream.
 
-    A key is required and one another mind holds is refused. The value is
-    known to whoever runs that provider, and the same value opens the hive's
-    services as this mind; the page says so.
+    A key is required. The value is known to whoever runs that provider.
     """
     import provider_data
     try:
@@ -2084,7 +2128,10 @@ async def accept_mind_provider_token(
     path = ENV_FILES.get(MIND_ENV_LABEL)
     if stored_here and (path is None or not path.is_file()):
         raise MintRefused("This Hive is not configured to store Mind tokens yet")
-    _refuse_if_another_holds(value, for_mind)
+    if allow_shared and for_mind:
+        await _is_shared_inference_key(value, for_mind)
+    else:
+        _refuse_if_another_holds(value, for_mind)
     return value, None
 
 

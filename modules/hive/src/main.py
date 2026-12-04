@@ -1269,9 +1269,9 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
 
     try:
         if connection:
-            proxy_key, _ = await holder_credentials.accept_mind_provider_token(body.pop("provider_token", body.pop("proxy_key", None)), for_mind=name)
+            proxy_key, _ = await holder_credentials.accept_mind_provider_token(body.pop("provider_token", body.pop("proxy_key", None)), for_mind=name, allow_shared=True)
         else:
-            proxy_key, _ = await holder_credentials.validate_mind_proxy_key(body.pop("proxy_key", None), for_mind=name)
+            proxy_key, _ = await holder_credentials.validate_mind_proxy_key(body.pop("proxy_key", None), for_mind=name, allow_shared=True)
     except holder_credentials.KeyHeldByAnother as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except (holder_credentials.MintRefused, ValueError) as exc:
@@ -1495,6 +1495,8 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         "roles": role_ids,
         "written": written,
         "credentials": minted,
+        "warning": (holder_credentials.SHARED_INFERENCE_WARNING
+                    if any(entry.get("shared") for entry in minted) else None),
         "registration": {
             "name": name,
             "mind_id": mind_id,
@@ -4188,13 +4190,20 @@ async def api_mind_proxy_key_update(
         configuration, local = {}, False
     older = local and holder_credentials.mind_is_not_yet_on_one_key(name)
     provider_connection = bool(configuration.get("provider_connection"))
+    separate = local and holder_credentials.has_separate_inference_key(name)
     try:
         if provider_connection:
             key, warning = await holder_credentials.accept_mind_provider_token(
-                body.get("proxy_key"), for_mind=name, stored_here=older)
+                body.get("proxy_key"), for_mind=name, stored_here=older, allow_shared=separate)
         else:
             key, warning = await holder_credentials.validate_mind_proxy_key(
-                body.get("proxy_key"), for_mind=name, stored_here=older)
+                body.get("proxy_key"), for_mind=name, stored_here=older, allow_shared=separate)
+        if separate:
+            warning = await holder_credentials.save_separate_inference_key(name, key)
+            return {
+                "saved": True, "restart_required": False, "warning": warning,
+                "next_step": "The Mind will use the new inference key on its next request.",
+            }
         if older:
             await holder_credentials.store_mind_proxy_key(
                 name, str(configuration.get("owner") or user["username"]), key,

@@ -261,13 +261,17 @@ def test_a_new_minds_key_is_in_its_own_key_file_and_the_shared_env_file_holds_no
     assert _value(hive["shared"], "COMMS_TOKEN_ADA") == "ada-old"
 
 
-def test_a_key_the_record_says_another_holder_has_is_refused_as_held_by_another_mind(hive, service):
-    with pytest.raises(holder_credentials.KeyHeldByAnother, match="Another mind already holds"):
-        _run(holder_credentials.provision_mind(
-            "quokka", "uuid-1234", "daniel", proxy_key=OLD_VALUES["hex"]))
+def test_a_key_held_by_a_remote_mind_is_reused_for_inference_only(hive, service):
+    value = OLD_VALUES["hex"]
+    _, error = _run(holder_credentials.provision_mind(
+        "quokka", "uuid-1234", "daniel", proxy_key=value))
 
-    assert _run(_held_by(OLD_VALUES["hex"])) == "hex"
-    assert "quokka" not in _run(_record())
+    identity = mind_key_files.read("quokka")
+    assert error is None
+    assert mind_key_files.read("quokka", inference=True) == value
+    assert identity and identity != value
+    assert _run(_held_by(value)) == "hex"
+    assert _run(_held_by(identity)) == "quokka"
 
 
 def test_pasting_a_key_another_mind_holds_in_the_env_file_is_refused_whatever_variable_holds_it(hive):
@@ -280,12 +284,7 @@ def test_pasting_a_key_another_mind_holds_in_the_env_file_is_refused_whatever_va
 
 
 @pytest.mark.parametrize("first", ["quokka", "wombat"])
-def test_two_creations_pasting_the_same_key_cannot_both_get_it(hive, service, first):
-    """Both pass the page's early read before either writes. The refusal that
-    stands is the one made under the rotation lock, so exactly one mind ends
-    holding the key and the other writes nothing. Run with each mind first in
-    the gather, so which one wins is never what the test depends on: the one
-    that goes first holds it and the other is the refused one."""
+def test_concurrent_creations_share_inference_without_sharing_identity(hive, service, first):
     minds = {"quokka": ("quokka", "uuid-1"), "wombat": ("wombat", "uuid-2")}
     order = [first] + [n for n in minds if n != first]
 
@@ -295,13 +294,16 @@ def test_two_creations_pasting_the_same_key_cannot_both_get_it(hive, service, fi
                 minds[n][0], minds[n][1], "daniel", proxy_key=PASTED) for n in order],
             return_exceptions=True)
 
-    results = dict(zip(order, _run(both())))
+    results = _run(both())
 
-    loser = order[1]
-    assert not isinstance(results[first], BaseException), results[first]
-    assert isinstance(results[loser], holder_credentials.KeyHeldByAnother)
+    second = order[1]
+    assert all(isinstance(r, tuple) and r[1] is None for r in results), results
     assert mind_key_files.read(first) == PASTED
-    assert mind_key_files.read(loser) is None
+    identity = mind_key_files.read(second)
+    assert identity and identity != PASTED
+    assert mind_key_files.read(second, inference=True) == PASTED
+    assert _run(_held_by(PASTED)) == first
+    assert _run(_held_by(identity)) == second
 
 
 def test_a_blank_or_tiny_key_is_refused_with_the_paste_the_minds_key_sentence(hive):

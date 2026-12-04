@@ -102,7 +102,8 @@ async def test_a_codex_turn_hands_the_child_the_replaced_key(replaced) -> None:
     _handed_to_child(seen["env"])
 
 
-async def test_a_dsh_turn_is_composed_on_the_replaced_key(replaced, monkeypatch) -> None:
+@pytest.mark.parametrize("separate_inference", [False, True])
+async def test_a_dsh_turn_is_composed_on_the_replaced_key(replaced, monkeypatch, separate_inference) -> None:
     from minds.harness import dsh_cli
 
     async def window(*args, **kwargs):
@@ -112,9 +113,15 @@ async def test_a_dsh_turn_is_composed_on_the_replaced_key(replaced, monkeypatch)
     monkeypatch.setattr(dsh_cli, "_role_hooks_env", lambda env: {})
     monkeypatch.setattr(dsh_cli, "_permission_mode", lambda: "default")
 
+    if separate_inference:
+        _place(replaced.with_name("inference-key"), OLD)
     env = await dsh_cli._compose_turn_env("s-key", {"model": "qwen35-131k"})
 
-    _handed_to_child(env)
+    if separate_inference:
+        assert env[dsh_cli.PROXY_KEY_ENV] == OLD
+        assert env["COMMS_BEARER_TOKEN"] == NEW
+    else:
+        _handed_to_child(env)
 
 
 def test_a_mind_server_starting_reads_the_key_file_over_the_environment(tmp_path) -> None:
