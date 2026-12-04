@@ -96,7 +96,8 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "id", "tool_name", "caller_mind", "params_json", "status",
         "created_at", "expires_at", "decided_at", "tool_method", "tool_path",
         "tool_body", "outcome_ok", "outcome_status", "outcome_body",
-        "outcome_at", "decided_by"),
+        "outcome_at", "decided_by", "announce_state", "announce_text",
+        "announce_detail"),
     "tools.sudo_grants": (
         "id", "tool_name", "caller_mind", "granted_at", "expires_at"),
     "tools.tool_hitl_settings": ("tool_name", "mode", "sudo_timeout_minutes"),
@@ -255,7 +256,7 @@ PRIVATE: dict[str, frozenset[str]] = {
     #: answered, which for a browser or a mail read can be a page of text,
     #: and the queue shows none of it. `request_outcome` names it.
     "tools.hitl_requests": frozenset({"params_json", "tool_body",
-                                      "outcome_body"}),
+                                      "outcome_body", "announce_text"}),
     #: The 4096 floats. Private because no caller reading memories wants
     #: them: lucent has never returned an embedding, and a listing that
     #: included one hands back 4096 numbers per row, as a 50,000-character

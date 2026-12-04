@@ -215,6 +215,88 @@ async def extend_request(request_id: str, expires_at: int, *,
     return await _execute(unit, sql, *args, *extra_args)
 
 
+# ------------------------------------------------------------ announcements
+#
+# An approval request is announced on chat to the person who owns the mind that
+# asked, by that mind's own bot. The tools write the notice here; the gateway
+# hands it to the mind's bot, which sends it and says whether it went. These
+# are the four states a notice moves through, kept on the request itself.
+
+ANNOUNCE_QUEUED = "queued"
+ANNOUNCE_SENDING = "sending"
+ANNOUNCE_DELIVERED = "delivered"
+ANNOUNCE_FAILED = "failed"
+
+#: How many waiting notices one collection hands over. A bot polls every few
+#: seconds, so a larger backlog drains over a few polls rather than in one
+#: unbounded read.
+ANNOUNCE_BATCH = 20
+
+
+async def announce_request(request_id: str, text: str, *,
+                           cannot: str | None = None,
+                           unit: Unit | None = None) -> Row:
+    """Put a request's notice up for sending, to whichever bot belongs to the
+    mind that asked. With `cannot`, the notice has nowhere to go and that
+    sentence is recorded as why, so the request says so from the start. A
+    request already decided or run out is left alone: there is nothing left
+    to announce."""
+    state = ANNOUNCE_FAILED if cannot else ANNOUNCE_QUEUED
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $2, '
+        '"announce_text" = $3, "announce_detail" = $4 '
+        'WHERE "id" = $1 AND "status" = $5',
+        request_id, state, text, cannot or None, PENDING)
+
+
+async def claim_announcements(caller_mind: str, now: int, *,
+                              limit: int = ANNOUNCE_BATCH,
+                              unit: Unit | None = None) -> list[Row]:
+    """Take the notices waiting for one mind's bot, once each.
+
+    Only that mind's own requests, still waiting on a person at `now`. What is
+    taken moves from queued to sending in the same statement, so two polls of
+    the same bot never hand one notice to both, and a notice is not sent
+    twice. Oldest first.
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueRefused(
+            f"a collection limit of {limit!r} is not a cap. Pass a positive "
+            f"count, or leave it out for {ANNOUNCE_BATCH}.")
+    return await _fetch(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $3 '
+        'WHERE "id" IN (SELECT "id" FROM ' + qualified(REQUESTS) + ' '
+        'WHERE lower("caller_mind") = lower($1) AND "announce_state" = $4 '
+        'AND "status" = $5 AND "expires_at" >= $2 '
+        'ORDER BY "created_at", "id" LIMIT $6 FOR UPDATE SKIP LOCKED) '
+        'RETURNING "id", "tool_name", "caller_mind", "announce_text"',
+        caller_mind, now, ANNOUNCE_SENDING, ANNOUNCE_QUEUED, PENDING, limit)
+
+
+async def settle_announcement(request_id: str, delivered: bool,
+                              detail: str | None = None, *,
+                              caller_mind: str | None = None,
+                              unit: Unit | None = None) -> Row:
+    """Record how a notice went: delivered, or failed and why.
+
+    Settled once: a notice already delivered or failed is not rewritten, so a
+    late second report cannot turn a failure into a success or back. With
+    `caller_mind`, only that mind's own request is touched.
+    """
+    state = ANNOUNCE_DELIVERED if delivered else ANNOUNCE_FAILED
+    sql = (f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $2, '
+           '"announce_detail" = $3 WHERE "id" = $1 '
+           'AND "announce_state" IN ($4, $5)')
+    args: list[Any] = [request_id, state, None if delivered else detail,
+                       ANNOUNCE_QUEUED, ANNOUNCE_SENDING]
+    if caller_mind is not None:
+        sql += ' AND lower("caller_mind") = lower($6)'
+        args.append(caller_mind)
+    return await _execute(unit, sql, *args)
+
+
 # ------------------------------------------------------------------- grants
 
 async def grant_sudo(tool_name: str, caller_mind: str, granted_at: int,

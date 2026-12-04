@@ -2496,6 +2496,133 @@ async def _proactive_poll_source() -> None:
             )
 
 
+#: How many times one approval notice is tried before it is reported as not
+#: delivered. A few seconds of retry covers a Telegram hiccup; a verdict about
+#: the chat itself (blocked, never opened) is final on the first answer.
+_ANNOUNCE_ATTEMPTS = 3
+
+
+async def _announce(bot, chat_id: int, text: str) -> tuple[bool, str]:
+    """Say one approval notice in one chat, and report whether Telegram took it.
+
+    Not the proactive queue, which keeps a message for hours and answers
+    nothing: an approval request is waiting on a person, so the gateway is told
+    at once, with Telegram's own words, if it did not go.
+    """
+    last = ""
+    for attempt in range(_ANNOUNCE_ATTEMPTS):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+            return True, ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last = f"Telegram refused it: {exc}"
+            if _is_permanent_destination_error(exc):
+                break
+            if attempt + 1 < _ANNOUNCE_ATTEMPTS:
+                await asyncio.sleep(_DELIVER_BACKOFF_S * (attempt + 1))
+    return False, last or "Telegram did not take it."
+
+
+async def _announcement_poll_source(app) -> None:
+    """Collect the approval notices for this bot's mind and say them.
+
+    The gateway holds no bot's token and sends nothing to Telegram; this bot
+    does. Each cycle asks the gateway for the notices waiting for this mind
+    (the chat in each is the one the mind's owner opened on this bot) and
+    reports back whether each went. A notice the gateway could not route
+    (no owner, bot not opened) is settled there with the reason and never
+    arrives here. A cycle that fails costs that cycle and is logged; the next
+    one asks again, and a notice already handed out is not handed out twice.
+    """
+    mind_id = os.environ.get("MIND_ID", "").strip()
+    base = COMMS_URL.rstrip("/")
+    interval = config.proactive_poll_interval_s
+    if not mind_id:
+        log_event(
+            log, "surface.announcements.disabled", level=logging.WARNING,
+            surface="telegram", reason="MIND_ID is not set",
+        )
+        return
+    url = f"{base}/minds/{mind_id}/announcements"
+    log_event(
+        log, "surface.announcements.poll.started", surface="telegram",
+        url=url, interval_s=interval,
+    )
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            async with http.get(
+                url, headers=own_key.bearer(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status != 200:
+                    log_event(
+                        log, "surface.announcements.poll.rejected",
+                        level=logging.WARNING, surface="telegram", url=url,
+                        status=resp.status,
+                    )
+                    continue
+                items = await resp.json()
+            for item in items or []:
+                request_id = str(item.get("request_id") or "")
+                text = item.get("text")
+                try:
+                    chat_id = int(item.get("chat_id"))
+                except (TypeError, ValueError):
+                    chat_id = None
+                if not request_id:
+                    continue
+                if chat_id is None or not isinstance(text, str) or not text:
+                    ok, detail = False, "the gateway sent no chat or no text to say."
+                else:
+                    ok, detail = await _announce(app.bot, chat_id, text)
+                if not ok:
+                    log_event(
+                        log, "surface.announcement.undelivered",
+                        level=logging.WARNING, surface="telegram",
+                        client_ref=chat_id or 0, request_id=request_id,
+                        error=detail,
+                    )
+                await _report_announcement(request_id, ok, detail, mind_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                log, "surface.announcements.poll.failed", level=logging.WARNING,
+                surface="telegram", url=url, error=str(exc),
+                error_type=type(exc).__name__,
+            )
+
+
+async def _report_announcement(request_id: str, delivered: bool, detail: str,
+                               mind_id: str) -> None:
+    """Tell the gateway how a notice went. A report that cannot be made is
+    logged where it will be seen; the gateway then still shows the notice as
+    sent but unconfirmed, and the mind is told so if the request ends."""
+    url = f"{COMMS_URL.rstrip('/')}/minds/{mind_id}/announcements/{request_id}/result"
+    try:
+        async with http.post(
+            url, json={"delivered": delivered, "detail": detail or None},
+            headers=own_key.bearer(), timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status != 200:
+                log_event(
+                    log, "surface.announcement.report.rejected",
+                    level=logging.WARNING, surface="telegram",
+                    request_id=request_id, status=resp.status,
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            log, "surface.announcement.report.failed", level=logging.WARNING,
+            surface="telegram", request_id=request_id, error=str(exc),
+            error_type=type(exc).__name__,
+        )
+
+
 #: Voice notes being synthesised for unprompted turns. Held here because the
 #: event loop keeps only a weak reference to a task, and one nothing else
 #: holds can be collected before it has spoken.
@@ -2639,6 +2766,9 @@ async def run_telegram_bot() -> None:
     background = [_asyncio.ensure_future(_proactive_consumer(app))]
     if config.proactive_poll_url:
         background.append(_asyncio.ensure_future(_proactive_poll_source()))
+    # Approval notices for this mind's owner are said by this bot, and only
+    # this bot: it is the program that holds the bot's key.
+    background.append(_asyncio.ensure_future(_announcement_poll_source(app)))
 
     try:
         await _asyncio.Event().wait()

@@ -20,7 +20,7 @@ import os
 from typing import Any
 
 import hive_data
-from hive_data import core, tools
+from hive_data import broker_ops, core, tools
 
 #: The variable naming the database. Without it there is nothing to open.
 DSN_VAR = "HIVE_DATABASE_URL"
@@ -314,6 +314,28 @@ async def run_out(request_id: str, now: int) -> int:
     """Let one request still waiting run out, now; report how many changed."""
     return int((await tools.run_out_request(request_id, now,
                                             unit=_live()))["rows"])
+
+
+# ------------------------------------------------------------ announcements
+
+async def announcement_chat(mind: str) -> Row:
+    """Where a notice for the person who owns `mind` can go, on that mind's
+    own bot: `{"owner", "chat_ref", "reason"}`. The chat is the gateway's
+    record, read through the shared data package; the tools hold none."""
+    return await broker_ops.announcement_chat(mind, unit=_live())
+
+
+async def announce_request(request_id: str, text: str,
+                           cannot: str | None = None) -> None:
+    await tools.announce_request(request_id, text, cannot=cannot,
+                                 unit=_live())
+
+
+async def settle_announcement(request_id: str, delivered: bool,
+                              detail: str | None = None) -> int:
+    """Close a notice that was never confirmed; report how many changed."""
+    return int((await tools.settle_announcement(
+        request_id, delivered, detail, unit=_live()))["rows"])
 
 
 # ------------------------------------------------------------------- grants

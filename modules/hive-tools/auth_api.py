@@ -130,6 +130,16 @@ NOT_THE_OWNERS_TOOLS = (
     "integrations of their own yet.")
 
 
+#: What a mind nobody owns is told. An approval is announced to the person
+#: who owns the mind that asked, and a mind with no owner has nobody to
+#: announce to or to decide, so the call is refused before anything is held.
+NO_OWNER = (
+    "{holder} has no owner, so there is nobody to ask for approval of this "
+    "call and nobody whose accounts it could use. The call did not run. Tell "
+    "the person you work for that {holder} needs an owner before it can make "
+    "this call.")
+
+
 async def owner_refusal(holder: str) -> str | None:
     """Why a call from `holder` may not use these integrations, or None.
 
@@ -147,7 +157,9 @@ async def owner_refusal(holder: str) -> str | None:
                    "is refused") from exc
     if owner in admins:
         return None
-    return NOT_THE_OWNERS_TOOLS.format(holder=holder, owner=owner or "nobody")
+    if not owner:
+        return NO_OWNER.format(holder=holder)
+    return NOT_THE_OWNERS_TOOLS.format(holder=holder, owner=owner)
 
 
 async def _refuse_a_mind_of_someone_else(holder: str) -> None:

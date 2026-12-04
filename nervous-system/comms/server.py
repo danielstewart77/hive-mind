@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 import aiohttp
 import hive_data
 from hive_data import broker_ops, core, staff
+from hive_data import tools as tools_ops
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -1472,6 +1473,68 @@ async def get_mind_wake_state(request: Request, mind_id: str, since: float | Non
         # Asked by name, answered by the id its sessions are stored under.
         mind_id = row["mind_id"]
     return await session_mgr.mind_idle_state(mind_id, since=since)
+
+
+@app.get("/minds/{mind_id}/announcements")
+async def get_mind_announcements(request: Request, mind_id: str):
+    """The approval notices waiting to be said on this mind's own bot.
+
+    Asked by the mind's own bot with the mind's own key, and answered only for
+    that mind (the admin credential may ask for any). The gateway sends
+    nothing to Telegram and holds no bot's token: this hands the notice to the
+    program that does, the bot, with the chat to say it in. The chat is the
+    one the person who owns the mind opened on this mind's bot, read now; if
+    there is none (the owner changed, the bot was released), the notice is
+    settled as not delivered with that reason instead of being sent anywhere
+    else. Each notice is handed out once.
+    """
+    keys = await _own_mind_keys_or_refuse(request)
+    row = await core.get_mind_by_id_or_name(mind_id)
+    if not row or (keys is not None
+                   and not user_access.mind_is_named_in(keys, row["mind_id"])):
+        raise HTTPException(404, "No such mind")
+    waiting = await tools_ops.claim_announcements(str(row["name"]), int(time.time()))
+    if not waiting:
+        return []
+    where = await broker_ops.announcement_chat(row["mind_id"])
+    out = []
+    for item in waiting:
+        if not where["chat_ref"]:
+            await tools_ops.settle_announcement(
+                item["id"], False, where["reason"],
+                caller_mind=str(row["name"]))
+            log.warning("approval notice %s for %s was not delivered: %s",
+                        item["id"], row["name"], where["reason"])
+            continue
+        out.append({"request_id": item["id"], "chat_id": where["chat_ref"],
+                    "text": item["announce_text"]})
+    return out
+
+
+class AnnouncementResult(BaseModel):
+    delivered: bool
+    detail: str | None = None
+
+
+@app.post("/minds/{mind_id}/announcements/{request_id}/result")
+async def post_mind_announcement_result(
+    request: Request, mind_id: str, request_id: str, body: AnnouncementResult,
+):
+    """The mind's bot says whether Telegram took a notice. A failure is
+    recorded with its reason on the request, where the approvals page and the
+    mind that asked read it."""
+    keys = await _own_mind_keys_or_refuse(request)
+    row = await core.get_mind_by_id_or_name(mind_id)
+    if not row or (keys is not None
+                   and not user_access.mind_is_named_in(keys, row["mind_id"])):
+        raise HTTPException(404, "No such mind")
+    changed = await tools_ops.settle_announcement(
+        request_id, body.delivered, (body.detail or "")[:500] or None,
+        caller_mind=str(row["name"]))
+    if not body.delivered:
+        log.warning("approval notice %s for %s was not delivered: %s",
+                    request_id, row["name"], body.detail)
+    return {"settled": int(changed["rows"]) == 1}
 
 
 @app.get("/sessions/{session_id}/answer")

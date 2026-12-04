@@ -93,10 +93,12 @@ def test_the_queue_lists_newest_first_without_the_captured_bodies() -> None:
 
     answered = run(sequence())
     columns, ids, capped = answered
-    # Every column of a request except the three the access layer declares
+    # Every column of a request except the four the access layer declares
     # private - the captured body, which is what holds the credentials, and
-    # the body the replayed tool answered with.
-    assert columns == ["caller_mind", "created_at", "decided_at",
+    # the body the replayed tool answered with, and the notice text, which
+    # only the bot collecting it needs.
+    assert columns == ["announce_detail", "announce_state",
+                       "caller_mind", "created_at", "decided_at",
                        "decided_by", "expires_at", "id", "outcome_at", "outcome_ok",
                        "outcome_status", "status", "tool_method",
                        "tool_name", "tool_path"]

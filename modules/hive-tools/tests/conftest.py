@@ -56,28 +56,18 @@ def _a_gated_call_is_not_held_unless_the_test_holds_it(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _block_outbound_telegram() -> Generator[None, None, None]:
-    """Keep HITL approval prompts inside the test run.
+    """Keep notices inside the test run.
 
-    Any request to a HITL-gated endpoint whose mode is ``on`` creates an
-    approval request and calls ``notify_daniel``, which POSTs to the real
-    Telegram API using the bot token in the environment. A test suite that
-    exercises gated endpoints therefore pages a human — once per test, with
-    no context explaining why.
-
-    The training launcher has its own notifier — ``training_gpu.notify_owner``
-    talks to Telegram directly rather than through HITL — and the launch path
-    arms a watcher holding a reference to it. Emptying the bot credentials for
-    the whole run makes that notifier short-circuit at its own unconfigured
-    check, which covers every notification path rather than the two we
-    happen to know the names of.
-
-    Tests that assert on notification behaviour patch ``httpx.post``
-    themselves and are unaffected; this only stops the ones that never meant
-    to send anything.
+    The tools no longer send an approval announcement themselves: it is
+    written onto the request and the mind's own bot says it, so a gated call
+    in a test reaches no Telegram. The training launcher still has its own
+    notifier — ``training_gpu.notify_owner`` talks to Telegram directly — and
+    the launch path arms a watcher holding a reference to it. Emptying the bot
+    credentials for the whole run makes that notifier short-circuit at its
+    own unconfigured check.
     """
     with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_OWNER_CHAT_ID": ""}):
-        with patch("hitl.notify_daniel", return_value=None):
-            yield
+        yield
 
 
 @pytest.fixture(autouse=True)

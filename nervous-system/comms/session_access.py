@@ -137,6 +137,11 @@ TABLE.add(
     # hold a mind to itself and refuse a service value; the admin credential
     # reads every mind's.
     "GET /minds/{mind_id}/wake-state",
+    # A mind's own bot collecting the approval notices to say to the person
+    # who owns that mind, and reporting whether each went. A mind's own key
+    # reaches only its own; the handlers hold it to that.
+    "GET /minds/{mind_id}/announcements",
+    "POST /minds/{mind_id}/announcements/{request_id}/result",
     # What a mind's roles let it use (feature 10.18), read by its own role
     # guard on every tool call and hook event. A mind's credential reaches
     # only its own: `mind_grants` holds it to the mind in the path.

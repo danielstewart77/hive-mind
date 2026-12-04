@@ -88,7 +88,7 @@ class HITLRefused(Exception):
     """
 
     def __init__(self, request_id: str, status: str, decided_by: str | None,
-                 waited: int) -> None:
+                 waited: int, unannounced: str | None = None) -> None:
         self.request_id = request_id
         self.status = status
         self.decided_by = decided_by
@@ -103,6 +103,13 @@ class HITLRefused(Exception):
                 "seconds, so it timed out. The call did not run. Tell the "
                 "person you work for it is waiting for their approval on the "
                 "hive site, and try again only if they ask.")
+        if unannounced:
+            # The mind is told, in plain words, that the owner was never
+            # told on chat, so it says so rather than leaving a person
+            # waiting for a message that was never sent.
+            self.message += (
+                f" The approval request could not be announced on chat: "
+                f"{unannounced} Say so, so it can be fixed.")
         super().__init__(self.message)
 
 
@@ -155,15 +162,13 @@ async def _check_hitl(
         tool_method, tool_path, tool_body,
     )
 
-    try:
-        notify_daniel(tool_name, caller_mind, params_json, request_id)
-    except Exception:
-        log.warning("HITL notification failed for %s", request_id, exc_info=True)
+    await announce_approval(tool_name, caller_mind, request_id)
 
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":
         return caller_mind
-    raise HITLRefused(request_id, status, decided_by, wait_seconds())
+    raise HITLRefused(request_id, status, decided_by, wait_seconds(),
+                      await _unannounced(request_id))
 
 
 def wait_seconds() -> int:
@@ -522,47 +527,76 @@ async def review_of(request_id: str, now: int) -> dict[str, Any] | None:
     }
 
 
-def notify_daniel(
-    tool_name: str,
-    caller_mind: str,
-    params_json: str,
-    request_id: str,
-) -> None:
-    """Send a Telegram notification with inline keyboard buttons."""
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_OWNER_CHAT_ID")
+def approval_notice(tool_name: str, caller_mind: str, request_id: str) -> str:
+    """The words announced to the owner. No buttons: a decision is made on the
+    hive site, signed in as the person, so the notice says where."""
+    _TOOL_ICONS = {
+        "gmail": "📧",
+        "calendar": "📅",
+        "docker": "🐳",
+        "linkedin": "💼",
+    }
+    prefix = tool_name.split("_")[0]
+    icon = _TOOL_ICONS.get(prefix, "🔧")
+    label = tool_name.replace(f"{prefix}_", "").replace("_", " ").title()
+    return (f"{icon} {label}\nRequested by: {caller_mind}\n"
+            f"Approve or deny it on the hive site, signed in: "
+            f"{approval_url(request_id)}")
 
-    if not bot_token or not chat_id:
-        log.warning(
-            "HITL notification skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_OWNER_CHAT_ID not set"
-        )
-        return
 
+async def announce_approval(tool_name: str, caller_mind: str,
+                            request_id: str) -> None:
+    """Announce a request to the person who owns the mind that asked, on that
+    mind's own bot, and to nobody else.
+
+    The tools hold no bot and no chat. Which chat is that person's is the
+    gateway's record, read through the shared data package; the notice is
+    written onto the request, and the mind's own bot collects it from the
+    gateway and sends it, because the bot is the only program holding the
+    bot's key and Telegram will not let a bot write to someone who never
+    opened it. When there is no chat to announce to, that is recorded on the
+    request with the reason, and logged; it never falls back to another
+    person's chat. The request is still waiting on the hive site.
+    """
     try:
-        import httpx
+        where = await store.announcement_chat(caller_mind)
+        text = approval_notice(tool_name, caller_mind, request_id)
+        reason = None if where["chat_ref"] else where["reason"]
+        await store.announce_request(request_id, text, reason)
+        if reason:
+            log.warning("HITL request %s was not announced: %s",
+                        request_id, reason)
+    except Exception as exc:  # noqa: BLE001 - recorded and said, never silent
+        log.warning("HITL announcement failed for %s", request_id,
+                    exc_info=True)
+        reason = (f"the hive could not look up where to announce "
+                  f"({type(exc).__name__}).")
+        try:
+            await store.announce_request(
+                request_id, approval_notice(tool_name, caller_mind, request_id),
+                reason)
+        except Exception:  # noqa: BLE001
+            log.warning("HITL request %s: the failure to announce could not "
+                        "be recorded either", request_id, exc_info=True)
 
-        _TOOL_ICONS = {
-            "gmail": "📧",
-            "calendar": "📅",
-            "docker": "🐳",
-            "linkedin": "💼",
-        }
-        prefix = tool_name.split("_")[0]
-        icon = _TOOL_ICONS.get(prefix, "🔧")
-        label = tool_name.replace(f"{prefix}_", "").replace("_", " ").title()
 
-        # No buttons: a decision is made on the hive site, signed in as the
-        # person, so the notice says where.
-        text = (f"{icon} {label}\nRequested by: {caller_mind}\n"
-                f"Approve or deny it on the hive site, signed in: "
-                f"{approval_url(request_id)}")
-
-        payload = {"chat_id": chat_id, "text": text}
-
-        httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json=payload,
-            timeout=10,
-        )
-    except Exception:
-        log.warning("Failed to send HITL Telegram notification", exc_info=True)
+async def _unannounced(request_id: str) -> str | None:
+    """Why the owner was not told on chat about a request that ended without
+    a yes, or None when they were. Said to the mind that asked."""
+    try:
+        row = await store.request(request_id)
+    except Exception:  # noqa: BLE001
+        log.warning("HITL request %s: could not read how its announcement "
+                    "went", request_id, exc_info=True)
+        return None
+    if row is None:
+        return None
+    state = row.get("announce_state")
+    if state == "delivered":
+        return None
+    if state == "failed":
+        return str(row.get("announce_detail") or "no reason was recorded.")
+    if state in ("queued", "sending"):
+        return ("the mind's chat bot did not confirm it was sent before "
+                "this ended.")
+    return None
