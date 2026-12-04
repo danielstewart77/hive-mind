@@ -1474,3 +1474,8 @@ async def test_a_silent_sub_agent_is_handed_how_long_until_it_reads_quiet_and_st
     node = _by_id(tree, child["id"])
     assert (node["silent_for"], node["quiet_in"], node["stalled_in"]) == (
         20, 10, 100)
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

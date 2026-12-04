@@ -22,3 +22,8 @@ def test_the_back_to_backlog_nav_does_not_use_the_bare_fixed_nav_style(tmp_path,
     html = client.get(f"/kanban/item/{epic['id']}").text
     assert "<nav><a" not in html
     assert '<nav class="item-back-nav">' in html
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

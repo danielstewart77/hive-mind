@@ -42,3 +42,8 @@ def test_the_save_button_is_the_first_control_rendered_in_the_form(tmp_path, mon
     save_index = html.index('type="submit"', form_start)
     title_field_index = html.index('name="title"', form_start)
     assert save_index < title_field_index
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

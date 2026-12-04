@@ -2,6 +2,7 @@
 
     python -m hive_data.migrate check --dsn D    # exit 0, or 2 with problems
     python -m hive_data.migrate apply --dsn D    # exit 0, 2 refused, 1 failed
+    ... --board-owner NAME   # whose board today's rows become (step 24)
 
 `--dsn` defaults to `HIVE_DATABASE_URL`. Both print one JSON object on
 stdout and, when something is wrong, one line per problem on stderr.
@@ -87,6 +88,16 @@ _LOCK = "hive_data.migrate"
 #: trusted, which needs CREATE on the database instead.
 EXTENSIONS: dict[str, bool] = {"vector": False, "unaccent": True}
 _MEMORY_VERSION = 2
+
+#: The step that gives every existing board row a person, and the setting it
+#: reads the person's name from. The name is never chosen by the step.
+_BOARD_OWNER_STEP = "board_per_person"
+_BOARD_OWNER_SETTING = "hive.board_owner"
+BOARD_OWNER_VAR = "HIVE_BOARD_OWNER"
+
+
+class _DryRun(Exception):
+    """Raised to end a rehearsal inside its transaction, so it rolls back."""
 
 
 @dataclass(frozen=True)
@@ -543,10 +554,50 @@ async def _extension_problems(connection, privileges) -> list[str]:
     return out
 
 
+async def _rehearse(connection, step: Step, board_owner: str | None
+                    ) -> tuple[list[str], list[str]]:
+    """Run one step in a transaction that is always rolled back.
+
+    Returns what the step said (its notices) and why it would refuse (the
+    problems). Used for the step that gives the board's rows an owner, so that
+    whoever runs `check` or `apply` is told whose board the rows are about to
+    become before anything is written. A hive that has no board yet has
+    nothing to rehearse.
+    """
+    present = await connection.fetchval(
+        "SELECT to_regclass('board.work_items') IS NOT NULL "
+        "AND to_regclass('core.users') IS NOT NULL")
+    if not present:
+        return [], []
+    notices: list[str] = []
+
+    def listen(_connection, message) -> None:
+        notices.append(str(getattr(message, "message", message)))
+
+    connection.add_log_listener(listen)
+    try:
+        try:
+            async with connection.transaction():
+                await connection.execute(
+                    "SELECT set_config($1, $2, false)",
+                    _BOARD_OWNER_SETTING, board_owner or "")
+                await connection.execute(step.sql)
+                raise _DryRun
+        except _DryRun:
+            pass
+    except asyncpg.PostgresError as error:
+        return [], [f"step {step.version} ({step.name}) would refuse: "
+                    f"{getattr(error, 'message', None) or error}"]
+    finally:
+        connection.remove_log_listener(listen)
+    return notices, []
+
+
 def _report(plan: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": not plan["problems"],
         "problems": plan["problems"],
+        "notices": plan.get("notices", []),
         "recorded": plan["recorded"],
         "adopt": [s.version for s in plan["adopt"]],
         "pending": [{"version": s.version, "name": s.name}
@@ -554,37 +605,65 @@ def _report(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def check(dsn: str, *, chosen: list[Step] | None = None
-                ) -> dict[str, Any]:
+async def _board_owner_preview(connection, plan: dict[str, Any],
+                               board_owner: str | None) -> None:
+    for step in plan["run"]:
+        if step.name == _BOARD_OWNER_STEP:
+            notices, problems = await _rehearse(connection, step, board_owner)
+            plan["notices"] = notices
+            plan["problems"] = [*plan["problems"], *problems]
+
+
+async def check(dsn: str, *, chosen: list[Step] | None = None,
+                board_owner: str | None = None) -> dict[str, Any]:
     """Whether `apply` can bring this database to the schema. Writes nothing.
 
     `{"ok", "problems": [str], "recorded": [int], "adopt": [int],
-    "pending": [{"version", "name"}]}`.
+    "pending": [{"version", "name"}], "notices": [str]}`. `notices` says
+    whose board the board's existing rows would become, when that step is
+    pending; it is a refusal in `problems` when the step could not say.
     """
+    if board_owner is None:
+        board_owner = os.environ.get(BOARD_OWNER_VAR) or None
     connection = await asyncpg.connect(dsn)
     try:
         async with connection.transaction(readonly=True):
-            return _report(await _plan(connection, chosen or steps()))
+            plan = await _plan(connection, chosen or steps())
+        if not plan["problems"]:
+            await _board_owner_preview(connection, plan, board_owner)
+        return _report(plan)
     finally:
         await connection.close()
 
 
-async def apply(dsn: str, *, chosen: list[Step] | None = None
-                ) -> dict[str, Any]:
+async def apply(dsn: str, *, chosen: list[Step] | None = None,
+                board_owner: str | None = None) -> dict[str, Any]:
     """Bring the database to every step; refuse before writing if it cannot.
 
     Returns `{"ok": True, "adopted": [int], "applied": [int],
-    "version": int}`. Raises `MigrationRefused` (nothing written) or
+    "version": int, "notices": [str]}`; `notices` names whose board the
+    existing board rows were given to and how many. Raises `MigrationRefused` (nothing written) or
     `MigrationFailed` (that step left nothing; earlier ones stay recorded).
     """
     chosen = chosen or steps()
+    if board_owner is None:
+        board_owner = os.environ.get(BOARD_OWNER_VAR) or None
     connection = await asyncpg.connect(dsn)
+    notices: list[str] = []
+    connection.add_log_listener(
+        lambda _c, message: notices.append(str(message.message)))
     try:
         await connection.execute(
             "SELECT pg_advisory_lock(hashtextextended($1, 0))", _LOCK)
         plan = await _plan(connection, chosen)
+        if not plan["problems"]:
+            await _board_owner_preview(connection, plan, board_owner)
         if plan["problems"]:
             raise MigrationRefused(plan["problems"])
+        notices.clear()  # the rehearsal's own; the real run says it again
+        await connection.execute(
+            "SELECT set_config($1, $2, false)",
+            _BOARD_OWNER_SETTING, board_owner or "")
         adopted: list[int] = []
         applied: list[int] = []
         if plan["adopt"] or plan["run"]:
@@ -610,7 +689,8 @@ async def apply(dsn: str, *, chosen: list[Step] | None = None
             applied.append(step.version)
         version = await connection.fetchval(f"SELECT max(version) FROM {RECORD}")
         return {"ok": True, "adopted": adopted, "applied": applied,
-                "version": version}
+                "version": version,
+                "notices": [n for n in notices if n.startswith("step ")]}
     finally:
         await connection.close()
 
@@ -628,6 +708,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check", "apply"))
     parser.add_argument("--dsn", default=os.environ.get("HIVE_DATABASE_URL"),
                         help="defaults to HIVE_DATABASE_URL")
+    parser.add_argument(
+        "--board-owner", default=os.environ.get(BOARD_OWNER_VAR),
+        help="the username whose board the board's existing rows become; "
+             "needed when the hive has more than one administrator "
+             "(defaults to HIVE_BOARD_OWNER)")
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("--dsn is required when HIVE_DATABASE_URL is unset")
@@ -639,11 +724,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "check":
-            out = asyncio.run(check(args.dsn))
-            emit(out, out["problems"])
+            out = asyncio.run(check(args.dsn, board_owner=args.board_owner))
+            emit(out, [*out["notices"], *out["problems"]])
             return 0 if out["ok"] else 2
-        out = asyncio.run(apply(args.dsn))
-        emit(out, [])
+        out = asyncio.run(apply(args.dsn, board_owner=args.board_owner))
+        emit(out, out["notices"])
         return 0
     except MigrationRefused as refused:
         emit({"ok": False, "problems": refused.problems}, refused.problems)

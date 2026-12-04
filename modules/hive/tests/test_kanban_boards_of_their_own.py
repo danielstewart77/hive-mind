@@ -114,3 +114,29 @@ def test_an_administrator_opens_another_persons_item_and_its_relations_by_id_and
     # And the other way round is refused: a non-administrator never opens his.
     mine = daniel.post("/api/kanban/epics", json={"title": "Daniel's"}).json()
     assert sloan.get(f"/kanban/item/{mine['id']}").status_code == 404
+
+
+def test_a_request_naming_another_persons_item_as_parent_is_refused_like_every_other_route(two_people):
+    daniel, sloan = two_people
+    daniels = daniel.post("/api/kanban/epics", json={"title": "Daniel's epic"}).json()
+    mine = sloan.post("/api/kanban/epics", json={"title": "Sloan's epic"}).json()
+    story = sloan.post("/api/kanban/stories",
+                       json={"title": "Sloan's story", "epic_id": mine["id"]}).json()
+
+    refused = sloan.patch(f"/api/kanban/stories/{story['id']}",
+                          json={"parent": daniels["id"]})
+
+    assert refused.status_code == 404, refused.text
+    assert sloan.get(f"/api/kanban/relations/{story['id']}").json()["parent"]["id"] == mine["id"]
+    assert _titles(daniel) == ["Daniel's epic"]
+
+
+def test_a_mind_with_no_owner_is_refused_the_board_and_told_why(monkeypatch):
+    monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
+    _a_mind_of("", "orphan-mind", "orphan-key")
+    mind = TestClient(main_mod.app)
+
+    refused = mind.get("/api/kanban/data", headers={"Authorization": "Bearer orphan-key"})
+
+    assert refused.status_code == 403, refused.text
+    assert "no owner" in refused.text

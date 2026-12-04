@@ -43,3 +43,8 @@ def test_a_save_to_the_kind_the_page_renders_succeeds(tmp_path, monkeypatch):
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     assert client.patch(f"/api/kanban/epics/{epic['id']}", json={"description": "saved"}).status_code == 200
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

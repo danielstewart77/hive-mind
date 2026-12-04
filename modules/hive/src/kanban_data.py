@@ -868,6 +868,18 @@ async def _update(kind: str, record_id: str,
             if field in changes:
                 assignments[field] = _no_nul(field, str(changes[field]))
 
+        if "parent" in changes and changes["parent"] != "none":
+            # `parent` only ever meant "none" (detach). Any other value was
+            # read and dropped, and the request answered as if it had moved
+            # something. A parent that is not on this person's board is not
+            # found, like every other id from somebody else's board; one that
+            # is, is told to use `parent_id`, which does move things.
+            named = changes["parent"]
+            if isinstance(named, str) and not await _exists(named):
+                raise KeyError(f"Item not found: {named}")
+            raise ValueError(
+                "`parent` only accepts \"none\", to detach. To put an item "
+                "under another, send `parent_id`.")
         if (kind in ("feature", "story", "task")
                 and changes.get("parent") == "none"):
             await store.place(record_id, None, await store.next_position())

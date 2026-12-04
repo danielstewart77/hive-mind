@@ -293,3 +293,8 @@ def test_a_type_change_that_keeps_an_item_in_its_list_keeps_its_place():
 
     numbers = run(kanban_data.backlog_numbers())
     assert [numbers[s["id"]] for s in stories] == ["1.1.1", "1.1.2", "1.1.3"]
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("order")

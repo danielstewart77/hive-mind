@@ -136,3 +136,8 @@ async def test_a_standalone_task_carries_a_file_and_it_comes_back_with_it():
     assert [a["id"] for a in opened["attachments"]] == [kept["id"]]
     got = await kanban_data.get_attachment(task["id"], kept["id"])
     assert got["content"] == A_SCREENSHOT
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

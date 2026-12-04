@@ -84,3 +84,8 @@ def test_moving_reordering_reparenting_and_retyping_never_change_an_items_number
     unchanged(run(kanban_data.change_type(story["id"], "feature", parent_id=epic["id"])))
     unchanged(run(kanban_data.change_type(story["id"], "bug", parent_id=other["id"])))
     unchanged(run(kanban_data.change_type(task["id"], "story", parent_id=feature["id"])))
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

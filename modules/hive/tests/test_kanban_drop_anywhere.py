@@ -36,3 +36,8 @@ def test_a_story_dropped_onto_a_story_is_accepted(tmp_path, monkeypatch):
     response = client.patch(f"/api/kanban/stories/{second['id']}", json={"parent_id": first["id"]})
     assert response.status_code == 200
     assert (run(store.item_relations(second["id"])))["parent"]["id"] == first["id"]
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")
