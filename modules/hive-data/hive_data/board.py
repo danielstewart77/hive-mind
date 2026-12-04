@@ -252,18 +252,6 @@ async def first_position(*, unit: Unit | None = None) -> int:
     return int(row["first"])
 
 
-async def owners_of(item_ids: Iterable[str], *,
-                    unit: Unit | None = None) -> dict[str, str | None]:
-    """Whose board each named item is on; an id with no row is left out."""
-    ids = [i for i in dict.fromkeys(item_ids) if i]
-    if not ids:
-        return {}
-    rows = await _fetch(
-        unit, f'SELECT "id", "owner" FROM {qualified(ITEMS)} '
-        'WHERE "id" = ANY($1::text[])', ids)
-    return {row["id"]: row["owner"] for row in rows}
-
-
 # ------------------------------------------------------ the derived numbering
 
 #: The parent a row is numbered under, which is not always the parent it

@@ -614,6 +614,30 @@ async def _board_owner_preview(connection, plan: dict[str, Any],
             plan["problems"] = [*plan["problems"], *problems]
 
 
+async def _say_ownerless_rows(connection, plan: dict[str, Any]) -> None:
+    """Once the step has run, name any board row that has no owner.
+
+    An older release still running during a rollout writes rows without one,
+    and such a row is on nobody's board. The step has already run and will not
+    run again, so this is the only place anyone is told.
+    """
+    if any(step.name == _BOARD_OWNER_STEP for step in plan["run"]):
+        return
+    has_column = await connection.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'board' AND table_name = 'work_items' "
+        "AND column_name = 'owner')")
+    if not has_column:
+        return
+    count = await connection.fetchval(
+        "SELECT count(*) FROM board.work_items WHERE owner IS NULL")
+    if count:
+        plan["notices"] = [*plan.get("notices", []), (
+            f"{count} board rows have no owner, so they are on nobody's board "
+            "and nobody can see them. An older release wrote them; they need "
+            "an owner given by hand.")]
+
+
 async def check(dsn: str, *, chosen: list[Step] | None = None,
                 board_owner: str | None = None) -> dict[str, Any]:
     """Whether `apply` can bring this database to the schema. Writes nothing.
@@ -631,6 +655,7 @@ async def check(dsn: str, *, chosen: list[Step] | None = None,
             plan = await _plan(connection, chosen or steps())
         if not plan["problems"]:
             await _board_owner_preview(connection, plan, board_owner)
+            await _say_ownerless_rows(connection, plan)
         return _report(plan)
     finally:
         await connection.close()

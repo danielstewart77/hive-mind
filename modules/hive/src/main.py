@@ -961,6 +961,20 @@ async def _board_owner_of_mind(name: str) -> str:
     return owner
 
 
+def _act_on_board_of(user: dict, administrator: bool) -> None:
+    """Name whose board the request is on, or refuse in words a person can
+    read when the signed-in account has no name to put a board under."""
+    try:
+        kanban_data.act_as(str(user.get("username") or ""),
+                           administrator=administrator)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=("This sign-in has no username, so it has no board. "
+                    "Ask an administrator to give the account a name."),
+        ) from exc
+
+
 async def board_person(request: Request) -> dict:
     """Whose board this request is on, named before any board work runs.
 
@@ -980,8 +994,7 @@ async def board_person(request: Request) -> dict:
         kanban_data.act_as(owner, administrator=False)
         return {"username": name, "via": "bearer", "board_owner": owner}
     user = await require_auth(request)
-    username = auth.normalize_username(str(user.get("username") or ""))
-    kanban_data.act_as(username, administrator=bool(user.get("is_admin")))
+    _act_on_board_of(user, bool(user.get("is_admin")))
     return user
 
 
@@ -998,8 +1011,7 @@ async def kanban_item_page(request: Request, record_id: str):
     user = await get_current_user_from_request(request)
     if not user:
         return _login_redirect_for(request)
-    kanban_data.act_as(str(user.get("username") or ""),
-                       administrator=bool(user.get("is_admin")))
+    _act_on_board_of(user, bool(user.get("is_admin")))
     try:
         record = await kanban_data.find_item(record_id)
     except KeyError as exc:
@@ -2969,7 +2981,7 @@ async def api_chief_of_staff(
     ago than that is left out of the answer (feature 6.11).
     """
     # The board it reads is the board of the administrator looking at it.
-    kanban_data.act_as(str(user.get("username") or ""), administrator=True)
+    _act_on_board_of(user, True)
     # Each mind's own turn, as the gateway sees it: the one thing on this
     # page the database cannot say. A gateway that does not answer, or an
     # older one without the route, leaves every card read as it was before.
