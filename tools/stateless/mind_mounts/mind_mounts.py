@@ -123,8 +123,10 @@ PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
 #: the checkout writable, and carry the immutable flag on the host (without it,
 #: deleting or replacing the file on the host silently removes the mount inside a
 #: running container). Only root sets the flag; nothing here does.
+#: Taken from PROTECTED_IN_CHECKOUT, so it cannot drift from it: every plain name
+#: there that starts `compose.`, and the one override the stack file's pattern covers.
 TOP_COMPOSE_NAMES: tuple[str, ...] = (
-    "compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml",
+    *(p for p, _ in PROTECTED_IN_CHECKOUT if p.startswith("compose.") and "*" not in p),
     "docker-compose.override.yml",
 )
 PROTECTED_IN_DEV: tuple[tuple[str, str], ...] = (
@@ -833,6 +835,10 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 gaps = top_names_in_mind(root, entries, str(container), live)
                 if gaps is None:
                     not_running.append(name)
+                    add(findings, "mount", str(container),
+                        f"was not judged: no running container named {container} was found, so "
+                        "its mounts could not be read; start it, or if its container has another "
+                        "name this check cannot find it; it is not called clean")
                 for gap in gaps or []:
                     add(findings, "mount", gap["name"],
                         f"has no read-only mount at {gap['seen']} in the running container: "
@@ -1253,6 +1259,16 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
             for c in changes:
                 if c["file"] == str(path) and c["added"]:
                     c["written"] = True
+    # A name that is not there is not mounted (Docker would make it, root-owned), so
+    # nothing was laid for it: say so, and do not end clean. (The override beside a
+    # stack file is made above, or named by `check`, so it is not repeated here.)
+    missing = [n for n in TOP_COMPOSE_NAMES if not os.path.lexists(root / n)
+               and not (n == "docker-compose.override.yml" and (root / "docker-compose.yml").is_file())]
+    for n in missing:
+        changes.append({"mind": "host", "file": str(root / n), "added": [], "written": False,
+                        "problems": [{"entry": n, "problem":
+                                      f"{root / n} is missing, so nothing was laid for it: root makes "
+                                      "the file and sets the immutable flag by hand, then run protect again"}]})
     return {"ok": not any(c["problems"] for c in changes), "changes": changes,
             "override_file_made": made_override}
 

@@ -297,12 +297,15 @@ def _operator_things(root: Path) -> None:
                    ".git", "minds/skippy"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     (root / "docker-compose.yml").write_text("services: {}\n")
+    for name in TOP_FOUR:
+        (root / name).write_text("")
     (root / ".git" / "config").write_text("[core]\n")
     (root.parent / "hive-edge-minds").mkdir(exist_ok=True)
     (root / "minds" / "skippy" / "runtime.yaml").write_text("name: skippy\nmind_id: id-skippy\n")
 
 
-OVER = ("scripts", "installer", "docker-compose.yml", "tools/stateless/mind_mounts", ".git",
+TOP_FOUR = ("compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml")
+OVER = ("scripts", "installer", "docker-compose.yml", *TOP_FOUR, "tools/stateless/mind_mounts", ".git",
         "minds/skippy", "modules/hive-tools", "minds/ada/container")
 
 
@@ -990,15 +993,36 @@ def test_the_live_check_names_the_mind_and_the_name_of_a_dropped_mount_and_a_fil
     assert host == {"compose.override.yaml"}
 
 
-def test_the_live_check_names_a_missing_file_on_the_host_and_does_not_make_or_change_any_of_the_five(
-        tmp_path):
+def test_the_live_check_names_a_missing_file_on_the_host_and_a_mind_it_could_not_find_and_fails(
+        tmp_path, capsys):
     root = _install(tmp_path, minds=("ada",))
     _operator_things(root)
-    path = _fragment(root, "ada", _own(root, "ada"))
+    (root / "compose.yml").unlink()
+    (root / "docker-compose.override.yml").write_text("services: {}\n")
+    path = _fragment(root, "ada", [f"{root}:/usr/src/app:rw", *_own(root, "ada")])
     live = mind_mounts.Live(mountinfo=lambda c: None, flags=lambda p: "----i----")
 
     report = mind_mounts.check(root, [path], None, None, [], {"nobody"}, live=live)
 
     host = {f["entry"] for f in report["findings"] if f["mind"] == "host"}
-    assert host == set(FIVE)
-    assert not any((root / n).exists() for n in FIVE[:4])
+    assert host == {"compose.yml"}
+    lost = [f for f in report["findings"] if f["mind"] == "ada" and f["entry"] == "hive-mind-ada"]
+    assert lost and "no running container" in lost[0]["reasons"][0]
+    assert report["ok"] is False and report["not_running"] == ["ada"]
+
+
+def test_protect_names_a_missing_one_of_the_five_and_exits_1_rather_than_ending_clean(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "compose.override.yaml").unlink()
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    report = json.loads(capsys.readouterr().out)
+
+    assert code == 1
+    problems = [p["entry"] for c in report["changes"] if c["mind"] == "host" for p in c["problems"]]
+    assert problems == ["compose.override.yaml"]
