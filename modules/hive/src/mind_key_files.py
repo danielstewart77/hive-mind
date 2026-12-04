@@ -1,10 +1,10 @@
-"""Where a container mind's one key is kept: a file in a folder of its own.
+"""Store a container mind's Hive credential and optional inference key.
 
 Feature 834, requirement 21. The key used to be a line in the install's shared
 `.env`, copied into the container's creation settings, so replacing it meant
-recreating the container. It is now one file per mind, `<root>/<mind>/key`,
-under a root OUTSIDE the checkout. Each mind's folder is mounted read-only
-into that mind and no other, as `/run/mind-key`, and the mind reads it with a
+recreating the container. Each mind has a key file and can also have a
+separate inference-key file. Both are under a root outside the checkout.
+Each mind's folder is mounted read-only into that mind and no other, as `/run/mind-key`, and the mind reads it with a
 modification-time cache (`core/mind_key.py`, `refresh`) on every request and
 spawn. Replacing the key is then a file write and needs no restart.
 
@@ -33,6 +33,7 @@ from pathlib import Path
 KEY_ROOT = Path(os.environ.get("HIVE_KEY_ROOT", "/mind_keys"))
 #: The file's name in a mind's folder, and where its folder appears in the mind.
 FILE_NAME = "key"
+INFERENCE_FILE_NAME = "inference-key"
 MOUNT = "/run/mind-key"
 
 #: What a key looks like. The same rule `core/mind_key.py` reads by (the mind
@@ -62,15 +63,16 @@ def folder(name: str) -> Path:
     return KEY_ROOT / _checked(name)
 
 
-def path(name: str) -> Path:
-    return folder(name) / FILE_NAME
+def path(name: str, *, inference: bool = False) -> Path:
+    return folder(name) / (INFERENCE_FILE_NAME if inference else FILE_NAME)
 
 
 def names() -> list[str]:
     """Every mind that has a key folder here, by name."""
     try:
         return sorted(p.name for p in KEY_ROOT.iterdir()
-                      if p.is_dir() and _NAME.fullmatch(p.name) and (p / FILE_NAME).is_file())
+                      if p.is_dir() and _NAME.fullmatch(p.name) and
+                      any((p / filename).is_file() for filename in (FILE_NAME, INFERENCE_FILE_NAME)))
     except OSError:
         return []
 
@@ -82,12 +84,12 @@ def exists(name: str) -> bool:
         return False
 
 
-def read(name: str) -> str | None:
+def read(name: str, *, inference: bool = False) -> str | None:
     """The key held for this mind, or None when it has no file.
 
     Raises `KeyFileError` for a file that is there and cannot be read: that is
     not "no key", and the caller must not treat it as one."""
-    target = path(name)
+    target = path(name, inference=inference)
     try:
         text = target.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -147,7 +149,7 @@ def _hand_over(target: Path, owner: tuple[int, int]) -> None:
 
 
 #: A temporary key file the writer leaves only if it was killed mid-write.
-_TEMPORARY = re.compile(r"\.key\.[0-9a-f]{12}\.tmp")
+_TEMPORARY = re.compile(r"\.(?:key|inference-key)\.[0-9a-f]{12}\.tmp")
 
 
 #: A temporary key file younger than this may be another writer's, mid-write.
@@ -178,7 +180,7 @@ def stale_temporaries(directory: Path, *, now: float | None = None) -> int:
     return removed
 
 
-def write(name: str, value: str) -> Path:
+def write(name: str, value: str, *, inference: bool = False) -> Path:
     """Make this the mind's key, atomically. Returns the file's path.
 
     The value must have the shape of a key: a half-written or garbled value is
@@ -203,8 +205,8 @@ def write(name: str, value: str) -> Path:
         os.chmod(directory, 0o750)
     except OSError as exc:
         raise KeyFileError(f"{directory} could not be made ({exc.strerror or exc})") from None
-    temporary = directory / f".{FILE_NAME}.{secrets.token_hex(6)}.tmp"
-    target = directory / FILE_NAME
+    target = path(stem, inference=inference)
+    temporary = directory / f".{target.name}.{secrets.token_hex(6)}.tmp"
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -233,11 +235,12 @@ def remove(name: str) -> bool:
     stem = _checked(name)
     directory = KEY_ROOT / stem
     gone = False
-    try:
-        (directory / FILE_NAME).unlink()
-        gone = True
-    except FileNotFoundError:
-        pass
+    for filename in (FILE_NAME, INFERENCE_FILE_NAME):
+        try:
+            (directory / filename).unlink()
+            gone = True
+        except FileNotFoundError:
+            pass
     stale_temporaries(directory, now=float('inf'))
     try:
         directory.rmdir()

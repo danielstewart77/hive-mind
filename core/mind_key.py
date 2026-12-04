@@ -1,9 +1,9 @@
-"""A mind's one key: the single value it presents to every hive service.
+"""Read a mind's Hive credential and its optional separate inference key.
 
-One value is the mind's inference key at the proxy, its gateway credential, its
-memory-store credential and its tools credential. The services each hold it as
-that mind (the console registers what the person pasted); nothing here invents,
-stores or sends it.
+The Hive credential always identifies the mind to the gateway, memory store
+and tools. Most minds also use it for inference. A mind created with an
+inference key already in use stores it in a sibling inference-key file and
+uses it only with its inference provider.
 
 Where the key comes from, in order:
 
@@ -30,12 +30,10 @@ retirement step removes.
 
 The readers inside a mind were written against the per-service names
 (`COMMS_BEARER_TOKEN`, `LUCENT_BEARER_TOKEN`, `HIVE_TOOLS_TOKEN` and the
-inference-key names the harness binaries read) and every per-mind hook copy in
-a mind's folder still reads those. `apply_environment` sets each of them from
-the one key when it is present, so none of those readers changes and none of
-those copies needs touching. When the one key is absent nothing is set and the
-old per-service values stand: a mind restarted before or after its move keeps
-working. That fallback is the transition; it goes when the old values do.
+inference-key names the harness binaries read) and per-mind hooks still read
+those names. `apply_environment` sets them from the Hive credential, using
+the separate key for inference when present. If there is no Hive credential,
+the older per-service values stand. That fallback is the transition; it goes when the old values do.
 
 Standard library only, so a hook or a skill script may copy `resolve`.
 """
@@ -58,6 +56,7 @@ KEY = "MIND_KEY"
 SHARED_PREFIX = "MIND_KEY_"
 #: Names the file the key is read from, inside the container.
 KEY_FILE = "MIND_KEY_FILE"
+INFERENCE_FILE_NAME = "inference-key"
 #: A mind on a direct or custom provider names its endpoint here, and its
 #: harness reads the key as this provider token.
 PROVIDER_ENDPOINT = "HIVE_PROVIDER_URL"
@@ -162,9 +161,8 @@ def refresh(environ: MutableMapping[str, str] | None = None) -> str:
     With no `MIND_KEY_FILE` this changes nothing. With one, a good key in the
     file is set as `MIND_KEY` and re-applied to every per-service name when it
     differs from what the environment holds, so the next request, spawn or
-    registration presents the new key. The rules for a missing, empty or
-    garbled file are in the module's description.
-    Cost when nothing changed: one `stat`.
+    registration presents the new key. An optional inference key is refreshed
+    independently from the sibling file. Cost when nothing changed: two `stat`.
     """
     target = os.environ if environ is None else environ
     path = str(target.get(KEY_FILE) or "").strip()
@@ -187,9 +185,13 @@ def refresh(environ: MutableMapping[str, str] | None = None) -> str:
                 _log.error("%s and MIND_KEY is not set: this mind has no key", problem)
         elif not problem:
             state.logged = ""
-        if good and key(target) != good:
+        inference_path = os.path.join(os.path.dirname(path), INFERENCE_FILE_NAME)
+        inference = _STATE.setdefault(inference_path, _FileState())
+        _examine(inference_path, inference)
+        if good and (key(target) != good
+                     or (inference.good and target.get("MIND_PROXY_KEY") != inference.good)):
             target[KEY] = good
-            apply_environment(target)
+            apply_environment(target, inference_key=inference.good)
         return key(target)
 
 
@@ -220,12 +222,13 @@ def resolve(environ: Mapping[str, str] | None, *legacy: str) -> str:
     return ""
 
 
-def apply_environment(environ: MutableMapping[str, str] | None = None) -> list[str]:
-    """Set every per-service name from the one key, when there is one.
+def apply_environment(
+    environ: MutableMapping[str, str] | None = None, *, inference_key: str = "",
+) -> list[str]:
+    """Set service credentials from the identity and optional inference key.
 
     Returns the names it set. With no `MIND_KEY` nothing is touched. With one,
-    it wins over whatever an old fragment still carries: a mind has one key,
-    never an old and a new both working.
+    the current credentials override stale values in the environment.
     """
     target = os.environ if environ is None else environ
     one = key(target)
@@ -242,7 +245,7 @@ def apply_environment(environ: MutableMapping[str, str] | None = None) -> list[s
                 and str(target.get("HIVE_PROVIDER_KIND") or "") != "proxy"):
             names.append("ANTHROPIC_API_KEY")
     for name in names:
-        target[name] = one
+        target[name] = one if name in GATEWAY + MEMORY + TOOLS else inference_key or one
     return names
 
 
@@ -259,7 +262,11 @@ def runtime_env(declared: Mapping[str, object] | None,
     block = dict(declared or {})
     if not key(environ):
         return block
-    return {name: value for name, value in block.items() if name not in GENERIC_NAMES}
+    source = os.environ if environ is None else environ
+    credential_names = GENERIC_NAMES
+    if str(source.get(PROVIDER_ENDPOINT) or "").strip():
+        credential_names += (PROVIDER_TOKEN, "ANTHROPIC_API_KEY")
+    return {name: value for name, value in block.items() if name not in credential_names}
 
 
 def proactive_token(environ: Mapping[str, str] | None = None, started_with: str = "") -> str | None:

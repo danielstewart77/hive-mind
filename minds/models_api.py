@@ -27,7 +27,6 @@ reaches the third one, and no central registry knows which key it holds.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +46,7 @@ _TIMEOUT = aiohttp.ClientTimeout(total=6)
 # ANTHROPIC_BASE_URL at all — it carries its provider in CODEX_HOME's
 # config.toml, which is not readable as an environment variable.
 _BASE_URL_VARS = ("INFERENCE_PROXY_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
-_KEY_VARS = ("MIND_KEY", "MIND_PROXY_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY")
+_KEY_VARS = ("MIND_PROXY_KEY", "MIND_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY")
 
 #: One listing, filtered by the proxy to what the named harness can send:
 #: claude gets Anthropic and Ollama, codex gets OpenAI and Ollama, dsh gets
@@ -99,7 +98,7 @@ def _mind_env(path: Path) -> dict[str, str]:
             merged.update({str(k): str(v) for k, v in declared.items()})
     except Exception:
         pass
-    merged.update({k: v for k, v in os.environ.items()})
+    merged.update(mind_key.snapshot())
     return merged
 
 
@@ -119,6 +118,7 @@ async def build_catalog(path: Path, harness: str | None = None) -> list[dict]:
     runtime = load_runtime(path)
     policy = read_policy(runtime)
     percentage = policy["percentage"] if policy["status"] == "ok" else None
+    mind_key.refresh()
     env = _mind_env(path)
     connection = runtime.get("provider_connection") or {}
     direct_rows = None

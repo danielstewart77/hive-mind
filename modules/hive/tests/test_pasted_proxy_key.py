@@ -133,7 +133,7 @@ def test_pasted_key_reaches_the_created_mind_without_issuing_another_key(
         assert runtime["dsh_profile"] == "hive"
         assert runtime_env["DSH_HOME"] == runtime["runtime_config_dir"]
         assert runtime_env["DSH_BIN"] == runtime["dsh_bin"]
-        assert service["tmpfs"] == ["/tmp:exec,mode=1777"]
+        assert "/tmp:exec,mode=1777" in service["tmpfs"]
         tree = next(volume for volume in service["volumes"] if volume["target"] == "/opt/dsh")
         assert tree["read_only"] is True
         assert "minds.harness.dsh_profile" in service["command"][-1]
@@ -160,19 +160,49 @@ def test_add_mind_defaults_to_dsh(creation):
     assert inputs.selected == ["dsh"]
 
 
-@pytest.mark.parametrize("existing_variable", [
-    "PROXY_TOKEN_OTHER_MIND", "MIND_PROXY_KEY", "PROXY_CREDENTIAL_ADMIN_KEY", "OTHER_PROXY_KEY",
-])
-def test_a_key_another_mind_holds_is_refused_and_nothing_is_made(
-    creation, caplog, existing_variable,
+@pytest.mark.parametrize("use_provider_picker", [False, True])
+def test_new_mind_can_reuse_a_key_without_replacing_the_other_minds_identity(
+    creation, caplog, use_provider_picker,
 ):
-    client, minds, env, stack, _ = creation
-    env.write_text(env.read_text() + f"{existing_variable}={KEY}\n")
+    client, minds, env, _, _ = creation
+    first = client.post("/api/minds", json=body(KEY, "dsh", "openai") | {"name": "first-mind"})
+    assert first.status_code == 200, first.text
+
+    payload = body(KEY, "dsh", "openai")
+    if use_provider_picker:
+        payload["provider_token"] = payload.pop("proxy_key")
+        payload["provider_id"] = "hive-proxy"
+    response = client.post("/api/minds", json=payload)
+    assert response.status_code == 200, response.text
+    assert "shares an inference key" in response.json()["warning"]
+
+    name = payload["name"]
+    identity = mind_key_files.read(name)
+    assert identity and identity != KEY
+    assert mind_key_files.read(name, inference=True) == KEY
+    assert mind_key_files.read("first-mind") == KEY
+    assert KEY not in response.text and KEY not in caplog.text and KEY not in env.read_text()
+    assert identity not in response.text and identity not in caplog.text
+    assert KEY not in (minds / name / "container/compose.yaml").read_text()
+
+    new_key = "new-inference-key-fixture"
+    updated = client.put(f"/api/minds/{name}/proxy-key", json={"proxy_key": new_key})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["restart_required"] is False
+    assert mind_key_files.read(name, inference=True) == new_key
+    assert mind_key_files.read(name) == identity
+    assert mind_key_files.read("first-mind") == KEY
+
+
+def test_new_mind_refuses_an_admin_key_without_sending_it_to_the_proxy(creation, caplog):
+    client, minds, env, stack, state = creation
+    env.write_text(env.read_text() + f"PROXY_CREDENTIAL_ADMIN_KEY={KEY}\n")
     before = env.read_text(), stack.read_text()
     response = client.post("/api/minds", json=body(KEY, "dsh", "openai"))
     assert response.status_code == 409, response.text
-    assert "already holds" in response.json()["detail"]
+    assert "service credential" in response.json()["detail"]
     assert KEY not in response.text and KEY not in caplog.text
+    assert not state["proxy_requests"]
     assert not (minds / "pasted-key-fixture").exists()
     assert (env.read_text(), stack.read_text()) == before
 

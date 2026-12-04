@@ -86,15 +86,15 @@ def lucent() -> tuple[str, str]:
 def proxy() -> tuple[str, str]:
     """The inference proxy's root and this mind's key for it: the one key.
 
-    ``INFERENCE_PROXY_URL`` with the mind's one key (``MIND_KEY``, else
-    ``MIND_PROXY_KEY`` as the installer sets it), else the dsh variables naming
+    ``INFERENCE_PROXY_URL`` with the mind's inference key (``MIND_PROXY_KEY``, else
+    ``MIND_KEY`` as the installer sets it), else the dsh variables naming
     the same proxy and key.
     """
     url = os.environ.get("INFERENCE_PROXY_URL") or os.environ.get("DSH_PROXY_BASE_URL") or ""
     url = url.strip().rstrip("/")
     if url.endswith("/v1"):
         url = url[: -len("/v1")]
-    key = (os.environ.get("MIND_KEY") or os.environ.get("MIND_PROXY_KEY")
+    key = (os.environ.get("MIND_PROXY_KEY") or os.environ.get("MIND_KEY")
            or os.environ.get("DSH_API_KEY") or "")
     return url, key.strip()
 
