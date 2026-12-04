@@ -2502,6 +2502,14 @@ async def _proactive_poll_source() -> None:
 _ANNOUNCE_ATTEMPTS = 3
 
 
+def _without_keys_or_chats(text: str, chat_id: int) -> str:
+    """Telegram's words with the chat's number and anything shaped like a bot
+    key taken out, so neither reaches a log or the hive site."""
+    import re as _re
+    text = _re.sub(r"(?i)(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}", "[removed]", text)
+    return _re.sub(r"-?\d{6,}", "[removed]", text.replace(str(chat_id), "[removed]"))
+
+
 async def _announce(bot, chat_id: int, text: str) -> tuple[bool, str]:
     """Say one approval notice in one chat, and report whether Telegram took it.
 
@@ -2517,7 +2525,7 @@ async def _announce(bot, chat_id: int, text: str) -> tuple[bool, str]:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            last = f"Telegram refused it: {exc}"
+            last = "Telegram refused it: " + _without_keys_or_chats(str(exc), chat_id)
             if _is_permanent_destination_error(exc):
                 break
             if attempt + 1 < _ANNOUNCE_ATTEMPTS:
@@ -2589,8 +2597,7 @@ async def _announcement_poll_source(app) -> None:
                     log_event(
                         log, "surface.announcement.undelivered",
                         level=logging.WARNING, surface="telegram",
-                        client_ref=chat_id or 0, request_id=request_id,
-                        error=detail,
+                        request_id=request_id, error=detail,
                     )
                 await _report_announcement(request_id, ok, detail, mind_id)
         except asyncio.CancelledError:

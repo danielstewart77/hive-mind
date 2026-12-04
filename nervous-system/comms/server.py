@@ -1475,6 +1475,34 @@ async def get_mind_wake_state(request: Request, mind_id: str, since: float | Non
     return await session_mgr.mind_idle_state(mind_id, since=since)
 
 
+_BOT_KEY = re.compile(r"(?i)(bot)?\d{6,}:[A-Za-z0-9_-]{20,}")
+_CHAT_NUMBER = re.compile(r"-?\d{6,}")
+
+
+def _announcement_words(detail: str | None) -> str:
+    """Telegram's own words for a failed notice, with anything that is a bot
+    key or a chat number taken out, and cut to a length a page can show."""
+    text = _BOT_KEY.sub("[removed]", str(detail or ""))
+    text = _CHAT_NUMBER.sub("[removed]", text)
+    return " ".join(text.split())[:500]
+
+
+async def _settle_failed_announcement(request_id: str, mind_name: str,
+                                      detail: str) -> bool:
+    """Record a failed notice and, only if this settled it, put one error on
+    the Hive Errors page. A notice settles once, so a repeat report, or a
+    request that asks again, adds nothing. Returns whether it settled."""
+    words = _announcement_words(detail)
+    changed = await tools_ops.settle_announcement(
+        request_id, False, words or None, caller_mind=mind_name)
+    settled = int(changed["rows"]) == 1
+    if settled:
+        log.error("%s asked for approval, and its owner was not told on chat. "
+                  "%s", mind_name,
+                  words or "No reason was given by the chat bot.")
+    return settled
+
+
 @app.get("/minds/{mind_id}/announcements")
 async def get_mind_announcements(request: Request, mind_id: str):
     """The approval notices waiting to be said on this mind's own bot.
@@ -1507,19 +1535,16 @@ async def get_mind_announcements(request: Request, mind_id: str):
         reason = (f"the gateway could not look up the chat to announce to "
                   f"({type(exc).__name__}).")
         for item in waiting:
-            await tools_ops.settle_announcement(
-                item["id"], False, reason, caller_mind=str(row["name"]))
-        log.exception("approval notices for %s could not be routed",
-                      row["name"])
+            await _settle_failed_announcement(
+                item["id"], str(row["name"]), reason)
+        log.warning("approval notices for %s could not be routed",
+                    row["name"], exc_info=True)
         raise HTTPException(500, reason)
     out = []
     for item in waiting:
         if not where["chat_ref"]:
-            await tools_ops.settle_announcement(
-                item["id"], False, where["reason"],
-                caller_mind=str(row["name"]))
-            log.warning("approval notice %s for %s was not delivered: %s",
-                        item["id"], row["name"], where["reason"])
+            await _settle_failed_announcement(
+                item["id"], str(row["name"]), where["reason"])
             continue
         out.append({"request_id": item["id"], "chat_id": where["chat_ref"],
                     "text": item["announce_text"]})
@@ -1536,20 +1561,20 @@ async def post_mind_announcement_result(
     request: Request, mind_id: str, request_id: str, body: AnnouncementResult,
 ):
     """The mind's bot says whether Telegram took a notice. A failure is
-    recorded with its reason on the request, where the approvals page and the
-    mind that asked read it."""
+    recorded with its reason on the request, where the mind that asked reads
+    it, and put once on the Hive Errors page."""
     keys = await _own_mind_keys_or_refuse(request)
     row = await core.get_mind_by_id_or_name(mind_id)
     if not row or (keys is not None
                    and not user_access.mind_is_named_in(keys, row["mind_id"])):
         raise HTTPException(404, "No such mind")
-    changed = await tools_ops.settle_announcement(
-        request_id, body.delivered, (body.detail or "")[:500] or None,
-        caller_mind=str(row["name"]))
-    if not body.delivered:
-        log.warning("approval notice %s for %s was not delivered: %s",
-                    request_id, row["name"], body.detail)
-    return {"settled": int(changed["rows"]) == 1}
+    if body.delivered:
+        changed = await tools_ops.settle_announcement(
+            request_id, True, None, caller_mind=str(row["name"]))
+        return {"settled": int(changed["rows"]) == 1}
+    settled = await _settle_failed_announcement(
+        request_id, str(row["name"]), body.detail or "")
+    return {"settled": settled}
 
 
 @app.get("/sessions/{session_id}/answer")
