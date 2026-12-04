@@ -155,3 +155,30 @@ def revoke(mind_id: str) -> None:
     root = _root()
     if root is not None:
         (root / "authorized" / (_id(mind_id) + ".pub")).unlink(missing_ok=True)
+
+
+def withdraw_unheld(keep) -> list[str]:
+    """Remove every public record no current Operator owns; say which went.
+
+    Taking the role away removes a record as it happens. Removing the Mind
+    itself is done at the gateway, which cannot reach this store, so a record
+    can outlive its Mind. sshd accepts whatever is in authorized/, so what is
+    kept is named and everything else goes.
+    """
+    root = _root()
+    if root is None:
+        return []
+    held = set()
+    for mind_id in keep:
+        try:
+            held.add(_id(mind_id))
+        except ValueError:
+            # Not an id a record could have been written under.
+            continue
+    gone = []
+    for record in sorted((root / "authorized").glob("*.pub")):
+        if record.stem in held:
+            continue
+        record.unlink(missing_ok=True)
+        gone.append(record.stem)
+    return gone

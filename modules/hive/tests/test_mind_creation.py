@@ -492,6 +492,40 @@ def test_revoking_operator_blocks_new_host_logins_before_container_recreation(
     assert not auth_record.exists()
 
 
+def _operator_with_a_host_login(client, operator_host_store, *, registered):
+    from hive_data import core
+
+    operator = _seed_operator_role()
+    response = _create(client, role_ids=[operator])
+    assert response.status_code == 200, response.text
+    mind_id = response.json()["mind_id"]
+    if registered:
+        testing.run(core.upsert_mind(
+            mind_id=mind_id, name="atlas", gateway_url="http://x:1", model="m",
+            harness="claude_cli", registered_at=1.0, last_seen=1.0))
+    record = operator_host_store / "authorized" / (mind_id + ".pub")
+    assert record.exists()
+    return mind_id, record
+
+
+def test_a_removed_operator_mind_loses_its_host_login(client, operator_host_store):
+    mind_id, record = _operator_with_a_host_login(client, operator_host_store, registered=False)
+
+    gone = testing.run(main_mod.withdraw_unheld_operator_logins())
+
+    assert gone == [mind_id]
+    assert not record.exists()
+
+
+def test_a_registered_operator_mind_keeps_its_host_login(client, operator_host_store):
+    _, record = _operator_with_a_host_login(client, operator_host_store, registered=True)
+
+    gone = testing.run(main_mod.withdraw_unheld_operator_logins())
+
+    assert gone == []
+    assert record.exists()
+
+
 def test_a_mind_owner_without_admin_cannot_grant_host_operator(
     client, operator_host_store, monkeypatch,
 ):

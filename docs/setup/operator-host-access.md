@@ -85,3 +85,9 @@ It does not terminate SSH sessions that are already open or undo commands
 previously run as a host administrator. If host access has to be disabled
 independently of Hive, disable logins for the dedicated account on the host and
 terminate its sessions; changing a Hive inference key is not host revocation.
+
+Removing a Mind without first taking Operator away also ends its host login.
+The console checks once a minute, and when it starts, that every authorized
+key belongs to a registered Mind that holds Operator, and removes any that
+does not. Each removal is written to the console's log as
+`operator_host.login_withdrawn`.

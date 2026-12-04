@@ -165,6 +165,11 @@ async def lifespan(app: FastAPI):
                   component="hive-control-plane", error=str(exc))
     global _canvas_elements
     _canvas_elements = _load_canvas_state()
+    # Needs nobody's key, unlike the work left waiting above: it only takes
+    # away a host login whose Mind is gone. Nothing runs where host access
+    # was never set up.
+    operator_logins = (asyncio.create_task(_keep_operator_logins_held())
+                       if operator_host.configured() else None)
     log_event(log, "service.started", component="hive-control-plane")
     # A submission stored and not yet sent when this process stopped stays
     # stored and shows as waiting; the next click of the person who saved it
@@ -172,6 +177,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if operator_logins is not None:
+            operator_logins.cancel()
+            await asyncio.gather(operator_logins, return_exceptions=True)
         await mind_rename.stop()
         log_event(log, "service.stopped", component="hive-control-plane")
         # Before the store closes: what it had not taken back stays recorded
@@ -185,6 +193,43 @@ async def lifespan(app: FastAPI):
         # reported as saved is never delivered by any path.
         await _settle_design_deliveries()
         await store.close()
+
+
+#: How often the Operator host logins are checked against who holds the role.
+OPERATOR_LOGIN_CHECK_SECONDS = 60.0
+
+
+async def withdraw_unheld_operator_logins() -> list[str]:
+    """Take away every host login whose Mind is gone or is no Operator now.
+
+    A Mind is removed at the gateway, which has no way to reach the key
+    store, and its role holding is not removed with it. So a login stays
+    only for a Mind that both holds Operator and is still registered. Read
+    under the role-change lock, so a grant being saved is seen whole. A read
+    that fails raises before anything is removed.
+    """
+    if not operator_host.configured():
+        return []
+    async with operator_host.serialize_role_changes():
+        role = await store.role_by_slug(operator_attachment.OPERATOR_ROLE_SLUG)
+        holders = set(await store.role_holders(role["id"])) if role else set()
+        registered = {str(row.get("mind_id")) for row in await core.list_minds()}
+        gone = await asyncio.to_thread(operator_host.withdraw_unheld, holders & registered)
+    for mind_id in gone:
+        log_event(log, "operator_host.login_withdrawn", level=logging.WARNING,
+                  component="hive-control-plane", mind_id=mind_id,
+                  detail="no registered Mind holding Operator owns this host login")
+    return gone
+
+
+async def _keep_operator_logins_held() -> None:
+    while True:
+        try:
+            await withdraw_unheld_operator_logins()
+        except Exception as exc:  # noqa: BLE001 - reported; the next pass tries again
+            log_event(log, "operator_host.login_check_failed", level=logging.ERROR,
+                      component="hive-control-plane", error=str(exc) or type(exc).__name__)
+        await asyncio.sleep(OPERATOR_LOGIN_CHECK_SECONDS)
 
 
 #: How long shutdown waits for a design delivery to put its notice back. The
