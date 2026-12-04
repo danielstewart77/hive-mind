@@ -23,7 +23,10 @@
                 <div class="field is-full"><label for="mind-proxy-key">Mind’s key</label><input id="mind-proxy-key" name="proxy_key" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096" required><small>You can reuse an inference key. Minds sharing a key also share its billing and can all lose inference if it is revoked. If another Mind uses this key to sign in to Hive, anyone with the key can also act as that Mind. An inference provider receives the key you paste here.</small></div>
                 <div class="field is-full"><label>Roles</label><div id="mind-roles"></div><small>Optional. A Mind created from roles is under role management from its first turn: it holds general and these, and may use what they grant together. A role may suggest a model tier, shown above the model box; it fills in nothing and the choice of model stays yours.</small></div>
                 <div id="mind-error" class="error-state" hidden></div>
-                <div class="form-actions"><button class="button button-primary" type="submit" id="mind-submit"><i data-lucide="wand-sparkles"></i><span>Scaffold Mind</span></button><small id="mind-progress" role="status" hidden>Writing its folder, issuing its keys, listing it in the stack, registering it, then building and starting its container. The first build can take several minutes; leave this page open.</small></div>
+                <div id="mind-progress" role="status" hidden>
+                    <p class="notice"><span>Creating the Mind. Open <a href="/approvals" target="_blank" rel="noopener">Approvals (opens in a new tab)</a> now and approve the container start when it appears. Refresh Approvals if the request is not there yet, and keep this page open.</span></p>
+                </div>
+                <div class="form-actions"><button class="button button-primary" type="submit" id="mind-submit"><i data-lucide="wand-sparkles"></i><span>Scaffold Mind</span></button></div>
             </form>
         </section>
         <aside class="overview-stack">
@@ -57,7 +60,7 @@ window.addEventListener("DOMContentLoaded", function () {
         if (data.started) box.innerHTML = '<div><p class="command-label">Its container is started</p></div>';
         else if (data.start_operation) box.innerHTML = '<div class="notice"><span>Its container is not started yet: the start is waiting on your approval on the Approvals page.' + (data.start_error ? " " + h.escapeHtml(data.start_error) : "") + '</span></div>';
         else box.innerHTML = '<div class="error-state">Its container did not start: ' + h.escapeHtml(data.start_error || "no reason was given") + '</div>';
-        again.hidden = !!data.started;
+        again.hidden = Boolean(data.started || data.start_operation);
         document.getElementById("mind-next-step").textContent = data.next_step || "";
     }
 

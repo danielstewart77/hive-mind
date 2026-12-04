@@ -308,6 +308,7 @@ a { color: inherit; }
 .choice-copy strong { font-size: 13px; }
 .choice-copy small { color: var(--console-faint); font-size: 11px; }
 .form-actions { display: flex; justify-content: flex-end; gap: 9px; padding-top: 2px; }
+#mind-start-again[hidden] { display: none; }
 
 .tool-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .tool-card { min-height: 166px; padding: 16px; }
