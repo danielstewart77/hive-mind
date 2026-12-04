@@ -473,7 +473,12 @@ async def item_relations(record_id: str) -> dict[str, Any]:
     below is a slice of the same rows, so they cannot disagree about what is
     on the board.
     """
-    rows = await _rows()
+    opened = await _openable(record_id)
+    if opened is None:
+        raise KeyError(f"Item not found: {record_id}")
+    # The board the item is on: the acting person's own, or, for an
+    # administrator opening somebody else's item, that person's.
+    rows = await store.work_items(_owner_key(opened["owner"]))
     by_id = {row["id"]: row for row in rows}
     row = by_id.get(record_id)
     if row is None:

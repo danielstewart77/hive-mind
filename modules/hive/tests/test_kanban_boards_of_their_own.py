@@ -98,3 +98,19 @@ def test_a_mind_writing_with_its_own_key_writes_to_its_owners_board_and_is_refus
     assert mind.patch(f"/api/kanban/epics/{daniels_epic['id']}",
                       json={"title": "taken"}, headers=sloans).status_code == 404
     assert _titles(daniel) == ["Daniel's epic"]
+
+
+def test_an_administrator_opens_another_persons_item_and_its_relations_by_id_and_it_is_not_in_their_lists(two_people):
+    daniel, sloan = two_people
+    epic = sloan.post("/api/kanban/epics", json={"title": "Sloan's epic"}).json()
+    story = sloan.post("/api/kanban/stories",
+                       json={"title": "Sloan's story", "epic_id": epic["id"]}).json()
+
+    assert daniel.get(f"/kanban/item/{story['id']}").status_code == 200
+    relations = daniel.get(f"/api/kanban/relations/{story['id']}")
+    assert relations.status_code == 200, relations.text
+    assert relations.json()["parent"]["id"] == epic["id"]
+    assert _titles(daniel) == []
+    # And the other way round is refused: a non-administrator never opens his.
+    mine = daniel.post("/api/kanban/epics", json={"title": "Daniel's"}).json()
+    assert sloan.get(f"/kanban/item/{mine['id']}").status_code == 404
