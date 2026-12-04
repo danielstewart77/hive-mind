@@ -24,3 +24,8 @@ def test_children_keep_their_parent_when_their_parent_changes_type(tmp_path, mon
     by_id = {f["id"]: f for f in board["features"]}
     assert by_id[child["id"]]["parent_id"] == parent["id"]
     assert by_id[grandchild["id"]]["parent_id"] == child["id"]
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

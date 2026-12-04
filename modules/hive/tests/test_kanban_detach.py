@@ -18,3 +18,8 @@ def test_a_feature_can_be_detached_from_its_epic_through_the_api(tmp_path, monke
     response = client.patch(f"/api/kanban/features/{feature['id']}", json={"parent": "none"})
     assert response.status_code == 200
     assert (run(store.item_relations(feature["id"])))["parent"] is None
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

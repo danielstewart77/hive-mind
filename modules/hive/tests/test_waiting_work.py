@@ -21,7 +21,7 @@ import mind_rename
 import route_access
 
 from .test_mind_rename import rename_setup  # noqa: F401 - fixture
-from .test_design_delivery import StubGateway, _session_with_feedback, design_data, store, _conversations  # noqa: F401
+from .test_design_delivery import StubGateway, _session_with_feedback, design_data, store, _conversations, _design_sessions_are  # noqa: F401
 from .test_replace_mind_key import hive as hive_for_replacement  # noqa: F401
 
 

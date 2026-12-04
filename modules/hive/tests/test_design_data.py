@@ -18,6 +18,11 @@ from hive_site import testing as suite
 
 
 
+from . import design_person
+
+_design_sessions_are = design_person.fixture("daniel")
+
+
 @pytest.fixture(autouse=True)
 def _conversations():
     """The conversations these tests point a design session at.

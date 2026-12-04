@@ -158,3 +158,8 @@ def test_the_tree_is_built_with_each_minds_turn_as_the_gateway_reads_it(
 
     card = next(n for n in data["nodes"] if n["kind"] == "task")
     assert (card["doing"], card["doing_for"]) == ("Bash: run the suite", 600)
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

@@ -41,3 +41,8 @@ def test_an_epics_item_page_carries_its_status(tmp_path, monkeypatch):
     epic = run(store.create_epic("Epic"))
     html = client.get(f"/kanban/item/{epic['id']}").text
     assert 'data-item-status="backlog"' in html
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

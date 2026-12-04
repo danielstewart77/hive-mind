@@ -17,6 +17,11 @@ from hive_site.testing import make_conversations, run
 
 import kanban_data
 import store
+from . import design_person
+import board_person
+
+_design_sessions_are = design_person.fixture("daniel")
+_the_board_is = board_person.fixture("board-test-person")
 
 # ---------------------------------------------------------------------------
 # the board

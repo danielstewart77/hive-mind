@@ -278,24 +278,3 @@ def _a_person_is_signed_in_for_calls_the_site_makes_for_one():
     route_access.end_acting(acting)
     mind_runtime._PERSON.reset(token)
 
-
-@pytest.fixture(autouse=True)
-def _the_board_is_one_persons(_isolated_hive_db):
-    """Every board is one person's, and a test that drives the board's
-    operations directly has to say whose. A route names its own caller, so
-    tests that go through the site are unaffected."""
-    import kanban_data
-
-    with kanban_data.acting_as("board-test-person"):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def _design_sessions_are_one_persons(_isolated_hive_db):
-    """Every design session is one person's, and a test that drives the
-    session store directly has to say whose. A route names its own caller, so
-    tests that go through the site are unaffected."""
-    import design_data
-
-    with design_data.acting_as("daniel"):
-        yield
