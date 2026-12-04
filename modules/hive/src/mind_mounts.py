@@ -617,6 +617,11 @@ def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] |
     return volumes_at + 1, end, entry_indent or " " * (volumes_indent + 2)
 
 
+class SaveResultUnreadable(ValueError):
+    """The file as this save would write it does not parse, though the file on
+    the host does. The fault is in the save, not in anything on the host."""
+
+
 class WritableRefused(ValueError):
     """A writable folder was asked for a mind without the operator role that is, or
     is inside, something an operator runs or trusts."""
@@ -952,7 +957,13 @@ def save_mounts(
             "and make the change again — saving now would drop whatever else "
             "was written."
         )
-    document = yaml.safe_load(original)
+    try:
+        document = yaml.safe_load(original)
+    except yaml.YAMLError as exc:
+        raise ValueError(
+            "Nothing was saved: this Mind's container file on the host does not parse "
+            f"({exc}). It has to be mended by hand on the host, so ask an operator to "
+            "look at it before saving again.") from exc
     before = _service_volumes(document, target.service)
     infrastructure = [spec for spec in before if _project_row(spec) is None]
 
@@ -1008,10 +1019,12 @@ def save_mounts(
         parsed = yaml.safe_load(candidate)
         after = _service_volumes(parsed, target.service)
     except (yaml.YAMLError, ValueError) as exc:
-        raise ValueError(
-            "That save would leave this Mind's container file unreadable, so nothing was "
-            f"written: {exc}. The file has to be fixed by hand on the host, so ask an "
-            "operator to look at it before saving again.") from exc
+        raise SaveResultUnreadable(
+            "That save could not be completed: the container file this Mind would have "
+            f"been left with does not parse ({exc}). Nothing was written, and the file on "
+            "the host is as it was. This is a fault in the save itself, not something "
+            "to mend on the host; it has been logged for whoever looks after this site."
+        ) from exc
     dropped = [spec for spec in infrastructure if spec not in after]
     if dropped:
         raise ValueError(

@@ -4086,6 +4086,12 @@ async def api_mind_mounts_update(
         log_event(
             log, "mind.mounts.refused", level=logging.WARNING, **_actor_fields(user),
             mind_name=name, reason=str(exc), error_type=type(exc).__name__)
+        if isinstance(exc, mind_mounts.SaveResultUnreadable):
+            # Not the person's to mend: a fault in this site's own edit.
+            log_event(
+                log, "mind.mounts.save_fault", level=logging.ERROR, **_actor_fields(user),
+                mind_name=name, reason=f"The folder save for mind {name} built a container "
+                f"file that does not parse; nothing was written: {exc.__cause__}")
         status = (403 if isinstance(exc, mind_mounts.WritableRefused)
                   else 409 if isinstance(exc, mind_mounts.StaleFragment) else 400)
         raise HTTPException(status_code=status, detail=str(exc)) from exc
@@ -4099,7 +4105,12 @@ async def api_mind_mounts_update(
     # reason then applies an edit the operator believes was refused.
     written = (
         "The folders were written to this Mind's compose file, but recreating "
-        "its container did not happen, so nothing inside it has changed yet: "
+        "its container did not go through, so nothing inside it has changed yet: "
+    )
+    unconfirmed = (
+        "The folders were written to this Mind's compose file and replacing its "
+        "container was asked for, but no answer confirmed it. It may still be "
+        "running or may still finish, so check the Mind before saving again: "
     )
     try:
         recreate = await _hive_tools_request(
@@ -4110,7 +4121,14 @@ async def api_mind_mounts_update(
         )
     except HTTPException as exc:
         _log_recreate_failed(user, name, str(exc.detail))
-        raise HTTPException(status_code=502, detail=written + str(exc.detail)) from exc
+        # Known to have been refused or failed: the tools answered no (403, 408)
+        # or answered with an error status. Anything else, a wait that ran out
+        # or a connection that dropped, is not known either way.
+        answered = (exc.status_code in (403, 408)
+                    or isinstance(exc.__cause__, httpx.HTTPStatusError))
+        raise HTTPException(
+            status_code=502, detail=(written if answered else unconfirmed) + str(exc.detail)
+        ) from exc
     if recreate.get("hitl_request_id"):
         await console_access.record_operation_from(recreate, user)
         return {
