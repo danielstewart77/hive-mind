@@ -3864,9 +3864,32 @@ async def settings_section_page(request: Request, section: str):
     return await _render_template(request, "settings.html", settings_section=section)
 
 
+async def _broker_minds_or_say_so() -> list[dict]:
+    """The registered minds, or a plain refusal saying they could not be
+    fetched. `_broker_minds_safe` turns a failed fetch into an empty list for
+    the pages that share it; the settings list must never show that as if the
+    hive had no minds (errors are never silent)."""
+    try:
+        raw = await _gateway_json("/broker/minds")
+    except Exception as exc:  # noqa: BLE001 - reported to the page in words
+        log_event(log, "settings.minds.unavailable", level=logging.ERROR,
+                  component="hive-control-plane", error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=f"The list of minds could not be fetched ({exc}). This is "
+                   "not an empty list: the hive could not be asked.") from exc
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=502,
+            detail="The list of minds could not be fetched: the gateway "
+                   "answered with something that is not a list. This is not "
+                   "an empty list.")
+    return [m for m in raw if isinstance(m, dict)]
+
+
 @app.get("/api/settings/minds")
 async def api_settings_minds(user: dict = Depends(require_auth)):
-    all_minds = await _broker_minds_safe()
+    all_minds = await _broker_minds_or_say_so()
     broker_minds = route_access.visible_minds(user, all_minds)
     try:
         sessions_raw = await _gateway_json("/sessions")
