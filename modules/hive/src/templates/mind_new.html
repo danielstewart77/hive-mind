@@ -60,7 +60,7 @@ window.addEventListener("DOMContentLoaded", function () {
         if (data.started) box.innerHTML = '<div><p class="command-label">Its container is started</p></div>';
         else if (data.start_operation) box.innerHTML = '<div class="notice"><span>Its container is not started yet: the start is waiting on your approval on the Approvals page.' + (data.start_error ? " " + h.escapeHtml(data.start_error) : "") + '</span></div>';
         else box.innerHTML = '<div class="error-state">Its container did not start: ' + h.escapeHtml(data.start_error || "no reason was given") + '</div>';
-        again.hidden = !!data.started;
+        again.hidden = Boolean(data.started || data.start_operation);
         document.getElementById("mind-next-step").textContent = data.next_step || "";
     }
 
