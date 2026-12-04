@@ -66,6 +66,16 @@ POST /sessions/{id}/model
 
 Or via slash command from any client: `/model claude-opus-5`, `/model qwen35-131k` (no argument lists what this mind may run). A model the mind's own proxy key cannot address is refused rather than spawned. The session is killed and respawned with the new model. Conversation history is preserved via `--resume`.
 
+## DSH: use the Responses API for GPT-6.1 Terra
+
+A proxy can accept plain text through Chat Completions but return HTTP 400 (`missing_required_parameter` on `input[n].content`) after a tool call. This happens when its Chat-to-Responses translator adds an empty assistant message alongside the tool call. If the model is available through the proxy's native `/v1/responses` endpoint, DSH can use that route directly.
+
+For one mind using the default Hive proxy profile, use the [GPT-6.1 Terra overlay](../../minds/example/dsh-proxy-terra-responses.patch.yml) as that mind's `minds/<name>/.dsh/profiles/hive/cordis.patch.yml`. Back up the current file first. If the profile already has custom entries, merge the route into its existing `llm-pi-ai` provider settings, preserving any other configured providers. Leave direct or custom provider profiles on their existing configuration.
+
+The overlay changes the transport when the DSH process starts with `gpt-6.1-terra` as its opening model. Processes opened on other models keep Chat Completions. A delegate that inherits the same provider in a Terra process also uses Responses; a delegate that requires Chat Completions needs its own provider route.
+
+After saving, start a new DSH process for the affected terminal and reopen the same conversation. Detaching the browser alone can leave the old process running. Reopening the conversation with a fresh process uses its saved history. To roll back, restore the backed-up profile and reload the DSH process again.
+
 ## Adding a New Provider
 
 1. Add the provider in the inference proxy's admin console (`/admin/providers`): its base URL, its credential, and one path per request shape it serves. A provider that serves both `/v1/messages` and `/v1/responses` is offered to claude and codex minds alike.
