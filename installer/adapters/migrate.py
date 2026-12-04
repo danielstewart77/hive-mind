@@ -17,7 +17,24 @@ database: ...". One apply per database at a time (advisory lock).
 
 from __future__ import annotations
 
+import os
+
 from installer.shell import Shell, StepFailed
+
+#: Whose board the board's existing rows become, when the hive has several
+#: administrators. The operator names it in the installer's own environment;
+#: the installer never chooses a person.
+BOARD_OWNER_VAR = "HIVE_BOARD_OWNER"
+
+_NAME_THE_OWNER = (
+    " To say whose board it is, start the installer again with "
+    f"{BOARD_OWNER_VAR}=NAME in its environment (NAME is an enabled account), "
+    "or run `docker exec hive-comms python -m hive_data.migrate apply "
+    "--board-owner NAME` yourself and then run the installer again.")
+
+
+def _hint(problems: list[str]) -> str:
+    return _NAME_THE_OWNER if any("--board-owner" in p for p in problems) else ""
 
 MODULE = "hive_data.migrate"
 REFUSED_EXIT = 2
@@ -26,6 +43,8 @@ FAILED_EXIT = 1
 _SCRIPT = r'''
 import os, subprocess, sys
 env = dict(os.environ, HIVE_DATABASE_URL=PAYLOAD["dsn"])
+if PAYLOAD.get("board_owner"):
+    env["HIVE_BOARD_OWNER"] = PAYLOAD["board_owner"]
 try:
     p = subprocess.run([sys.executable, "-m", PAYLOAD["module"], PAYLOAD["verb"]], env=env,
                        capture_output=True, text=True, timeout=PAYLOAD["timeout"])
@@ -36,7 +55,8 @@ except subprocess.TimeoutExpired:
 
 
 def _run(sh: Shell, verb: str, dsn: str, timeout: float) -> tuple[int, dict, str]:
-    out = sh.in_network(_SCRIPT, {"module": MODULE, "verb": verb, "dsn": dsn, "timeout": timeout},
+    out = sh.in_network(_SCRIPT, {"module": MODULE, "verb": verb, "dsn": dsn, "timeout": timeout,
+                         "board_owner": os.environ.get(BOARD_OWNER_VAR, "").strip()},
                         timeout=timeout + 60, redact=(dsn,))
     report: dict = {}
     for line in reversed((out.get("stdout") or "").splitlines()):
@@ -65,7 +85,8 @@ def check(sh: Shell, dsn: str, timeout: float = 120) -> dict:
         return report
     if code == REFUSED_EXIT:
         problems = report.get("problems") or ["refused"]
-        raise StepFailed("the database cannot take the hive's schema: " + "; ".join(problems))
+        raise StepFailed("the database cannot take the hive's schema: " + "; ".join(problems)
+                         + _hint(problems))
     raise StepFailed("the schema check could not run: " + " | ".join(stderr.strip().splitlines()[-4:]))
 
 
@@ -74,8 +95,9 @@ def apply(sh: Shell, dsn: str, timeout: float = 900) -> dict:
     if code == 0:
         return report
     if code == REFUSED_EXIT:
+        problems = report.get("problems") or ["refused"]
         raise StepFailed("the schema was refused, nothing written: "
-                         + "; ".join(report.get("problems") or ["refused"]))
+                         + "; ".join(problems) + _hint(problems))
     if code == FAILED_EXIT and report.get("failed"):
         f = report["failed"]
         raise StepFailed(f"schema step {f.get('version')} {f.get('name')} failed: {f.get('error')}")

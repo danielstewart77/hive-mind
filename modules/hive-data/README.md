@@ -465,7 +465,7 @@ was deleted with it.
 ## Applying the schema
 
 ```
-python -m hive_data.migrate check --dsn D   # writes nothing
+python -m hive_data.migrate check --dsn D   # writes nothing (it briefly locks the board table to rehearse step 24)
 python -m hive_data.migrate apply --dsn D
 ```
 

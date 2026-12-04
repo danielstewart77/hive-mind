@@ -564,6 +564,12 @@ async def _rehearse(connection, step: Step, board_owner: str | None
     whoever runs `check` or `apply` is told whose board the rows are about to
     become before anything is written. A hive that has no board yet has
     nothing to rehearse.
+
+    The rehearsal runs the step's `ALTER TABLE` and so briefly takes the
+    strongest lock on `board.work_items` (waiting at most the step's own ten
+    seconds for it) before the rollback. If the database refuses that (lock
+    not got, read-only or unprivileged role) the answer is a notice saying the
+    rehearsal could not run, never a "would refuse".
     """
     present = await connection.fetchval(
         "SELECT to_regclass('board.work_items') IS NOT NULL "
@@ -587,9 +593,18 @@ async def _rehearse(connection, step: Step, board_owner: str | None
                 raise _DryRun
         except _DryRun:
             pass
-    except asyncpg.PostgresError as error:
+    except asyncpg.RaiseError as error:
+        # The step's own refusal: it said no about whose board the rows become.
         return [], [f"step {step.version} ({step.name}) would refuse: "
                     f"{getattr(error, 'message', None) or error}"]
+    except asyncpg.PostgresError as error:
+        # The database said no before the step could answer (a lock it could
+        # not get, a role that may not alter the table). That is not a refusal
+        # about whose board it is, and it is not a prediction either way.
+        return [(f"step {step.version} ({step.name}) could not be rehearsed, "
+                 "so whose board the rows become is not shown: "
+                 f"{getattr(error, 'message', None) or error}. This is not a "
+                 "refusal about the owner; the step itself may still run.")], []
     finally:
         connection.remove_log_listener(listen)
     return notices, []
@@ -656,14 +671,14 @@ async def _ownerless_rows(connection, pending: list[Step]) -> list[str]:
     return said
 
 
-async def _say_ownerless_rows(connection, plan: dict[str, Any]) -> None:
-    plan["notices"] = [*plan.get("notices", []),
-                       *await _ownerless_rows(connection, plan["run"])]
 
 
 async def check(dsn: str, *, chosen: list[Step] | None = None,
                 board_owner: str | None = None) -> dict[str, Any]:
     """Whether `apply` can bring this database to the schema. Writes nothing.
+
+    It does take a brief lock on the board's table while it rehearses the
+    step that gives the board's rows an owner (see `_rehearse`).
 
     `{"ok", "problems": [str], "recorded": [int], "adopt": [int],
     "pending": [{"version", "name"}], "notices": [str]}`. `notices` says
@@ -678,7 +693,9 @@ async def check(dsn: str, *, chosen: list[Step] | None = None,
             plan = await _plan(connection, chosen or steps())
         if not plan["problems"]:
             await _board_owner_preview(connection, plan, board_owner)
-            await _say_ownerless_rows(connection, plan)
+        # Said whatever else the check found.
+        plan["notices"] = [*plan.get("notices", []),
+                           *await _ownerless_rows(connection, plan["run"])]
         return _report(plan)
     finally:
         await connection.close()
@@ -707,7 +724,11 @@ async def apply(dsn: str, *, chosen: list[Step] | None = None,
         if not plan["problems"]:
             await _board_owner_preview(connection, plan, board_owner)
         if plan["problems"]:
-            raise MigrationRefused(plan["problems"])
+            try:
+                said = await _ownerless_rows(connection, plan["run"])
+            except asyncpg.PostgresError:
+                said = []  # the refusal already says what is wrong
+            raise MigrationRefused([*plan["problems"], *said])
         notices.clear()  # the rehearsal's own; the real run says it again
         await connection.execute(
             "SELECT set_config($1, $2, false)",

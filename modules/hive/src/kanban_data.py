@@ -868,8 +868,9 @@ async def _update(kind: str, record_id: str,
             if field in changes:
                 assignments[field] = _no_nul(field, str(changes[field]))
 
-        if "parent" in changes and changes["parent"] != "none":
-            # `parent` only ever meant "none" (detach). Any other value was
+        if changes.get("parent") is not None and changes["parent"] != "none":
+            # `parent` only ever meant "none" (detach); a JSON null still
+            # means no change, as it always has. Any other value was
             # read and dropped, and the request answered as if it had moved
             # something. A parent that is not on this person's board is not
             # found, like every other id from somebody else's board; one that
