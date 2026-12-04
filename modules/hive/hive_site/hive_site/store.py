@@ -746,18 +746,17 @@ async def record_sign_in(*, username: str, token_sha: str,
                               ends_at=ends_at, unit=_live())
 
 
-async def first_administrator() -> str | None:
-    """The hive's first administrator: the earliest-made account in the
-    administrators group, as a lower-case username, or None when there is
-    none. Whoever the things that existed before each person had their own
-    belong to."""
-    admins = set(await core.group_usernames(ADMINS_GROUP, unit=_live()))
-    made = [u for u in await core.list_users(unit=_live())
-            if u["username"] in admins]
-    if not made:
-        return None
-    first = min(made, key=lambda u: (u["created_at"], u["id"]))
-    return str(first["username"]).strip().lower()
+CANVAS_OWNER_SETTING = "canvas.existing_owner"
+
+
+async def canvas_existing_owner() -> str | None:
+    """Whose the one canvas that existed before each person had one is: the
+    person named when the database step 25 was applied (`--board-owner`, or
+    the hive's one enabled administrator), as a lower-case username. None when
+    the step recorded nobody."""
+    row = await core.get_setting(CANVAS_OWNER_SETTING, unit=_live())
+    who = str((row or {}).get("value") or "").strip().lower()
+    return who or None
 
 
 async def sign_in_for_digest(token_sha: str) -> Row | None:

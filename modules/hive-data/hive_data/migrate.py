@@ -2,7 +2,8 @@
 
     python -m hive_data.migrate check --dsn D    # exit 0, or 2 with problems
     python -m hive_data.migrate apply --dsn D    # exit 0, 2 refused, 1 failed
-    ... --board-owner NAME   # whose board today's rows become (step 24)
+    ... --board-owner NAME   # whose today's board rows, design sessions,
+                             # notices and canvas become (steps 24 and 25)
 
 `--dsn` defaults to `HIVE_DATABASE_URL`. Both print one JSON object on
 stdout and, when something is wrong, one line per problem on stderr.
@@ -91,7 +92,7 @@ _MEMORY_VERSION = 2
 
 #: The step that gives every existing board row a person, and the setting it
 #: reads the person's name from. The name is never chosen by the step.
-_BOARD_OWNER_STEP = "board_per_person"
+_BOARD_OWNER_STEPS = ("board_per_person", "design_per_person")
 _BOARD_OWNER_SETTING = "hive.board_owner"
 BOARD_OWNER_VAR = "HIVE_BOARD_OWNER"
 
@@ -566,6 +567,7 @@ async def _rehearse(connection, step: Step, board_owner: str | None
     """
     present = await connection.fetchval(
         "SELECT to_regclass('board.work_items') IS NOT NULL "
+        "AND to_regclass('board.design_sessions') IS NOT NULL "
         "AND to_regclass('core.users') IS NOT NULL")
     if not present:
         return [], []
@@ -607,10 +609,11 @@ def _report(plan: dict[str, Any]) -> dict[str, Any]:
 
 async def _board_owner_preview(connection, plan: dict[str, Any],
                                board_owner: str | None) -> None:
+    plan["notices"] = []
     for step in plan["run"]:
-        if step.name == _BOARD_OWNER_STEP:
+        if step.name in _BOARD_OWNER_STEPS:
             notices, problems = await _rehearse(connection, step, board_owner)
-            plan["notices"] = notices
+            plan["notices"] = [*plan["notices"], *notices]
             plan["problems"] = [*plan["problems"], *problems]
 
 

@@ -320,19 +320,22 @@ def _read_canvas_file(path: Path) -> list[dict]:
     return elements
 
 
-async def _first_administrator() -> str | None:
+async def _existing_canvas_owner() -> str | None:
     """Whom the canvas that existed before each person had one belongs to:
-    the earliest-made account in the administrators group."""
-    return await store.first_administrator()
+    the person named when the database step 25 was applied. Never worked out
+    here."""
+    return await store.canvas_existing_owner()
 
 
 async def _canvas_of(owner: str) -> list[dict]:
     """One person's canvas, read once and then held.
 
-    Their own file when they have one. Otherwise, for the hive's first
-    administrator only, the one shared file that existed before: it is theirs
-    and stays where it is. Anyone else without a file starts empty. A file
-    that is there and cannot be read is an error, not an empty canvas.
+    Their own file when they have one. Otherwise, for the person the database
+    step named as the old canvas's owner, the one shared file that existed
+    before: it is theirs and stays where it is. Anyone else without a file
+    starts empty. If the old file is there and the step named nobody, that is
+    an error that says so, and the canvas is not shown empty. A file that is
+    there and cannot be read is an error too.
     """
     key = str(owner or "").strip().lower()
     if not key:
@@ -348,11 +351,18 @@ async def _canvas_of(owner: str) -> list[dict]:
         elements = []
         if legacy.exists():
             try:
-                first = await _first_administrator()
+                first = await _existing_canvas_owner()
             except Exception as exc:  # noqa: BLE001 - said, never an empty canvas
                 raise CanvasUnavailable(
                     "The canvas could not be given to its person: the hive "
-                    f"could not say who its first administrator is ({exc}).") from exc
+                    f"could not say whose the old canvas is ({exc}).") from exc
+            if first is None:
+                raise CanvasUnavailable(
+                    "The hive has a canvas from before each person had one, "
+                    "and no one was named as its owner when the database was "
+                    "updated, so it is not shown to anyone. Apply the "
+                    "database update again, naming the person with "
+                    "--board-owner NAME.")
             if first == key:
                 elements = _read_canvas_file(legacy)
     _canvas_by_owner[key] = elements
