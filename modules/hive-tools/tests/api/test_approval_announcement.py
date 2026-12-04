@@ -55,6 +55,13 @@ async def _hold_then_deny(client, key, who):
     a denial so the held call ends."""
     call = _ask(client, key)
     request_id = await the_waiting_request(5.0)
+    # The request is on record a moment before its announcement is written
+    # onto it; wait for that, or a read in between sees neither.
+    for _ in range(200):
+        row = await store.request(request_id)
+        if row and row.get("announce_state") is not None:
+            break
+        await asyncio.sleep(0.025)
     return call, request_id
 
 
