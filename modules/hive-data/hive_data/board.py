@@ -588,9 +588,9 @@ async def create_design_session(design_id: str, title: str, created_at: float,
                                 conversation_id: str | None = None,
                                 surface: str | None = None,
                                 mind_id: str | None = None,
-                                repos: str = "[]",
+                                repos: str = "[]", owner: str,
                                 unit: Unit | None = None) -> Row:
-    """Open a design session.
+    """Open a design session, owned by one person (step 25).
 
     The five JSON columns take the defaults the applied schema declares, so
     a session is created with five empty objects without this operation
@@ -599,7 +599,7 @@ async def create_design_session(design_id: str, title: str, created_at: float,
     sql, args = _sql.insert(SESSIONS, {
         "id": design_id, "title": title, "conversation_id": conversation_id,
         "surface": surface, "mind_id": mind_id, "repos": repos,
-        "created_at": created_at, "updated_at": updated_at,
+        "owner": _owner(owner), "created_at": created_at, "updated_at": updated_at,
     })
     return await _execute(unit, sql, *args)
 
@@ -612,8 +612,13 @@ async def design_session(design_id: str, *,
         'WHERE "id" = $1', design_id)
 
 
-async def design_sessions(*, unit: Unit | None = None) -> list[Row]:
-    """Every design session, most recently written first.
+async def design_sessions(*, owner: str,
+                          unit: Unit | None = None) -> list[Row]:
+    """One person's design sessions, most recently written first.
+
+    `owner` is required and has no default: a list that forgot to say whose
+    would be everybody's. A session with no owner (one the release before
+    step 25 wrote) is on nobody's list.
 
     By `updated_at`, which only a write moves, so opening a session to read
     it leaves it where it was and the top of the list stays a record of what
@@ -621,7 +626,8 @@ async def design_sessions(*, unit: Unit | None = None) -> list[Row]:
     """
     return await _fetch(
         unit, f"SELECT {select_list(SESSIONS)} FROM {qualified(SESSIONS)} "
-        'ORDER BY "updated_at" DESC, "id" DESC')
+        'WHERE "owner" = $1 ORDER BY "updated_at" DESC, "id" DESC',
+        _owner(owner))
 
 
 async def attach_design_session(design_id: str, conversation_id: str | None,
@@ -702,12 +708,13 @@ async def delete_design_session(design_id: str, *,
 # ------------------------------------------------------------------ notices
 
 async def queue_notice(design_id: str, kind: str, page: str,
-                       created_at: float, *, body: str = "",
+                       created_at: float, *, owner: str, body: str = "",
                        unit: Unit | None = None) -> Row:
-    """Queue a notice telling a mind that a page was submitted."""
+    """Queue a notice telling a mind that a page was submitted. It is the
+    owner's, the person whose session it is."""
     sql, args = _sql.insert(NOTICES, {
         "design_id": design_id, "kind": kind, "page": page, "body": body,
-        "created_at": created_at,
+        "created_at": created_at, "owner": _owner(owner),
     }, returning=("id",))
     return await _execute_returning(unit, sql, *args)
 
@@ -767,7 +774,7 @@ async def claim_notice(notice_id: int, claimed_at: float, *,
     sql, args = _sql.update(
         NOTICES, values, {"id": notice_id}, extra_where=clause,
         returning=("id", "design_id", "kind", "page", "body", "created_at",
-                   "claimed_at", "delivered_at"))
+                   "claimed_at", "delivered_at", "owner"))
     return await _execute_returning(unit, sql, *args, *extra)
 
 

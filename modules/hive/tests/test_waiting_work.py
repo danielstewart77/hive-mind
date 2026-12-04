@@ -129,28 +129,31 @@ def test_restarting_the_site_signs_nobody_out_sends_nothing_and_loses_nothing(
     assert after.get("/api/waiting-work").json()["waiting"] == before
 
 
-async def test_a_saved_design_submission_waits_for_who_saved_it_or_an_administrator_and_goes_with_that_clicks_key(
+async def test_a_saved_design_submission_waits_for_its_owner_alone_and_goes_with_that_clicks_key(
         store, monkeypatch):
     gateway = StubGateway().install(monkeypatch)
-    record = await _session_with_feedback(store)  # saved by "daniel"
+    record = await _session_with_feedback(store)  # a session of "daniel"
     assert gateway.calls == []
 
     assert await design_delivery.deliver_pending("sloan", False, "sloan-key") == 0
     assert gateway.calls == []
-    assert [n["id"] for n in await design_delivery.waiting("sloan", True)] != []
+    assert await design_delivery.waiting("sloan", False) == []
 
     assert await design_delivery.deliver_pending("daniel", False, "daniel-key") == 1
     assert {c["authorization"] for c in gateway.calls} == {"Bearer daniel-key"}
     assert await store.pending_notices(record["id"]) == []
 
 
-async def test_an_administrator_sends_a_submission_saved_by_someone_else_with_their_own_key(store, monkeypatch):
+async def test_an_administrator_never_sends_or_sees_waiting_what_is_on_someone_elses_design_session(
+        store, monkeypatch):
     gateway = StubGateway().install(monkeypatch)
-    await _session_with_feedback(store)
+    record = await _session_with_feedback(store)  # a session of "daniel"
 
-    assert await design_delivery.deliver_pending("sloan-admin", True, "admin-key") == 1
+    assert await design_delivery.waiting("sloan-admin", True) == []
+    assert await design_delivery.deliver_pending("sloan-admin", True, "admin-key") == 0
 
-    assert {c["authorization"] for c in gateway.calls} == {"Bearer admin-key"}
+    assert gateway.calls == []
+    assert [n["id"] for n in await store.pending_notices(record["id"])] != []
 
 
 async def test_a_half_made_mind_is_taken_back_on_the_click_of_who_started_it_or_an_administrator_and_not_before(tmp_path):

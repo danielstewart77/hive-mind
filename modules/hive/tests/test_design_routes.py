@@ -399,3 +399,61 @@ async def test_a_mind_refusing_a_repository_is_passed_through_as_a_404(monkeypat
 
     assert refusal.value.status_code == 404
     assert "will read" in refusal.value.detail
+
+
+# --- Each person's design sessions are their own (feature 980, story 970) -----
+
+
+def _signed_in(username: str, *, admin: bool):
+    user = accounts.make_user(username, "secret-pass", is_admin=admin, replace=True)
+    client = TestClient(main_mod.app)
+    client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
+    return client
+
+
+def test_a_person_asking_for_anothers_design_session_by_its_address_is_refused(
+        daniel, tmp_path, monkeypatch):
+    made = daniel.post(f"{main_mod.DESIGN_PREFIX}/sessions",
+                       json={"title": "Daniel's design"}).json()
+    sloan = _signed_in("sloan", admin=False)
+    address = f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}"
+
+    assert sloan.get(address).status_code == 404
+    assert sloan.delete(address).status_code == 404
+    assert sloan.post(f"{address}/pages/requirements/accept",
+                      json={"revision": made["revision"]}).status_code == 404
+    assert sloan.get(f"/design/{made['id']}").status_code == 404
+    assert sloan.get(f"{main_mod.DESIGN_PREFIX}/sessions").json() == {"sessions": []}
+    # Nothing of Daniel's was touched by the attempts.
+    assert daniel.get(address).status_code == 200
+
+
+def test_a_minds_key_reaches_only_its_owners_design_sessions(
+        daniel, tmp_path, monkeypatch):
+    from .mind_key_support import a_mind_with_a_key, give_role
+
+    made = daniel.post(f"{main_mod.DESIGN_PREFIX}/sessions",
+                       json={"title": "Daniel's design"}).json()
+    give_role(a_mind_with_a_key("sloans-minds-key", "sloans-mind", owner="sloan"),
+              "operator")
+    sloans_mind = TestClient(main_mod.app)
+    sloans_mind.headers.update({"Authorization": "Bearer sloans-minds-key"})
+
+    assert sloans_mind.get(
+        f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}").status_code == 404
+    assert sloans_mind.get(f"{main_mod.DESIGN_PREFIX}/sessions").json() == {"sessions": []}
+
+
+def test_an_administrator_opens_anothers_design_session_by_its_address_but_it_is_not_in_their_list(
+        daniel, tmp_path, monkeypatch):
+    sloan = _signed_in("sloan", admin=False)
+    made = sloan.post(f"{main_mod.DESIGN_PREFIX}/sessions",
+                      json={"title": "Sloan's design"}).json()
+    admin = _signed_in("daniel", admin=True)
+
+    opened = admin.get(f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}")
+
+    assert opened.status_code == 200 and opened.json()["owner"] == "sloan"
+    assert admin.get(f"{main_mod.DESIGN_PREFIX}/sessions").json() == {"sessions": []}
+    # Opening is not changing: the administrator cannot write to it.
+    assert admin.delete(f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}").status_code == 404

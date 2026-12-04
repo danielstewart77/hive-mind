@@ -395,9 +395,9 @@ async def test_one_notice_is_read_by_id_whatever_state_it_is_in(
     caller holding an id cannot tell "delivered" from "never existed"."""
     design_id = _name("d")
     await board.create_design_session(design_id, "a design", clock, clock,
-                                      mind_id=a_mind)
+                                      mind_id=a_mind, owner=TEST_OWNER)
     queued = await board.queue_notice(design_id, "build", "functions", clock,
-                                      body="go")
+                                      body="go", owner=TEST_OWNER)
     notice_id = queued["row"]["id"]
 
     await board.mark_delivered(notice_id, clock + 1)

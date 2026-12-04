@@ -36,10 +36,13 @@ is how two browser tabs quietly delete each other's work.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import time
 import uuid
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 import store
 
@@ -110,6 +113,12 @@ class DesignUnknownReference(DesignError):
     """
 
 
+class DesignForeignMind(DesignError):
+    """A design session was pointed at a mind, or a conversation, that is not
+    its owner's. A session can only be given to one of its own person's
+    minds."""
+
+
 class DesignRefused(DesignError):
     """A publish tried to rewrite items Daniel did not touch."""
 
@@ -135,6 +144,67 @@ def _unknown_reference(mind_id: str | None,
     return (f"{which} is not a row this hive holds. A Mind is named by its "
             "UUID rather than its short name, and a conversation that has "
             "been swept cannot be attached to.")
+
+
+@dataclass(frozen=True)
+class Acting:
+    """Whose design sessions this call is on, and whether the caller is an
+    administrator.
+
+    Every design session is one person's (hive-data step 25). The route that
+    took the request decides who that is - the signed-in person, or the owner
+    of the mind whose key was presented - and says so here before any
+    session is read or written. There is no default: a call made with nobody
+    named raises rather than reading everybody's sessions.
+
+    An administrator may *open* one session of another person by its id;
+    nothing else crosses from one person to another, an administrator's
+    writes included, and an administrator's own list holds their own
+    sessions only.
+    """
+    owner: str
+    administrator: bool = False
+
+
+_ACTING: contextvars.ContextVar[Acting | None] = contextvars.ContextVar(
+    "design_acting", default=None)
+
+
+def _key(owner: object) -> str:
+    return str(owner or "").strip().lower()
+
+
+def act_as(owner: str, administrator: bool = False) -> None:
+    """Name whose design sessions the rest of this request is on. Called by
+    the route's dependency, which runs in the request's own task, so the
+    choice ends with the request."""
+    key = _key(owner)
+    if not key:
+        raise ValueError(
+            "no person was named for the design sessions. Every session is "
+            "one person's, so there is nothing to read or write without one.")
+    _ACTING.set(Acting(key, administrator))
+
+
+@contextlib.contextmanager
+def acting_as(owner: str, administrator: bool = False) -> Iterator[None]:
+    """`act_as` for the length of a `with` block."""
+    before = _ACTING.get()
+    try:
+        act_as(owner, administrator)
+        yield
+    finally:
+        _ACTING.set(before)
+
+
+def _acting() -> Acting:
+    acting = _ACTING.get()
+    if acting is None:
+        raise RuntimeError(
+            "design sessions were used with no person named. Every session "
+            "is one person's; the caller must say whose before it reads or "
+            "writes.")
+    return acting
 
 
 def _now() -> float:
@@ -168,6 +238,7 @@ def _row_to_record(row: dict[str, Any]) -> dict[str, Any]:
         "revision": row["revision"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "owner": row.get("owner"),
     }
 
 
@@ -205,34 +276,88 @@ async def create_design_session(
     clean_title = (title or "").strip()
     if not clean_title:
         raise DesignError("A design session needs a title")
+    owner = _acting().owner
+    await _check_own_minds(owner, mind_id, conversation_id)
     design_id = str(uuid.uuid4())
     now = _now()
     try:
         await store.create_design_session(
             design_id, clean_title, now, now,
             conversation_id=conversation_id, surface=surface,
-            mind_id=mind_id, repos=json.dumps(list(repos or [])))
+            mind_id=mind_id, repos=json.dumps(list(repos or [])),
+            owner=owner)
     except store.UnknownReference as exc:
         raise DesignUnknownReference(_unknown_reference(
             mind_id, conversation_id)) from exc
     return await get_design_session(design_id)
 
 
+async def _check_own_minds(owner: str, mind_id: str | None,
+                           conversation_id: str | None) -> None:
+    """A session is given only to one of its person's own minds.
+
+    The mind, and the mind that holds the conversation, must each be owned by
+    the session's person. A name the hive does not hold is left for the
+    store's own reference check to refuse as a bad reference.
+    """
+    if mind_id:
+        held, who = await store.owner_of_mind_id(mind_id)
+        if held and who != owner:
+            raise DesignForeignMind(
+                f"The mind {mind_id!r} is not yours, so a design session of "
+                "yours cannot be given to it.")
+    if conversation_id:
+        holder = await store.mind_of_conversation(conversation_id)
+        if holder:
+            held, who = await store.owner_of_mind_id(holder)
+            if held and who != owner:
+                raise DesignForeignMind(
+                    "That conversation belongs to a mind that is not yours, "
+                    "so a design session of yours cannot be given to it.")
+
+
 async def list_design_sessions() -> list[dict[str, Any]]:
-    """Every design session, most recently written first.
+    """The acting person's design sessions, most recently written first. An
+    administrator's list is their own too: another person's is opened by its
+    address, never mixed in.
 
     Ordered by `updated_at`, which only a write moves. Opening a session to
     read it leaves it where it was, so the top of the list stays a record of
     what is actually in flight rather than of what was looked at last.
     """
-    return [_row_to_record(row) for row in await store.design_sessions()]
+    return [_row_to_record(row)
+            for row in await store.design_sessions(_acting().owner)]
 
 
-async def get_design_session(design_id: str) -> dict[str, Any]:
+async def session_for_delivery(design_id: str) -> dict[str, Any]:
+    """A session by id, whoever's it is. For the delivery path alone, which
+    works from a notice that already carries its owner and never from a
+    person's request."""
     row = await store.design_session(design_id)
     if row is None:
         raise DesignNotFound(f"No design session {design_id}")
     return _row_to_record(row)
+
+
+async def get_design_session(design_id: str) -> dict[str, Any]:
+    """A session the acting person may open: their own, or, for an
+    administrator, anyone's. Another person's session is answered as no
+    session at all, so an id from somebody else reads exactly like an id that
+    does not exist."""
+    record = await session_for_delivery(design_id)
+    acting = _acting()
+    if _key(record.get("owner")) != acting.owner and not acting.administrator:
+        raise DesignNotFound(f"No design session {design_id}")
+    return record
+
+
+async def _own(design_id: str) -> dict[str, Any]:
+    """A session the acting person may change: their own, an administrator
+    included. Opening another person's is not changing it."""
+    record = await session_for_delivery(design_id)
+    if _key(record.get("owner")) != _acting().owner:
+        raise DesignNotFound(f"No design session {design_id}")
+    return record
 
 
 async def delete_design_session(design_id: str) -> None:
@@ -241,6 +366,7 @@ async def delete_design_session(design_id: str) -> None:
     Reporting success for an id that was never there tells a caller its
     delete landed somewhere, which is the one thing it did not do.
     """
+    await _own(design_id)
     if await store.delete_design_session(design_id) == 0:
         raise DesignNotFound(f"No design session {design_id}")
 
@@ -265,7 +391,8 @@ async def attach_design_session(
     that touches a design session, and a bump would invalidate whatever
     Daniel was halfway through typing each time it did.
     """
-    await get_design_session(design_id)
+    record = await _own(design_id)
+    await _check_own_minds(record["owner"], mind_id, conversation_id)
     try:
         await store.attach_design_session(
             design_id, conversation_id, _now(), surface=surface,
@@ -342,7 +469,7 @@ async def publish_page(
     a Mind and a browser tab quietly overwrite each other.
     """
     _check_page(page)
-    record = await get_design_session(design_id)
+    record = await _own(design_id)
     _check_revision(record, revision)
     existing: dict[str, dict[str, Any]] = record[page]
     mind_fields = _MIND_FIELDS[page]
@@ -444,7 +571,7 @@ async def submit_page(
         raise DesignError(f"Unknown action: {action}")
     if action == "build" and page != "functions":
         raise DesignError("Build is only offered on the functions page")
-    record = await get_design_session(design_id)
+    record = await _own(design_id)
     _check_revision(record, revision)
     if action == "build":
         if not record["conversation_id"]:
@@ -510,7 +637,7 @@ async def accept_page(
     next one does not know it happened.
     """
     _check_page(page)
-    record = await get_design_session(design_id)
+    record = await _own(design_id)
     _check_revision(record, revision)
     allowed, reason = await can_advance(design_id, page)
     if not allowed:
@@ -570,6 +697,7 @@ async def _write_page(
     against a session that was deleted between the two writes.
     """
     now = _now()
+    owner = _acting().owner
     async with store.transaction():
         written = await store.write_design_page(
             design_id, page, json.dumps(items), json.dumps(accepted),
@@ -587,7 +715,7 @@ async def _write_page(
             # Who submitted travels with the notice (its `body`), because the
             # delivery goes out with that person's own key and no other.
             await store.queue_notice(
-                design_id, kind, notice_page, now,
+                design_id, kind, notice_page, now, owner=owner,
                 body=json.dumps({"submitted_by": str(by or "").strip().lower()}))
     return await get_design_session(design_id)
 
@@ -640,10 +768,6 @@ async def can_advance(design_id: str, page: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Notices — what the delivery path claims and sends
 # ---------------------------------------------------------------------------
-
-
-async def _queue_notice(design_id: str, *, kind: str, page: str) -> None:
-    await store.queue_notice(design_id, kind, page, _now())
 
 
 async def pending_notices(design_id: str | None = None) -> list[dict[str, Any]]:

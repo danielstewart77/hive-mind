@@ -236,7 +236,12 @@ async def deliver_notice(notice_id: int, person: str, key: str | None) -> bool:
     except design_data.DesignNotFound:
         return False
     try:
-        record = await design_data.get_design_session(notice["design_id"])
+        if str(notice.get("owner") or "").strip().lower() != person:
+            # A notice goes out on its own person's click and with their key,
+            # never anyone else's, an administrator included.
+            await design_data.release_notice(notice_id)
+            return False
+        record = await design_data.session_for_delivery(notice["design_id"])
         conversation_id = record["conversation_id"]
         if not conversation_id:
             await design_data.release_notice(notice_id)
@@ -282,24 +287,26 @@ async def deliver_notice(notice_id: int, person: str, key: str | None) -> bool:
 
 
 def waits_for(notice: dict[str, Any]) -> str:
-    """The person a stored submission waits for: who saved it."""
-    return submitter_of(notice)
+    """The person a stored submission waits for: the owner of its session."""
+    return str(notice.get("owner") or "").strip().lower()
 
 
 async def waiting(person: str, is_admin: bool) -> list[dict[str, Any]]:
-    """The stored, unsent submissions waiting for this person: the ones they
-    saved, or all of them for an administrator."""
+    """The stored, unsent submissions waiting for this person: their own.
+    An administrator's are their own too; another person's design sessions
+    are never mixed into them (`is_admin` is kept for the callers' shape)."""
+    del is_admin
     return [n for n in await design_data.pending_notices()
-            if not n.get("claimed_at") and (is_admin or waits_for(n) == person)]
+            if not n.get("claimed_at")
+            and str(n.get("owner") or "").strip().lower() == person]
 
 
 async def deliver_pending(person: str, is_admin: bool, key: str | None) -> int:
     """Send what is owed to this person, oldest first, with the key that came
-    with their click: the submissions they saved, or every one for an
-    administrator.
+    with their click: the submissions on their own design sessions.
 
     Run on the click that stores a submission and on any later click of the
-    person it waits for or of an administrator: a console restarted between
+    person it waits for: a console restarted between
     the queue and the send leaves the submission stored and shown as waiting,
     never lost, and never sent with a key kept for the purpose.
     """

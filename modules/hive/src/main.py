@@ -6599,18 +6599,32 @@ DESIGN_PREFIX = "/api/design"
 
 
 async def require_design_writer(request: Request) -> dict:
-    """Daniel's browser login, or the Mind's own bearer. Nothing else.
+    """A signed-in person, or a mind's own key. Nothing else.
 
     Applied to every design route including the reads: a design session
-    carries source text pulled off Daniel's disks. The bearer
-    (a mind's own key, console_access.a_minds_key) is verified by the route table, which
-    refuses a wrong one outright; this only reads which of the two it was.
+    carries source text pulled off its person's disks. The bearer
+    (a mind's own key, console_access.a_minds_key) is verified by the route
+    table, which refuses a wrong one outright; this only reads which of the
+    two it was, and names whose design sessions the request is on before any
+    session is read: the signed-in person's own, administrator or not, or
+    the person who owns the mind whose key it was.
     """
     if route_access.bearer_of(request) == console_access.DESIGN:
-        return {"sub": "mind", "via": "bearer"}
+        name = route_access.identity_of(request)
+        if not name:
+            raise HTTPException(
+                status_code=403,
+                detail="That key is not a mind's own key, so it has no "
+                       "design sessions.")
+        owner = await _board_owner_of_mind(name)
+        design_data.act_as(owner, administrator=False)
+        return {"sub": "mind", "via": "bearer", "username": owner,
+                "is_admin": False}
     user = await get_current_user_from_request(request)
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
+    design_data.act_as(str(user.get("username") or ""),
+                       administrator=bool(user.get("is_admin")))
     return dict(user, via="cookie")
 
 
@@ -6626,6 +6640,8 @@ def _design_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, design_data.DesignRefused):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, design_data.DesignForeignMind):
+        return HTTPException(status_code=403, detail=str(exc))
     return HTTPException(status_code=400, detail=str(exc))
 
 
@@ -6639,7 +6655,8 @@ async def design_index(request: Request, user: dict = Depends(require_auth)):
 async def design_detail(
     design_id: str, request: Request, user: dict = Depends(require_auth)
 ):
-    del user
+    design_data.act_as(str(user.get("username") or ""),
+                       administrator=bool(user.get("is_admin")))
     try:
         await design_data.get_design_session(design_id)
     except design_data.DesignNotFound as exc:
@@ -6717,7 +6734,6 @@ async def api_design_delete(
 async def api_design_attach(
     design_id: str, payload: dict, actor: dict = Depends(require_design_writer)
 ):
-    del actor
     try:
         record = await design_data.attach_design_session(
             design_id,
@@ -6815,6 +6831,19 @@ async def api_design_trim_graph(
     }
 
 
+async def _own_mind_for_design(actor: dict, mind: str) -> None:
+    """A mind's disk is read for the design page only for the mind's own
+    person, or an administrator: a person names a mind here and must not read
+    another person's source through it."""
+    if actor.get("is_admin"):
+        return
+    found = route_access.find_mind(await _broker_minds_safe(), mind)
+    owner = route_access.owner_of(found)
+    if owner is None or owner != auth.normalize_username(
+            str(actor.get("username") or "")):
+        raise HTTPException(status_code=404, detail="That Mind is not registered")
+
+
 @app.get(f"{DESIGN_PREFIX}/symbols")
 async def api_design_symbol(
     mind: str, path: str, name: str, repo: str = "", design_id: str = "",
@@ -6827,9 +6856,11 @@ async def api_design_symbol(
     which on a host holding three of them returns real source from the wrong
     one — with `resolved: true` and a line span that checks out.
     """
-    del actor
     if not repo and design_id:
-        targets = (await design_data.get_design_session(design_id))["repos"]
+        try:
+            targets = (await design_data.get_design_session(design_id))["repos"]
+        except design_data.DesignError as exc:
+            raise _design_error(exc) from exc
         if len(targets) == 1:
             repo = targets[0]
     if not repo:
@@ -6837,6 +6868,7 @@ async def api_design_symbol(
             status_code=400,
             detail="Name the repository — this host holds more than one checkout",
         )
+    await _own_mind_for_design(actor, mind)
     gateway_url = await _mind_gateway_url(mind)
     return await mind_symbols.resolve(gateway_url, repo, path, name)
 
@@ -6845,7 +6877,7 @@ async def api_design_symbol(
 async def api_design_symbol_roots(
     mind: str, actor: dict = Depends(require_design_writer)
 ):
-    del actor
+    await _own_mind_for_design(actor, mind)
     gateway_url = await _mind_gateway_url(mind)
     return await mind_symbols.roots(gateway_url)
 
