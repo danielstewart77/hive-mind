@@ -626,7 +626,9 @@ class WritableRefused(ValueError):
 #: found; a test keeps the two equal. Paths are relative to the hive-mind
 #: checkout and to the Dev folder.
 PROTECTED_IN_CHECKOUT = (
-    "docker-compose*.yml", "docker-compose*.yaml", "modules/*/docker-compose*.yml",
+    "docker-compose*.yml", "docker-compose*.yaml",
+    "compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml",
+    "modules/*/docker-compose*.yml",
     "minds/*/container", "modules/hive-tools", "installer", "scripts",
     "tools/stateless/mind_mounts", "tools/stateless/release_record",
     "tools/stateless/key_migration", "tools/stateless/stash_recreate",

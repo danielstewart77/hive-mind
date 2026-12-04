@@ -470,6 +470,19 @@ whenever it saves a mind's folders. No Docker socket, no privileged mode and no
 host process or network space for such a mind, and no volume two of them can both
 write (the shared codex install: mount it read-only for one of them).
 
+The checkout's top folder also holds five names `docker compose` reads without
+being told: `compose.yaml`, `compose.yml`, `compose.override.yml`,
+`compose.override.yaml` and `docker-compose.override.yml`. They are on the same
+list, so `protect` lays each over read-only wherever a mind mounts the checkout
+and the console does the same when it saves a mind's folders, for the files that
+exist. Root makes the four new ones (empty) and sets the immutable flag on all
+five (`chattr +i`); nothing in this repository creates, changes or clears them.
+Without the flag, deleting or replacing a file on the host silently removes its
+mount inside a running mind. `mind_mounts.py check --live`, run on the host,
+reads each running mind's mounts and `lsattr` and names the mind and the file
+for a mount that is missing or dropped, and a file that is missing or has lost
+the flag.
+
 ## The work machine (the other machine)
 
 Written, not performed. There, there is no installer stack from this repository
