@@ -162,7 +162,15 @@ async def _check_hitl(
         tool_method, tool_path, tool_body,
     )
 
-    await announce_approval(tool_name, caller_mind, request_id)
+    try:
+        await announce_approval(tool_name, caller_mind, request_id)
+    except asyncio.CancelledError:
+        # The caller hung up while the announcement was being written, before
+        # the hold below began. The hold is what lets a request run out when
+        # its caller goes, so it is done here too: a yes given afterwards
+        # must not run a tool nobody is waiting on.
+        await asyncio.shield(_abandon(request_id))
+        raise
 
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":

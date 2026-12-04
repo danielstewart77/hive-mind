@@ -1,5 +1,5 @@
 --
--- Step 24: an approval request records how its announcement went (feature
+-- Step 26: an approval request records how its announcement went (feature
 -- 981, story 973).
 --
 -- A request for approval is announced, on chat, to the person who owns the
