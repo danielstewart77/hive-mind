@@ -155,6 +155,6 @@ def test_a_notice_taken_when_the_chat_lookup_fails_is_settled_as_not_delivered_a
             "SELECT announce_state, announce_detail FROM tools.hitl_requests "
             "WHERE id = 'rq-bo'"))[0]
 
-    assert got.status_code == 500
+    assert got.status_code == 200 and got.json() == []
     assert row["announce_state"] == "failed"
     assert "ConnectionError" in row["announce_detail"]

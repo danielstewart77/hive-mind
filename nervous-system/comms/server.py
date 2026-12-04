@@ -1497,8 +1497,8 @@ async def _settle_failed_announcement(request_id: str, mind_name: str,
         request_id, False, words or None, caller_mind=mind_name)
     settled = int(changed["rows"]) == 1
     if settled:
-        log.error("%s asked for approval, and its owner was not told on chat. "
-                  "%s", mind_name,
+        log.error("%s asked for approval (request %s), and its owner was not "
+                  "told on chat. %s", mind_name, request_id,
                   words or "No reason was given by the chat bot.")
     return settled
 
@@ -1537,9 +1537,9 @@ async def get_mind_announcements(request: Request, mind_id: str):
         for item in waiting:
             await _settle_failed_announcement(
                 item["id"], str(row["name"]), reason)
-        log.warning("approval notices for %s could not be routed",
-                    row["name"], exc_info=True)
-        raise HTTPException(500, reason)
+        # Answered with nothing to send, not a 500: the middleware would log
+        # one more error on top of the one each notice already has.
+        return []
     out = []
     for item in waiting:
         if not where["chat_ref"]:
