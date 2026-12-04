@@ -120,8 +120,10 @@ from settings_data import (
     save_voice_clip,
 )
 
-_canvas_connections: set[WebSocket] = set()
-_canvas_elements: list[dict] = []
+# Every person's canvas is their own (feature 980, story 971): what is on it
+# and who is watching it are both kept per person, never in one shared list.
+_canvas_by_owner: dict[str, list[dict]] = {}
+_canvas_connections: dict[str, set[WebSocket]] = {}
 log = configure_logging("hive-control-plane")
 
 
@@ -163,8 +165,6 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the console
         log_event(log, "roles.seed_failed", level=logging.ERROR,
                   component="hive-control-plane", error=str(exc))
-    global _canvas_elements
-    _canvas_elements = _load_canvas_state()
     # Needs nobody's key, unlike the work left waiting above: it only takes
     # away a host login whose Mind is gone. Nothing runs where host access
     # was never set up.
@@ -285,30 +285,94 @@ templates = Jinja2Templates(directory=BASE_DIR / "templates")
 templates.env.globals["terminal_url"] = os.getenv("HIVE_TERMINAL_URL", "")
 
 
-def _canvas_state_path() -> Path:
+class CanvasUnavailable(Exception):
+    """A person's canvas could not be read or could not be saved. Said in
+    plain words to whoever asked, and never answered with an empty canvas."""
+
+
+def _canvas_state_path(owner: str | None = None) -> Path:
+    """The canvas file: one per person, beside the file the single shared
+    canvas used to live in. With no person, that old file itself."""
     # Absolute default, not BASE_DIR-relative: hive's Dockerfile copies src/
     # into /app/src (unlike spark_to_bloom's flat /app), so BASE_DIR.parent
     # is /app, not the container root the ./data:/data mount lands on.
-    return Path(os.getenv("CANVAS_STATE_PATH", "/data/canvas_state.json"))
+    base = Path(os.getenv("CANVAS_STATE_PATH", "/data/canvas_state.json"))
+    if owner is None:
+        return base
+    # Quoted, so a name can never reach outside the folder.
+    return base.with_name(
+        f"{base.stem}.{urllib.parse.quote(owner, safe='')}{base.suffix}")
 
 
-def _load_canvas_state() -> list[dict]:
-    p = _canvas_state_path()
+def _read_canvas_file(path: Path) -> list[dict]:
     try:
-        if p.exists():
-            with open(p) as f:
-                data = json.load(f)
-            return data.get("elements", []) if isinstance(data, dict) else []
-    except Exception:
-        pass
-    return []
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise CanvasUnavailable(
+            f"The canvas could not be read from {path}: {exc}. It has been "
+            "left exactly as it is, and nothing was drawn in its place.") from exc
+    elements = data.get("elements") if isinstance(data, dict) else None
+    if not isinstance(elements, list):
+        raise CanvasUnavailable(
+            f"The canvas file {path} is not a canvas (it has no list of "
+            "elements). It has been left exactly as it is.")
+    return elements
 
 
-def _save_canvas_state() -> None:
-    p = _canvas_state_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w") as f:
-        json.dump({"elements": _canvas_elements}, f)
+async def _first_administrator() -> str | None:
+    """Whom the canvas that existed before each person had one belongs to:
+    the earliest-made account in the administrators group."""
+    return await store.first_administrator()
+
+
+async def _canvas_of(owner: str) -> list[dict]:
+    """One person's canvas, read once and then held.
+
+    Their own file when they have one. Otherwise, for the hive's first
+    administrator only, the one shared file that existed before: it is theirs
+    and stays where it is. Anyone else without a file starts empty. A file
+    that is there and cannot be read is an error, not an empty canvas.
+    """
+    key = str(owner or "").strip().lower()
+    if not key:
+        raise CanvasUnavailable("No person was named for the canvas.")
+    held = _canvas_by_owner.get(key)
+    if held is not None:
+        return held
+    own = _canvas_state_path(key)
+    if own.exists():
+        elements = _read_canvas_file(own)
+    else:
+        legacy = _canvas_state_path()
+        elements = []
+        if legacy.exists():
+            try:
+                first = await _first_administrator()
+            except Exception as exc:  # noqa: BLE001 - said, never an empty canvas
+                raise CanvasUnavailable(
+                    "The canvas could not be given to its person: the hive "
+                    f"could not say who its first administrator is ({exc}).") from exc
+            if first == key:
+                elements = _read_canvas_file(legacy)
+    _canvas_by_owner[key] = elements
+    return elements
+
+
+def _save_canvas_state(owner: str, elements: list[dict]) -> None:
+    path = _canvas_state_path(owner)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Written beside the file and moved over it, so a failed write leaves
+        # the canvas that was there.
+        scratch = path.with_name(path.name + ".writing")
+        with open(scratch, "w") as f:
+            json.dump({"elements": elements}, f)
+        os.replace(scratch, path)
+    except OSError as exc:
+        raise CanvasUnavailable(
+            f"The canvas could not be saved to {path}: {exc}. What you just "
+            "drew is not kept.") from exc
 
 
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
@@ -356,13 +420,13 @@ def _canvas_bounds(elements: list[dict]) -> tuple[float, float, float, float]:
     return (minx, miny, max(w, 1.0), max(h, 1.0))
 
 
-def _canvas_to_svg(slide: int | None = None) -> str:
-    """Compose the current board into a standalone dark-background SVG.
+def _canvas_to_svg(elements: list[dict], slide: int | None = None) -> str:
+    """Compose one person's canvas into a standalone dark-background SVG.
 
-    This is the snapshot Skippy rasterizes (chrome --headless) so he can
-    actually see what Daniel drew, since he cannot watch the live websocket.
+    This is the snapshot a mind rasterizes (chrome --headless) so it can
+    actually see what its person drew, since it cannot watch the live
+    websocket.
     """
-    elements = _canvas_elements
     if slide is not None:
         want = _slide_of(slide)
         elements = [e for e in elements if _slide_of(e.get("slide")) == want]
@@ -3382,13 +3446,16 @@ def _slide_of(value: object) -> int:
     return n if n >= 1 else 1
 
 
-def _apply_canvas_message(data: dict) -> bool:
-    """Apply one canvas mutation to in-memory state and persist it.
+async def _apply_canvas_message(owner: str, data: dict) -> bool:
+    """Apply one canvas mutation to one person's canvas and save it.
 
     Shared by the websocket surface and the bearer-guarded /canvas/push
     endpoint so the two paths can never drift. Mutates ``data`` in place to
     fill a missing id. Returns True when a known message type was handled.
+    The held canvas changes only once the file has been written: a save that
+    fails raises, and the canvas is what it was.
     """
+    held = await _canvas_of(owner)
     msg_type = data.get("type")
     if msg_type == "clear":
         if "slide" in data:
@@ -3396,53 +3463,96 @@ def _apply_canvas_message(data: dict) -> bool:
             # one slide went wrong is not a recoverable mistake.
             target = _slide_of(data.get("slide"))
             data["slide"] = target
-            _canvas_elements[:] = [
-                e for e in _canvas_elements if _slide_of(e.get("slide")) != target
-            ]
+            changed = [e for e in held if _slide_of(e.get("slide")) != target]
         else:
-            _canvas_elements.clear()
+            changed = []
     elif msg_type in _CANVAS_KEYS:
         data.setdefault("id", str(uuid.uuid4()))
         data["slide"] = _slide_of(data.get("slide"))
-        _canvas_elements.append({k: data[k] for k in _CANVAS_KEYS[msg_type] if k in data})
+        changed = held + [{k: data[k] for k in _CANVAS_KEYS[msg_type] if k in data}]
     elif msg_type == "move":
         el_id = data.get("id")
         nx, ny = data.get("x"), data.get("y")
-        for el in _canvas_elements:
-            if el.get("id") == el_id and el.get("type") in ("text", "image"):
-                el["x"] = nx
-                el["y"] = ny
-                break
+        changed, moved = [], False
+        for el in held:
+            if (not moved and el.get("id") == el_id
+                    and el.get("type") in ("text", "image")):
+                el, moved = dict(el, x=nx, y=ny), True
+            changed.append(el)
     elif msg_type == "delete":
         el_id = data.get("id")
-        _canvas_elements[:] = [e for e in _canvas_elements if e.get("id") != el_id]
+        changed = [e for e in held if e.get("id") != el_id]
     else:
         return False
-    _save_canvas_state()
+    _save_canvas_state(str(owner).strip().lower(), changed)
+    held[:] = changed
     return True
 
 
-async def _broadcast_canvas(data: dict, exclude: WebSocket | None = None) -> None:
-    for conn in list(_canvas_connections):
+async def _broadcast_canvas(owner: str, data: dict,
+                            exclude: WebSocket | None = None) -> None:
+    """Tell everyone watching this person's canvas, and nobody else."""
+    for conn in list(_canvas_connections.get(owner, ())):
         if conn is exclude:
             continue
         try:
             await conn.send_json(data)
         except Exception:
-            _canvas_connections.discard(conn)
+            _canvas_connections.get(owner, set()).discard(conn)
+
+
+def _canvas_unavailable(exc: CanvasUnavailable) -> HTTPException:
+    log_event(log, "canvas.unavailable", level=logging.ERROR,
+              component="hive-control-plane", error=str(exc))
+    return HTTPException(status_code=503, detail=str(exc))
+
+
+async def _canvas_owner_of_request(request: Request, person: str = "") -> str:
+    """Whose canvas this request is on, decided before any canvas is read.
+
+    A mind with its own key is on the canvas of the person who owns it, and
+    on no other. A signed-in person is on their own; an administrator may
+    name another person's deliberately. Anyone else naming another person's
+    is answered as though there were no such canvas.
+    """
+    wanted = auth.normalize_username(person)
+    if route_access.bearer_of(request) == console_access.CANVAS:
+        name = route_access.identity_of(request)
+        if not name:
+            raise HTTPException(
+                status_code=403,
+                detail="That key is not a mind's own key, so it has no canvas.")
+        owner = await _board_owner_of_mind(name)
+        if wanted and wanted != owner:
+            raise HTTPException(status_code=404, detail="No such canvas.")
+        return owner
+    user = await get_current_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    own = auth.normalize_username(str(user.get("username") or ""))
+    if not wanted or wanted == own:
+        return own
+    if not user.get("is_admin"):
+        raise HTTPException(status_code=404, detail="No such canvas.")
+    return wanted
 
 
 @app.post("/canvas/push")
 async def canvas_push(request: Request):
     """A mind drawing. Its own key (console_access.a_minds_key) is
-    verified by the route table before this runs; nothing else reaches it."""
+    verified by the route table before this runs; nothing else reaches it.
+    It draws on the canvas of the person who owns the mind, and no other."""
+    owner = await _canvas_owner_of_request(request)
     data = await request.json()
-    if not isinstance(data, dict) or not _apply_canvas_message(data):
-        raise HTTPException(status_code=400, detail="unknown or malformed canvas message")
-    await _broadcast_canvas(data)
+    try:
+        if not isinstance(data, dict) or not await _apply_canvas_message(owner, data):
+            raise HTTPException(status_code=400, detail="unknown or malformed canvas message")
+    except CanvasUnavailable as exc:
+        raise _canvas_unavailable(exc) from exc
+    await _broadcast_canvas(owner, data)
     log_event(
         log, "canvas.changed", actor_type="mind", actor_username="canvas-push",
-        operation=data.get("type"), element_id=data.get("id"),
+        canvas_owner=owner, operation=data.get("type"), element_id=data.get("id"),
     )
     return {"ok": True, "id": data.get("id"), "type": data.get("type")}
 
@@ -3454,11 +3564,17 @@ async def canvas_render_svg(request: Request, slide: int | None = None):
     With ``?slide=N`` the snapshot is that slide alone — what an audience sees
     at that point in the presentation. Without it, the whole board.
 
-    An admin's browser, or the canvas push bearer a mind draws with; the
-    route table admits only those two, and verifies the bearer itself.
+    A signed-in person's own canvas, or the canvas of the person whose mind
+    presents its own key. An administrator may name another person's with
+    ``?person=``; nobody else can.
     """
-    del request
-    return Response(content=_canvas_to_svg(slide), media_type="image/svg+xml")
+    owner = await _canvas_owner_of_request(
+        request, request.query_params.get("person", ""))
+    try:
+        svg_text = _canvas_to_svg(await _canvas_of(owner), slide)
+    except CanvasUnavailable as exc:
+        raise _canvas_unavailable(exc) from exc
+    return Response(content=svg_text, media_type="image/svg+xml")
 
 
 @app.post("/canvas/submit")
@@ -3480,7 +3596,11 @@ async def canvas_submit(request: Request):
     body = body if isinstance(body, dict) else {}
     note = str(body.get("note", "") or "")
     asked = str(body.get("mind", "") or "").strip()
-    element_count = len(_canvas_elements)
+    try:
+        element_count = len(await _canvas_of(
+            auth.normalize_username(str(user.get("username") or ""))))
+    except CanvasUnavailable as exc:
+        raise _canvas_unavailable(exc) from exc
     snapshot = str(request.base_url).rstrip("/") + "/canvas/render.svg"
     who = design_delivery.person_label(user.get("username", ""))
 
@@ -3490,7 +3610,11 @@ async def canvas_submit(request: Request):
     own = [m for m in minds if route_access.owner_of(m) == user.get("username")]
     if asked:
         target = route_access.find_mind(minds, asked)
-        if target is None or not (user.get("is_admin") or target in own):
+        # Only a mind of the drawer's own: the mind fetches the canvas of the
+        # person who owns it, which is the drawer's only then. An
+        # administrator's reach over other people's minds does not extend to
+        # sending them a drawing that is not their person's.
+        if target is None or target not in own:
             raise HTTPException(status_code=404, detail=f"no mind of yours named {asked!r}")
     else:
         # The page sends no choice yet, so a drawer with several minds and
@@ -3541,29 +3665,64 @@ async def canvas_submit(request: Request):
 
 @app.get("/canvas", response_class=HTMLResponse)
 async def canvas(request: Request):
-    return await _console_page(request, "canvas.html")
+    user = await get_current_user_from_request(request)
+    if not user:
+        return _login_redirect_for(request)
+    own = auth.normalize_username(str(user.get("username") or ""))
+    person = auth.normalize_username(request.query_params.get("person", ""))
+    if person and person != own and not user.get("is_admin"):
+        raise HTTPException(status_code=404, detail="No such canvas.")
+    # Another person's canvas is opened to look at, never drawn on.
+    viewing = person if person and person != own else ""
+    return await _console_page(request, "canvas.html", canvas_person=viewing)
 
 
 @app.websocket("/ws/canvas")
 async def ws_canvas(websocket: WebSocket):
-    # Admin-only in the route table, which also closes the socket if its
-    # user stops being one while it is open.
+    # Any signed-in person, on their own canvas. An administrator may open
+    # another person's with ``?person=``, to watch and not to draw; nobody
+    # else may, and what they are refused reads like a canvas that is not
+    # there. The route table also closes the socket if the person stops being
+    # who they were while it is open.
     user = await get_current_user_from_request(websocket)
-    can_draw = user is not None
     await websocket.accept()
-    _canvas_connections.add(websocket)
+    own = auth.normalize_username(str((user or {}).get("username") or ""))
+    wanted = auth.normalize_username(websocket.query_params.get("person", ""))
+    if user is None or (wanted and wanted != own and not user.get("is_admin")):
+        await websocket.send_json({"type": "error", "detail": "No such canvas."})
+        await websocket.close(code=route_access.CLOSE_REFUSED)
+        return
+    owner = wanted or own
+    can_draw = owner == own
     try:
-        await websocket.send_json({"type": "state", "elements": _canvas_elements})
+        elements = await _canvas_of(owner)
+    except CanvasUnavailable as exc:
+        log_event(log, "canvas.unavailable", level=logging.ERROR,
+                  component="hive-control-plane", error=str(exc))
+        await websocket.send_json({"type": "error", "detail": str(exc)})
+        await websocket.close(code=1011)
+        return
+    watchers = _canvas_connections.setdefault(owner, set())
+    watchers.add(websocket)
+    try:
+        await websocket.send_json({"type": "state", "elements": elements})
         while True:
             data = await websocket.receive_json()
             if not can_draw:
                 continue
-            if _apply_canvas_message(data):
-                await _broadcast_canvas(data, exclude=websocket)
+            try:
+                handled = await _apply_canvas_message(owner, data)
+            except CanvasUnavailable as exc:
+                log_event(log, "canvas.unavailable", level=logging.ERROR,
+                          component="hive-control-plane", error=str(exc))
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+                continue
+            if handled:
+                await _broadcast_canvas(owner, data, exclude=websocket)
     except WebSocketDisconnect:
-        _canvas_connections.discard(websocket)
+        watchers.discard(websocket)
     except Exception:
-        _canvas_connections.discard(websocket)
+        watchers.discard(websocket)
 
 
 # ── Settings ───────────────────────────────────────────────────────────

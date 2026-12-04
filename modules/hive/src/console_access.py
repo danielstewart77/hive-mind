@@ -321,7 +321,9 @@ TABLE.add(Rule(OWNER, param='mind_id'),
 
 # The canvas snapshot and design sessions are also reached by a mind with a
 # bearer of its own, which the middleware verifies.
-TABLE.add(Rule(ADMIN, bearer=CANVAS), "GET /canvas/render.svg")
+# Each person's canvas is their own: any signed-in person reaches these on
+# their own canvas, and the handlers decide whose it is before reading it.
+TABLE.add(Rule(USER, bearer=CANVAS), "GET /canvas/render.svg")
 # Design sessions are each person's own (feature 980): any signed-in person
 # reaches the routes, and the handler names whose sessions the request is on
 # before any is read, so another person's answers as no session at all.
@@ -339,6 +341,9 @@ TABLE.add(
     "GET /api/design/symbols",
     "GET /api/design/symbol-roots",
 )
+
+# The canvas page, its live connection and its review poke: each person's own.
+TABLE.add(Rule(USER), "GET /canvas", "POST /canvas/submit", "WS /ws/canvas")
 
 # The design pages: each person's own sessions.
 TABLE.add(Rule(USER), "GET /design", "GET /design/{design_id}")
@@ -525,10 +530,6 @@ TABLE.add(
     "POST /api/training/export",
     "POST /api/training/train",
     "POST /api/training/deploy",
-    # canvas
-    "GET /canvas",
-    "POST /canvas/submit",
-    "WS /ws/canvas",
     # house settings, credentials, voices, downloads
     "GET /api/settings/hive-tools",
     "GET /api/settings/voice",

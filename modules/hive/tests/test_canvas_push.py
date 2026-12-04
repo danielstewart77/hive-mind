@@ -18,9 +18,19 @@ def _client(tmp_path, monkeypatch, token="draw-token"):
 
     a_mind_with_a_key(token)
     # Keep canvas state writes off the real repo data dir.
-    monkeypatch.setattr(main_mod, "_canvas_state_path", lambda: tmp_path / "canvas_state.json")
-    monkeypatch.setattr(main_mod, "_canvas_elements", [])
+    monkeypatch.setenv("CANVAS_STATE_PATH", str(tmp_path / "canvas_state.json"))
+    monkeypatch.setattr(main_mod, "_canvas_by_owner", {})
+    monkeypatch.setattr(main_mod, "_canvas_connections", {})
     return TestClient(main_mod.app)
+
+
+def _put_on_daniels_canvas(elements: list) -> None:
+    run(main_mod._canvas_of("daniel"))[:] = elements
+
+
+def _daniels() -> list:
+    """What is on the canvas of daniel, the person the test mind belongs to."""
+    return run(main_mod._canvas_of("daniel"))
 
 
 def test_canvas_push_rejects_missing_bearer(tmp_path, monkeypatch):
@@ -29,7 +39,7 @@ def test_canvas_push_rejects_missing_bearer(tmp_path, monkeypatch):
     response = client.post("/canvas/push", json={"type": "text", "x": 10, "y": 10, "content": "hi"})
 
     assert response.status_code == 401
-    assert main_mod._canvas_elements == []
+    assert _daniels() == []
 
 
 def test_canvas_push_rejects_wrong_bearer(tmp_path, monkeypatch):
@@ -42,7 +52,7 @@ def test_canvas_push_rejects_wrong_bearer(tmp_path, monkeypatch):
     )
 
     assert response.status_code == 401
-    assert main_mod._canvas_elements == []
+    assert _daniels() == []
 
 
 def test_canvas_push_appends_element_with_valid_bearer(tmp_path, monkeypatch):
@@ -60,8 +70,8 @@ def test_canvas_push_appends_element_with_valid_bearer(tmp_path, monkeypatch):
     assert body["type"] == "text"
     assert body["id"]  # server assigned an id
 
-    assert len(main_mod._canvas_elements) == 1
-    stored = main_mod._canvas_elements[0]
+    assert len(_daniels()) == 1
+    stored = _daniels()[0]
     assert stored["content"] == "HVAC"
     assert stored["x"] == 42 and stored["y"] == 99
     assert stored["id"] == body["id"]
@@ -77,7 +87,7 @@ def test_canvas_push_rejects_unknown_type(tmp_path, monkeypatch):
     )
 
     assert response.status_code == 400
-    assert main_mod._canvas_elements == []
+    assert _daniels() == []
 
 
 def test_canvas_push_refuses_the_house_gateway_value_and_a_persons_key(tmp_path, monkeypatch):
@@ -95,7 +105,7 @@ def test_canvas_push_refuses_the_house_gateway_value_and_a_persons_key(tmp_path,
         refused = client.post("/canvas/push", json=body,
                               headers={"Authorization": f"Bearer {bearer}"})
         assert refused.status_code == 401, bearer
-    assert main_mod._canvas_elements == []
+    assert _daniels() == []
 
 
 # ── Render snapshot ──────────────────────────────────────────────────────────
@@ -127,14 +137,10 @@ def test_canvas_render_svg_empty_board(tmp_path, monkeypatch):
 
 def test_canvas_render_svg_includes_elements(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        main_mod,
-        "_canvas_elements",
-        [
+    _put_on_daniels_canvas([
             {"type": "path", "id": "p1", "d": "M10,10 L120,80", "color": "#c9a84c", "sw": 2},
             {"type": "text", "id": "t1", "x": 30, "y": 200, "content": "Capture", "color": "#2dd4bf"},
-        ],
-    )
+        ])
 
     response = client.get("/canvas/render.svg", headers=_DRAWER)
 
@@ -146,11 +152,7 @@ def test_canvas_render_svg_includes_elements(tmp_path, monkeypatch):
 
 def test_canvas_render_svg_escapes_text(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        main_mod,
-        "_canvas_elements",
-        [{"type": "text", "id": "t1", "x": 0, "y": 0, "content": "a < b & c"}],
-    )
+    _put_on_daniels_canvas([{"type": "text", "id": "t1", "x": 0, "y": 0, "content": "a < b & c"}])
 
     response = client.get("/canvas/render.svg", headers=_DRAWER)
 
@@ -207,7 +209,9 @@ def _authed_submit_client(tmp_path, monkeypatch):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
     monkeypatch.setenv("COMMS_BEARER_TOKEN", "house-token")
     monkeypatch.setenv("MIND_NAME", "skippy")
-    monkeypatch.setattr(main_mod, "_canvas_elements", [{"type": "path", "id": "p1", "d": "M0,0 L5,5"}])
+    monkeypatch.setenv("CANVAS_STATE_PATH", str(tmp_path / "canvas_state.json"))
+    monkeypatch.setattr(main_mod, "_canvas_by_owner", {})
+    _put_on_daniels_canvas([{"type": "path", "id": "p1", "d": "M0,0 L5,5"}])
     monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeClient)
     _FakeClient.last = None
     user = run(auth.create_user("daniel", "secret-pass", is_admin=True, replace=True))
@@ -296,3 +300,49 @@ async def _resolved(value):
 
 def _as_coroutine(value):
     return _resolved(value)
+
+
+# ── Each person's canvas is their own (feature 980, story 971) ───────────────
+
+
+def _signed_in(username: str, *, admin: bool = False):
+    import auth
+
+    user = run(auth.create_user(username, "secret-pass", is_admin=admin, replace=True))
+    client = TestClient(main_mod.app, base_url="https://testserver")
+    client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
+    return client
+
+
+def _on_the_wire(client, path):
+    cookie = "; ".join(f"{c.name}={c.value}" for c in client.cookies.jar)
+    return client.websocket_connect(path, headers={"cookie": cookie})
+
+
+def test_a_person_asking_for_anothers_canvas_by_its_address_is_refused(tmp_path, monkeypatch):
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    from .mind_key_support import a_mind_with_a_key
+
+    client = _client(tmp_path, monkeypatch)
+    a_mind_with_a_key("sloans-draw-key", "sloans-drawer", owner="sloan")
+    client.post("/canvas/push", headers={"Authorization": "Bearer draw-token"},
+                json={"type": "text", "x": 1, "y": 2, "content": "daniels secret"})
+    sloan = _signed_in("sloan")
+
+    assert sloan.get("/canvas", params={"person": "daniel"}).status_code == 404
+    refused = sloan.get("/canvas/render.svg", params={"person": "daniel"})
+    assert refused.status_code == 404 and "daniels secret" not in refused.text
+    # A mind holding its own key is on its owner's canvas and no other.
+    by_key = client.get("/canvas/render.svg", params={"person": "sloan"},
+                        headers={"Authorization": "Bearer draw-token"})
+    assert by_key.status_code == 404
+    with _on_the_wire(sloan, "/ws/canvas?person=daniel") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "error" and "daniels secret" not in str(first)
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    # What Daniel drew is untouched, and Sloan's own canvas is empty.
+    assert [e["content"] for e in _daniels()] == ["daniels secret"]
+    assert "daniels secret" not in sloan.get("/canvas/render.svg").text

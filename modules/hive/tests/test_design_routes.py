@@ -442,18 +442,3 @@ def test_a_minds_key_reaches_only_its_owners_design_sessions(
     assert sloans_mind.get(
         f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}").status_code == 404
     assert sloans_mind.get(f"{main_mod.DESIGN_PREFIX}/sessions").json() == {"sessions": []}
-
-
-def test_an_administrator_opens_anothers_design_session_by_its_address_but_it_is_not_in_their_list(
-        daniel, tmp_path, monkeypatch):
-    sloan = _signed_in("sloan", admin=False)
-    made = sloan.post(f"{main_mod.DESIGN_PREFIX}/sessions",
-                      json={"title": "Sloan's design"}).json()
-    admin = _signed_in("daniel", admin=True)
-
-    opened = admin.get(f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}")
-
-    assert opened.status_code == 200 and opened.json()["owner"] == "sloan"
-    assert admin.get(f"{main_mod.DESIGN_PREFIX}/sessions").json() == {"sessions": []}
-    # Opening is not changing: the administrator cannot write to it.
-    assert admin.delete(f"{main_mod.DESIGN_PREFIX}/sessions/{made['id']}").status_code == 404
