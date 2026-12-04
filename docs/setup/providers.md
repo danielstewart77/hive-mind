@@ -68,11 +68,11 @@ Or via slash command from any client: `/model claude-opus-5`, `/model qwen35-131
 
 ## DSH: use the Responses API for GPT-6.1 Terra
 
-A proxy can accept plain text through Chat Completions but return HTTP 400 (`missing_required_parameter` on `input[n].content`) after a tool call. This happens when its Chat-to-Responses translator adds an empty assistant message alongside the tool call. If the model is available through the proxy's native `/v1/responses` endpoint, DSH can use that route directly.
+On one Hive deployment, GPT-6.1 Terra answered plain text through Chat Completions, then returned HTTP 400 (`missing_required_parameter` on `input[n].content`) in a conversation with tool use. The same model worked through the proxy's native `/v1/responses` endpoint. The error alone does not establish which request item was missing content.
 
-For one mind using the default Hive proxy profile, use the [GPT-6.1 Terra overlay](../../minds/example/dsh-proxy-terra-responses.patch.yml) as that mind's `minds/<name>/.dsh/profiles/hive/cordis.patch.yml`. Back up the current file first. If the profile already has custom entries, merge the route into its existing `llm-pi-ai` provider settings, preserving any other configured providers. Leave direct or custom provider profiles on their existing configuration.
+For a mind with that symptom on the default Hive proxy profile, back up its `minds/<name>/.dsh/profiles/hive/cordis.patch.yml` and use the [GPT-6.1 Terra overlay](../../minds/example/dsh-proxy-terra-responses.patch.yml) as an opt-in workaround. The overlay replaces the whole `llm-pi-ai` configuration row. Compare it with the installed Hive bundle and preserve all of that row's settings, including reasoning effort and retry policy where present. If the mind already has a provider overlay, edit its existing provider route in place so other providers and settings are kept. Leave direct and custom provider profiles as they are.
 
-The overlay changes the transport when the DSH process starts with `gpt-6.1-terra` as its opening model. Processes opened on other models keep Chat Completions. A delegate that inherits the same provider in a Terra process also uses Responses; a delegate that requires Chat Completions needs its own provider route.
+The overlay checks the opening model (`DSH_MODEL`) once at process startup. Only `gpt-6.1-terra` selects Responses; other opening models keep Chat Completions. All model calls that share that provider route in a Terra process, including delegates, use Responses. A delegate that needs Chat Completions requires a separate provider route.
 
 After saving, start a new DSH process for the affected terminal and reopen the same conversation. Detaching the browser alone can leave the old process running. Reopening the conversation with a fresh process uses its saved history. To roll back, restore the backed-up profile and reload the DSH process again.
 

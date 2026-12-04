@@ -1,11 +1,12 @@
-# Stash: route terminal sessions opened on GPT-6.1 Terra directly to Responses.
-# Keep the other opening models on the Hive bundle's Chat Completions route.
+# Optional Hive proxy overlay for DSH processes opened on GPT-6.1 Terra.
+# A patch replaces the whole provider config. Keep the other settings from
+# the installed Hive bundle's llm-pi-ai row when adapting this example.
 - id: llm-pi-ai
   config:
     providers:
       hive-proxy:
         displayName: Hive inference proxy
-        apiKeyEnv: HIVE_PROXY_KEY
+        apiKeyEnv: HIVE_PROXY_KEY  # secret-guard: allow — a variable name, not a value
         api: !!js >-
           process.env.DSH_MODEL === 'gpt-6.1-terra' ? 'openai-responses' : 'openai-completions'
         baseURL: !!js process.env.DSH_PROXY_BASE_URL
@@ -13,3 +14,12 @@
           X-Hive-Harness: dsh
         defaultContextWindow: !!js Number(process.env.DSH_MODEL_CONTEXT_WINDOW) || undefined
         defaultInput: [text, image]
+        reasoning: !!js process.env.DSH_REASONING_EFFORT || undefined
+        retryPolicy:
+          mode: normal
+          maxRetries: 3
+          retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, PI_AI_ERROR]
+          backoff:
+            initialDelayMs: 4000
+            maxDelayMs: 30000
+            jitterRatio: 0.2
