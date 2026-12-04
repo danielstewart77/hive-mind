@@ -17,7 +17,7 @@ window.addEventListener("DOMContentLoaded", async function () {
     const tbody = document.getElementById("minds-table");
     let minds = [];
     const picker = document.getElementById("mind-owner");
-    const NOBODY = "\u0000nobody";
+    const NOBODY = "*nobody*";
     // One person is one choice however their name is capitalised.
     function ownerKey(mind) { return String(mind.owner || "").trim().toLowerCase(); }
     function fillPicker() {

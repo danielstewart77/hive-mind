@@ -360,9 +360,9 @@ async def _canvas_of(owner: str) -> list[dict]:
                 raise CanvasUnavailable(
                     "The hive has a canvas from before each person had one, "
                     "and no one was named as its owner when the database was "
-                    "updated, so it is not shown to anyone. Apply the "
-                    "database update again, naming the person with "
-                    "--board-owner NAME.")
+                    "updated, so it is not shown to anyone. The database update "
+                    "will not run again; an operator must set the setting "
+                    "canvas.existing_owner to the person's username.")
             if first == key:
                 elements = _read_canvas_file(legacy)
     _canvas_by_owner[key] = elements
