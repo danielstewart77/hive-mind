@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import sys
 from pathlib import Path
@@ -203,6 +204,23 @@ def test_mind_lucent_hooks_and_console_carry_the_one_proxy_key_and_the_proxy_add
         assert hive_mind_env.proxy() == (proxy, key)
     finally:
         sys.modules.pop("hive_mind_env", None)
+
+
+def test_the_installed_mind_can_write_the_installs_generated_skills_folder_and_reach_the_console(
+        tmp_path):
+    """The mind the installer makes is the one told to set a workflow up: it
+    writes the generated skills into the install's one skills folder and adds
+    them to roles on the console. Its code is read-only, so the folder is a
+    mount of its own, and one the installing user owns."""
+    inst = installer_at(tmp_path, answers(pieces=["console"]))
+    mind = render(inst)["services"]["wren"]
+
+    folder = inst.home.root / "install" / "workflow-skills"
+    mount = {v["target"]: v for v in mind["volumes"]}["/usr/src/app/install/workflow-skills"]
+    assert mount["source"] == str(folder)
+    assert not mount.get("read_only")
+    assert folder.is_dir() and folder.stat().st_uid == os.getuid()
+    assert mind["environment"]["HIVE_SITE_URL"] == "http://hive-site:8710"
 
 
 def test_services_build_from_hive_minds_modules_and_minds_cannot_read_them(tmp_path):

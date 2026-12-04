@@ -143,6 +143,10 @@ def mind_key_var(mind: str) -> str:
 #: Where a mind's key folder appears inside the mind, and the file in it
 #: (the same as the console's mind_key_files; hive-mind's core/mind_key reads it).
 KEY_MOUNT = "/run/mind-key"
+#: The install's folder of generated skills, relative both to the install
+#: folder on the host and to the code inside a mind. The console spells the
+#: same two places in `configuration_data.WORKFLOW_SKILLS_*`.
+WORKFLOW_SKILLS = "install/workflow-skills"
 KEY_FILE = "key"
 #: Where the console sees the key root, read-write.
 CONSOLE_KEY_ROOT = "/mind_keys"
@@ -584,6 +588,16 @@ def render(home: Home, answers: dict, host: Host) -> Rendered:
     mind_dir = home.mind(mind)
     app_mind = f"{APP}/minds/{mind}"
     mountpoints.append(repo("hive-mind") / "minds" / mind)
+    # The install's one folder of generated skills (minds/skills_api.py,
+    # the set-up-a-workflow skill), over the read-only code at the path every
+    # mind looks for it. Writable here: the mind this installer makes is
+    # defined in this file, which the console does not rewrite when a role is
+    # given, so the console cannot make it writable later the way it does for
+    # a mind of its own. The source is the folder the console attaches to the
+    # minds it makes, and naming it here is what creates it as the installing
+    # user instead of leaving it to Docker, which makes it root's.
+    skills_dir = home.root / WORKFLOW_SKILLS
+    mountpoints.append(repo("hive-mind") / WORKFLOW_SKILLS)
     mind_env = {
         "MIND_NAME": mind, "MIND_ID": str(answers.get("mind_id") or ""),
         "HIVE_PROJECT_DIR": APP, "CLAUDE_CONFIG_DIR": f"{app_mind}/.claude",
@@ -611,6 +625,11 @@ def render(home: Home, answers: dict, host: Host) -> Rendered:
         mind_env["MIND_KEY_FILE"] = f"{KEY_MOUNT}/{KEY_FILE}"
     if "tools" in pieces:
         mind_env.update({"HIVE_TOOLS_URL": tools.URL})
+    if "console" in pieces:
+        # Where the console is: the roles tool the set-up-a-workflow skill
+        # runs reads it, and presents this mind's own key there. The address
+        # grants nothing; the console decides by the role the mind holds.
+        mind_env["HIVE_SITE_URL"] = f"http://{CONSOLE}:{CONSOLE_PORT}"
     svc = base(mind, image="hive/mind:local", needs=(COMMS, LUCENT), build=mind_build, env=mind_env)
     svc["container_name"] = f"hive-mind-{mind}"
     svc["working_dir"] = APP
@@ -620,7 +639,8 @@ def render(home: Home, answers: dict, host: Host) -> Rendered:
                       # over its own folder, so the mind cannot remove its own
                       # protection (story 891, Daniel's 7:27 PM rule).
                       bind(mind_dir / "container", f"{app_mind}/container", "ro"),
-                      bind(home.dsh, dsh.MOUNT, "ro")]
+                      bind(home.dsh, dsh.MOUNT, "ro"),
+                      bind(skills_dir, f"{APP}/{WORKFLOW_SKILLS}")]
     if one_key:
         # This mind's key folder, and no other mind's, read-only: replacing the
         # key is a file write by the console and needs no recreate.
