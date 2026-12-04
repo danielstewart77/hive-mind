@@ -41,7 +41,11 @@ DECLARE
 BEGIN
   SELECT count(*) INTO orphans FROM board.work_items WHERE owner IS NULL;
   IF orphans = 0 THEN
-    RAISE NOTICE 'step 24: the board has no rows, so none were given to anyone';
+    IF EXISTS (SELECT 1 FROM board.work_items) THEN
+      RAISE NOTICE 'step 24: every board row already has an owner, so none were given to anyone';
+    ELSE
+      RAISE NOTICE 'step 24: the board has no rows, so none were given to anyone';
+    END IF;
     RETURN;
   END IF;
 
