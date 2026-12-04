@@ -116,6 +116,53 @@ def test_waiting_rename_can_be_cancelled_without_changing_the_mind(rename_setup,
     assert not mind_rename.reserved('renamed')
 
 
+def test_mind_page_can_continue_an_approved_rename_after_the_terminal_is_suspended(
+    rename_setup, monkeypatch,
+):
+    import mind_rename
+    from browser_page import browser
+    from playwright.sync_api import expect
+
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'RENAME_DIR', root / 'rename-operations')
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    operation_id = str(uuid.uuid4())
+    mind_rename.save({
+        'operation_id': operation_id, 'mind_id': ident,
+        'old': 'original', 'new': 'renamed', 'requester': 'daniel',
+        'project_path': str(root), 'created_at': 1, 'status': 'waiting_idle',
+        'detail': 'Release or suspend this Mind’s terminal before renaming',
+    })
+    state.update(stage='authorized', gate_status='waiting')
+    origin = str(admin.base_url).rstrip("/")
+    endpoint = f'/api/minds/{ident}/rename/recover'
+    with browser(admin) as context:
+        page = context(1366, 900).new_page()
+        page.goto(f'{origin}/minds/{ident}')
+        expect(page.locator('#mind-rename-status')).to_contain_text('Waiting for this Mind to become idle')
+        button = page.get_by_role('button', name='Continue rename')
+        expect(button).to_be_visible()
+
+        def terminal_suspended(route):
+            state['gate_status'] = 'prepared'
+            route.fallback()
+
+        page.route('**' + endpoint, terminal_suspended)
+        with page.expect_request(
+            lambda request: request.method == 'POST' and request.url == origin + endpoint,
+        ):
+            button.click()
+        page.wait_for_function(
+            """async (id) => {
+                const response = await fetch('/api/minds/' + id + '/rename');
+                return response.ok && (await response.json()).status === 'success';
+            }""",
+            arg=ident,
+        )
+
+    assert testing.run(core.get_mind(ident))['name'] == 'renamed'
+
+
 def test_invalid_or_occupied_name_creates_no_rename(rename_setup, monkeypatch):
     import mind_rename
     admin, ident, root, transport, _, _ = rename_setup

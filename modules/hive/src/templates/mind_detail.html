@@ -43,14 +43,18 @@ window.addEventListener("DOMContentLoaded", async function () {
     const renameSection = document.getElementById("mind-rename");
     const renameStatus = document.getElementById("mind-rename-status");
     const renameSubmit = document.getElementById("mind-rename-submit");
+    const renameRecover = document.getElementById("mind-rename-recover");
     function paintRename(result) {
+        window.clearTimeout(renameTimer);
         const pending = !["none", "success", "failed", "cancelled"].includes(result.status);
         if (pending) renameWasPending = true;
         if (result.status !== "none") renameSection.hidden = false;
         renameStatus.textContent = result.detail || "";
         renameSubmit.disabled = pending;
         document.getElementById("mind-rename-name").disabled = pending;
-        document.getElementById("mind-rename-recover").hidden = result.status !== "recovery_required";
+        const waitingIdle = result.status === "waiting_idle";
+        renameRecover.hidden = !waitingIdle && result.status !== "recovery_required";
+        renameRecover.textContent = waitingIdle ? "Continue rename" : "Retry recovery";
         document.getElementById("mind-rename-cancel").hidden = !["reserving", "waiting_approval", "waiting_idle"].includes(result.status);
         document.getElementById("mind-rename-approval").hidden = result.status !== "waiting_approval";
         if (result.status === "success" && renameWasPending) {
@@ -70,9 +74,11 @@ window.addEventListener("DOMContentLoaded", async function () {
         try { paintRename(await h.requestJson("/api/minds/" + encodeURIComponent(renameMindId) + "/rename", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: event.target.elements.name.value.trim().toLowerCase()})})); }
         catch (error) { renameStatus.textContent = error.message; renameSubmit.disabled = false; }
     });
-    document.getElementById("mind-rename-recover").addEventListener("click", async function () {
-        try { await h.requestJson("/api/minds/" + encodeURIComponent(renameMindId) + "/rename/recover", {method: "POST"}); pollRename(); }
+    renameRecover.addEventListener("click", async function () {
+        renameRecover.disabled = true;
+        try { await h.requestJson("/api/minds/" + encodeURIComponent(renameMindId) + "/rename/recover", {method: "POST"}); await pollRename(); }
         catch (error) { renameStatus.textContent = error.message; }
+        finally { renameRecover.disabled = false; }
     });
     document.getElementById("mind-rename-cancel").addEventListener("click", async function () {
         try { paintRename(await h.requestJson("/api/minds/" + encodeURIComponent(renameMindId) + "/rename/cancel", {method: "POST"})); }
