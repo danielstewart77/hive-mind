@@ -6,6 +6,7 @@ tools:
   - sub-minds
   - web
 skills:
+  - operate-hive-host
   - add-hive-tool
   - restart-service
   - set-up-a-workflow

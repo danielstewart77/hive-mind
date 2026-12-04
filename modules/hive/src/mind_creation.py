@@ -42,6 +42,7 @@ from fastapi import HTTPException
 import configuration_data
 import holder_credentials
 import mind_soul
+import operator_host
 import provider_data
 import store
 
@@ -53,6 +54,7 @@ CREATION_DIR = Path(os.environ.get("MIND_CREATION_DIR", "/data/mind-creations"))
 STEP_LABELS = {
     "provider": "its provider connection",
     "roles": "its role assignment",
+    "operator_host": "its Operator SSH authorization",
     "folder": "its folder",
     "credentials": "its credentials",
     "stack": "its line in the stack file",
@@ -247,6 +249,7 @@ async def unmake(
         "folder": lambda: asyncio.to_thread(
             configuration_data.remove_internal_mind, creation.name, creation.mind_id),
         "roles": lambda: store.set_mind_roles(creation.mind_id, []),
+        "operator_host": lambda: asyncio.to_thread(operator_host.revoke, creation.mind_id),
     }
     leftovers: list[str] = []
     for step in reversed(list(creation.done)):

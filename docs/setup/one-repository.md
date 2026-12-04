@@ -569,3 +569,5 @@ settings.
 - It does not move the edge minds: the edge repository names no hive-mind
   release and needs nothing from this story. Its surfaces pin moves to the
   published wheel after the tag (Part 2, step 12).
+
+Operator host administration is an opt-in feature. See [Operator host access](operator-host-access.md) for setup and migration of existing Minds.

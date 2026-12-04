@@ -37,6 +37,7 @@ import yaml
 
 import configuration_data
 import mind_mounts
+import operator_host
 
 #: The slug of the role whose holder writes the generated skills.
 OPERATOR_ROLE_SLUG = "operator"
@@ -230,13 +231,23 @@ def _edit_block(lines: list[str], name: str, key: str, change, append: list[str]
     return head + kept + lines[end:]
 
 
-def _wanted(volumes: list[str], environment: list[str], operator: bool) -> tuple[list[str], list[str]]:
+def _host_line(spec: str) -> bool:
+    fields = mind_mounts._spec_fields(spec)
+    return len(fields) >= 2 and fields[1].rstrip("/") == operator_host.CONTAINER_DIR
+
+
+def _wanted(volumes: list[str], environment: list[str], operator: bool,
+            host_volume: str | None) -> tuple[list[str], list[str]]:
     """The two lists as they must read, from what the fragment holds now."""
     host = configuration_data.WORKFLOW_SKILLS_HOST_PATH
     mode = "rw" if operator else "ro"
     line = f"{host}:{configuration_data.WORKFLOW_SKILLS_CONTAINER_PATH}:{mode}"
     new_volumes, seen = [], False
     for spec in volumes:
+        if _host_line(spec):
+            if host_volume and spec != host_volume:
+                raise AttachmentRefused("this mind already mounts the reserved Operator SSH directory")
+            continue
         if not _skills_line(spec):
             new_volumes.append(spec)
             continue
@@ -250,6 +261,8 @@ def _wanted(volumes: list[str], environment: list[str], operator: bool) -> tuple
         new_volumes.append(line)
     if not seen:
         new_volumes.append(line)
+    if host_volume:
+        new_volumes.append(host_volume)
     new_environment = []
     for item in environment:
         key = item.split("=", 1)[0]
@@ -269,11 +282,11 @@ def _wanted(volumes: list[str], environment: list[str], operator: bool) -> tuple
     return new_volumes, new_environment
 
 
-def _rewrite(original: str, name: str, operator: bool) -> str:
+def _rewrite(original: str, name: str, operator: bool, host_volume: str | None = None) -> str:
     document = yaml.safe_load(original)
     volumes = _entries(document, name, "volumes")
     environment = _entries(document, name, "environment")
-    want_volumes, want_environment = _wanted(volumes, environment, operator)
+    want_volumes, want_environment = _wanted(volumes, environment, operator, host_volume)
     if want_volumes == volumes and want_environment == environment:
         return original
 
@@ -285,10 +298,12 @@ def _rewrite(original: str, name: str, operator: bool) -> str:
 
     if want_volumes != volumes:
         line = next(spec for spec in want_volumes if _skills_line(spec))
+        added = [] if any(_skills_line(spec) for spec in volumes) else [line]
+        if host_volume:
+            added.append(host_volume)
         lines = _edit_block(lines, name, "volumes",
-                            lambda value: line if _skills_line(value) else value,
-                            [] if any(_skills_line(spec) for spec in volumes) else [line],
-                            newline)
+                            lambda value: line if _skills_line(value) else
+                            None if _host_line(value) else value, added, newline)
     if want_environment != environment:
         owned = (CREDENTIAL_VARIABLE, CONSOLE_VARIABLE)
         lines = _edit_block(
@@ -345,7 +360,7 @@ def _write(path: Path, expected: str, candidate: str) -> None:
         raise
 
 
-def reconcile(name: str, operator: bool) -> dict[str, Any]:
+def reconcile(name: str, operator: bool, host_volume: str | None = None) -> dict[str, Any]:
     """Make this mind's compose fragment say what its roles call for.
 
     Always the install's skills folder, `rw` and with the two environment
@@ -374,7 +389,7 @@ def reconcile(name: str, operator: bool) -> dict[str, Any]:
         # `newline=""`: a CRLF file is read, compared and written as it is.
         with open(path, encoding="utf-8", newline="") as stream:
             original = stream.read()
-        candidate = _rewrite(original, name, operator)
+        candidate = _rewrite(original, name, operator, host_volume)
         if candidate != original:
             _write(path, original, candidate)
             answer["changed"] = True

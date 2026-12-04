@@ -76,3 +76,22 @@ def test_resolve_also_drops_a_mind_key_an_earlier_install_left_in_the_installers
 
     assert "stale-old-key-0123456789" not in home.secrets.read_text()
     assert secrets_store.parse_env(home.secrets)["HIVE_SECRET_KEY"] == "keep-me"
+
+
+def test_only_the_console_mounts_the_operator_key_store_when_host_access_is_enabled(tmp_path, monkeypatch):
+    inst = installer_at(tmp_path, answers(pieces=["console", "tools"]))
+    host_key_dir = tmp_path / "host-operator"
+    host_key_dir.mkdir()
+    monkeypatch.setattr(compose, "OPERATOR_HOST_DIR", host_key_dir)
+
+    disabled = compose.render(inst.home, inst.answers, inst.host).compose["services"]
+    assert "HIVE_OPERATOR_HOST_ROOT" not in disabled[compose.CONSOLE]["environment"]
+
+    (host_key_dir / "known_hosts").write_text("test host pin\n")
+    enabled = compose.render(inst.home, inst.answers, inst.host).compose["services"]
+
+    attachments = [(name, v) for name, svc in enabled.items() for v in svc.get("volumes", [])
+                   if isinstance(v, dict) and v["source"] == str(host_key_dir)]
+    assert [(name, v["target"], v["read_only"]) for name, v in attachments] == [
+        (compose.CONSOLE, "/operator_host", False),
+    ]
