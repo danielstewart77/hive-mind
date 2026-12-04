@@ -1,3 +1,9 @@
+# The app tree as the build context has it, minus the Hive Tools source.
+FROM ubuntu:24.04 AS app-tree
+WORKDIR /tree
+COPY . .
+RUN rm -rf /tree/modules/hive-tools
+
 FROM ubuntu:24.04 AS mind
 
 WORKDIR /usr/src/app
@@ -96,7 +102,16 @@ RUN /opt/venv/bin/playwright install --with-deps chromium
 # --chown rather than a `chown -R` afterwards: a recursive chown rewrites every
 # file it touches, so the layer it writes is a second full copy of everything
 # COPY just brought in. See .dockerignore for what the context does not carry.
-COPY --chown=hivemind:hivemind . .
+#
+# The Hive Tools source is never in this image (story 891): it is the human-
+# approval boundary. The build context's own ignore file leaves modules/ out of a
+# build from a host folder, but Docker does not read that file for a build from a
+# git address, which copies the whole tree. So the tree is copied into a stage of
+# its own, the tools' source is deleted there, and only the result is copied
+# into this image: no layer of the image ever holds it, however the build starts.
+# A console-made mind also has an empty mount laid over the same path; neither
+# replaces the other.
+COPY --from=app-tree --chown=hivemind:hivemind /tree/ ./
 
 RUN mkdir -p /usr/src/app/data \
     && chown hivemind:hivemind /usr/src/app /usr/src/app/data

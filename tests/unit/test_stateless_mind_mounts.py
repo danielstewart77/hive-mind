@@ -1026,3 +1026,65 @@ def test_protect_names_a_missing_one_of_the_five_and_exits_1_rather_than_ending_
     assert code == 1
     problems = [p["entry"] for c in report["changes"] if c["mind"] == "host" for p in c["problems"]]
     assert problems == ["compose.override.yaml"]
+
+
+# --- the copy of the tools' source built into a mind's image (story 891) ---
+IMAGE_COPY = "/usr/src/app/modules/hive-tools"
+FROM_GITHUB = "https://github.com/danielstewart77/hive-mind.git#master"
+
+
+def _built_from(path: Path, context: str, tmpfs=()) -> None:
+    doc = yaml.safe_load(path.read_text())
+    (service,) = doc["services"].values()
+    service["build"] = {"context": context}
+    if tmpfs:
+        service["tmpfs"] = list(tmpfs)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+
+def test_a_newly_created_mind_built_from_github_with_no_empty_mount_is_named_with_the_path_even_when_it_mounts_no_checkout(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    ada = _fragment(root, "ada", _own(root, "ada"))
+    bea = _fragment(root, "bea", _own(root, "bea"))
+    _built_from(ada, FROM_GITHUB)
+    _built_from(bea, str(root))                       # built from a folder: its ignore file applies
+
+    code, report = _check(root, "--operators", "id-ada", capsys=capsys)   # ada is an operator
+
+    assert code == 1
+    image = [f for f in report["findings"] if f["kind"] == "image"]
+    assert [f["mind"] for f in image] == ["ada"]
+    assert IMAGE_COPY in image[0]["reasons"][0]
+
+
+def test_a_mind_built_from_github_passes_once_an_empty_mount_lies_over_the_image_copy(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _fragment(root, "ada", _own(root, "ada"))
+    _built_from(path, FROM_GITHUB, tmpfs=[f"{IMAGE_COPY}:size=1k,mode=0"])
+
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+
+    assert code == 0 and report["findings"] == []
+
+
+def test_hide_tools_gives_every_mind_built_from_github_the_empty_mount_and_says_which(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea", "cy"))
+    for name in ("ada", "bea"):
+        _built_from(_fragment(root, name, _own(root, name)), FROM_GITHUB)
+    cy = _fragment(root, "cy", _own(root, "cy"))
+    _built_from(cy, str(root))
+    before = cy.read_text()
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert {c["mind"]: c["add"] for c in out["changes"]} == {
+        "ada": [f"{IMAGE_COPY}:size=1k,mode=0"], "bea": [f"{IMAGE_COPY}:size=1k,mode=0"]}
+    for name in ("ada", "bea"):
+        doc = yaml.safe_load((root / "minds" / name / "container" / "compose.yaml").read_text())
+        assert f"{IMAGE_COPY}:size=1k,mode=0" in doc["services"][name]["tmpfs"]
+    assert cy.read_text() == before
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+    assert code == 0, report
+
