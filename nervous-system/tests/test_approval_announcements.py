@@ -140,3 +140,21 @@ def test_a_mind_cannot_report_on_another_minds_notice(world):
 
     assert refused.status_code == 404
     assert row["announce_state"] == "sending"
+
+
+def test_a_notice_taken_when_the_chat_lookup_fails_is_settled_as_not_delivered_and_not_left_taken(world, monkeypatch):
+    from hive_data import broker_ops
+
+    async def _database_down(*_a, **_k):
+        raise ConnectionError("lookup down")
+
+    with world() as client:
+        monkeypatch.setattr(broker_ops, "announcement_chat", _database_down)
+        got = client.get("/minds/bo/announcements", headers=_as(BO_KEY))
+        row = _run(fetch(
+            "SELECT announce_state, announce_detail FROM tools.hitl_requests "
+            "WHERE id = 'rq-bo'"))[0]
+
+    assert got.status_code == 500
+    assert row["announce_state"] == "failed"
+    assert "ConnectionError" in row["announce_detail"]

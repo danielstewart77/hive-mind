@@ -1496,7 +1496,19 @@ async def get_mind_announcements(request: Request, mind_id: str):
     waiting = await tools_ops.claim_announcements(str(row["name"]), int(time.time()))
     if not waiting:
         return []
-    where = await broker_ops.announcement_chat(row["mind_id"])
+    try:
+        where = await broker_ops.announcement_chat(row["mind_id"])
+    except Exception as exc:  # noqa: BLE001 - settled and said, never stuck
+        # The notices are already taken; leaving them taken would lose them
+        # without a word. Each is settled as not delivered, with the reason.
+        reason = (f"the gateway could not look up the chat to announce to "
+                  f"({type(exc).__name__}).")
+        for item in waiting:
+            await tools_ops.settle_announcement(
+                item["id"], False, reason, caller_mind=str(row["name"]))
+        log.exception("approval notices for %s could not be routed",
+                      row["name"])
+        raise HTTPException(500, reason)
     out = []
     for item in waiting:
         if not where["chat_ref"]:

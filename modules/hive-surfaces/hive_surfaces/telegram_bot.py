@@ -2566,6 +2566,13 @@ async def _announcement_poll_source(app) -> None:
                     continue
                 items = await resp.json()
             for item in items or []:
+                if not isinstance(item, dict):
+                    log_event(
+                        log, "surface.announcements.poll.malformed",
+                        level=logging.WARNING, surface="telegram", url=url,
+                        item_type=type(item).__name__,
+                    )
+                    continue
                 request_id = str(item.get("request_id") or "")
                 text = item.get("text")
                 try:

@@ -109,7 +109,7 @@ class HITLRefused(Exception):
             # waiting for a message that was never sent.
             self.message += (
                 f" The approval request could not be announced on chat: "
-                f"{unannounced} Say so, so it can be fixed.")
+                f"{unannounced.rstrip('.')}. Say so, so it can be fixed.")
         super().__init__(self.message)
 
 
@@ -175,8 +175,11 @@ async def _check_hitl(
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":
         return caller_mind
+    # A person who denied it plainly knew of it, so a notice the bot had not
+    # yet sent is no fault worth telling the mind; one that failed is.
     raise HITLRefused(request_id, status, decided_by, wait_seconds(),
-                      await _unannounced(request_id))
+                      await _unannounced(request_id,
+                                         only_failed=status == "denied"))
 
 
 def wait_seconds() -> int:
@@ -588,7 +591,7 @@ async def announce_approval(tool_name: str, caller_mind: str,
                         "be recorded either", request_id, exc_info=True)
 
 
-async def _unannounced(request_id: str) -> str | None:
+async def _unannounced(request_id: str, only_failed: bool = False) -> str | None:
     """Why the owner was not told on chat about a request that ended without
     a yes, or None when they were. Said to the mind that asked."""
     try:
@@ -604,6 +607,8 @@ async def _unannounced(request_id: str) -> str | None:
         return None
     if state == "failed":
         return str(row.get("announce_detail") or "no reason was recorded.")
+    if only_failed:
+        return None
     if state in ("queued", "sending"):
         return ("the mind's chat bot did not confirm it was sent before "
                 "this ended.")

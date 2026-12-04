@@ -155,3 +155,23 @@ async def test_a_mind_with_no_owner_is_refused_with_a_plain_reason_and_nothing_i
     assert "orphan has no owner" in reply.json()["detail"]
     assert "did not run" in reply.json()["detail"]
     assert count[0][0] == 0
+
+
+async def test_an_owner_who_denies_before_the_bot_has_said_it_does_not_make_the_mind_report_a_fault(
+        db_conn: RawSQL, held: None) -> None:
+    """The notice is still waiting for the bot's next poll when erin denies on
+    the hive site. She plainly knew, so the refusal is her denial and nothing
+    more."""
+    bo = await _a_mind("bo", "erin", chat="222")
+    erin = await generate_person_key("erin", admin=True)
+    _, client = await an_app()
+    with patch("tools.gmail._get_gmail_service"):
+        call = _ask(client, bo)
+        request_id = await the_waiting_request(5.0)
+        await client.post(f"/hitl/{request_id}/respond",
+                          json={"action": "deny"}, headers=bearer(erin))
+        reply = await asyncio.wait_for(call, 5)
+
+    assert reply.status_code == 403
+    assert reply.json()["error"].startswith("Refused: erin denied")
+    assert "could not be announced" not in reply.json()["error"]

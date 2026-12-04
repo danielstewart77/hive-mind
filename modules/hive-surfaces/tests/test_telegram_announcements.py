@@ -127,3 +127,13 @@ async def test_a_send_that_keeps_failing_on_the_network_is_reported_after_its_re
 
     (_url, report), = gateway.reports
     assert report["delivered"] is False and "Bad Gateway" in report["detail"]
+
+
+async def test_one_malformed_item_does_not_cost_the_notices_after_it(
+        monkeypatch) -> None:
+    monkeypatch.setenv("MIND_ID", "m-bo")
+    gateway, bot = _Gateway(["not a notice", NOTICE]), _Bot()
+
+    await _run(gateway, bot)
+
+    assert bot.sent == [(222, "Requested by: bo")]
