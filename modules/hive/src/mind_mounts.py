@@ -1006,7 +1006,10 @@ def save_mounts(
         parsed = yaml.safe_load(candidate)
         after = _service_volumes(parsed, target.service)
     except (yaml.YAMLError, ValueError) as exc:
-        raise ValueError(f"That save would leave the fragment unreadable: {exc}") from exc
+        raise ValueError(
+            "That save would leave this Mind's container file unreadable, so nothing was "
+            f"written: {exc}. The file has to be fixed by hand on the host, so ask an "
+            "operator to look at it before saving again.") from exc
     dropped = [spec for spec in infrastructure if spec not in after]
     if dropped:
         raise ValueError(

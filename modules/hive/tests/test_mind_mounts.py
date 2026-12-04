@@ -799,3 +799,43 @@ def test_a_newly_created_mind_given_the_dev_folder_still_hides_the_tools_source(
 
     assert response.status_code == 200, response.json()
     assert TOOLS_MASK in _tmpfs(client)
+
+
+IMAGE_MASK = "/usr/src/app/modules/hive-tools:size=1k,mode=0"
+
+
+def _as_a_mind_laid_out_the_older_way(client):
+    """The fragment the console wrote before lists sat at the depth of their
+    keys: the tools' mask is already in it, under an indented tmpfs list."""
+    client.fragment.write_text(FRAGMENT.replace(
+        "      - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro\n", "      - ./checkout:/usr/src/app:ro\n").replace(
+        "    restart: unless-stopped\n",
+        "    tmpfs:\n      - /tmp:exec,mode=1777\n      - " + IMAGE_MASK + "\n"
+        "    restart: unless-stopped\n"))
+
+
+def test_a_mind_laid_out_the_older_way_keeps_its_empty_mount_over_the_tools_source_through_three_saves(client):
+    _as_a_mind_laid_out_the_older_way(client)
+
+    assert _save(client, [{"root": "dev", "path": "hive_mind", "writable": False}]).status_code == 200
+    assert IMAGE_MASK in _tmpfs(client)
+    assert _save(client, [{"root": "dev", "path": "hive_mind", "writable": False}]).status_code == 200
+    assert IMAGE_MASK in _tmpfs(client)
+    assert _save(client, []).status_code == 200
+
+    assert _tmpfs(client).count(IMAGE_MASK) == 1
+    assert "/tmp:exec,mode=1777" in _tmpfs(client)
+
+
+def test_a_mind_laid_out_the_new_way_keeps_its_empty_mount_over_the_tools_source_through_three_saves(
+        client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+    _as_the_console_writes_a_new_mind(client)
+
+    assert _save(client, [{"root": "dev", "path": "hive_mind/modules", "writable": False}]).status_code == 200
+    assert _save(client, [{"root": "dev", "path": "hive_mind/modules", "writable": False}]).status_code == 200
+    assert _save(client, []).status_code == 200
+
+    assert _tmpfs(client).count(IMAGE_MASK) == 1
+    assert "/tmp" in _tmpfs(client)

@@ -1402,6 +1402,14 @@ window.addEventListener("DOMContentLoaded", async function () {
                 status.textContent = "";
                 refusal.textContent = "The folders were not saved. " + error.message;
                 refusal.hidden = false;
+            } else if (error.status === 502) {
+                // Written, but the container was not replaced: said in the same
+                // block, and the page read again so the next save carries the
+                // revision that was just written rather than a stale one.
+                status.textContent = "";
+                refusal.textContent = error.message;
+                refusal.hidden = false;
+                await renderMounts(mountsState.name);
             } else {
                 status.textContent = error.message;
             }

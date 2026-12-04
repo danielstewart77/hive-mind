@@ -4041,6 +4041,13 @@ async def api_mind_mount_folder_create(
     return created
 
 
+def _log_recreate_failed(user: dict, name: str, reason: str) -> None:
+    """A folder save that was written but whose container was not replaced."""
+    log_event(
+        log, "mind.mounts.recreate_failed", level=logging.WARNING, **_actor_fields(user),
+        mind_name=name, reason=reason)
+
+
 @app.put("/api/minds/{name}/mounts")
 async def api_mind_mounts_update(
     name: str, request: Request, user: dict = Depends(require_auth)
@@ -4102,6 +4109,7 @@ async def api_mind_mounts_update(
             timeout=310.0,
         )
     except HTTPException as exc:
+        _log_recreate_failed(user, name, str(exc.detail))
         raise HTTPException(status_code=502, detail=written + str(exc.detail)) from exc
     if recreate.get("hitl_request_id"):
         await console_access.record_operation_from(recreate, user)
@@ -4117,11 +4125,9 @@ async def api_mind_mounts_update(
             **state,
         }
     if recreate.get("error") or recreate.get("status") == "error":
-        raise HTTPException(
-            status_code=502,
-            detail=written
-            + str(recreate.get("error") or recreate.get("stderr") or "no detail"),
-        )
+        reason = str(recreate.get("error") or recreate.get("stderr") or "no detail")
+        _log_recreate_failed(user, name, reason)
+        raise HTTPException(status_code=502, detail=written + reason)
     return {"saved": True, "recreated": True, **state}
 
 
