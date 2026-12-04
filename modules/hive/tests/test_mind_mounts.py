@@ -761,3 +761,41 @@ def test_a_mind_whose_dev_root_is_not_set_is_refused_rather_than_left_unhidden(c
 
     assert response.status_code == 400, response.json()
     assert "cannot tell where the tools' source sits" in response.json()["detail"]
+
+
+def _as_the_console_writes_a_new_mind(client):
+    """The mind's container file replaced by the one the console itself writes
+    for a mind it creates (its lists sit at the depth of their own keys)."""
+    import shutil
+    shutil.rmtree(client.fragment.parents[1])
+    configuration_data.scaffold_internal_mind(
+        "atlas", mind_id="id-atlas", harness="claude_cli", provider="anthropic",
+        default_model="claude-sonnet-5", owner="daniel")
+    return client.fragment
+
+
+def test_granting_the_modules_folder_to_a_newly_created_mind_is_saved_and_hides_the_tools_source_in_it(
+        client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+    _as_the_console_writes_a_new_mind(client)
+
+    response = _save(client, [{"root": "dev", "path": "hive_mind/modules", "writable": False}])
+
+    assert response.status_code == 200, response.json()
+    assert "${HOST_DEV_DIR}/hive_mind/modules:/mnt/dev/modules:ro" in _volumes(client)
+    assert "/mnt/dev/modules/hive-tools:size=1k,mode=0" in _tmpfs(client)
+    # What the console laid over the mind's checkout and its temp folder stays.
+    assert "/usr/src/app/modules/hive-tools:size=1k,mode=0" in _tmpfs(client)
+    assert "/tmp" in _tmpfs(client)
+
+
+def test_a_newly_created_mind_given_the_dev_folder_still_hides_the_tools_source(client, monkeypatch):
+    _checkout_inside_dev(monkeypatch)
+    (client.dev / "hive_mind" / "modules" / "hive-tools").mkdir(parents=True)
+    _as_the_console_writes_a_new_mind(client)
+
+    response = _save(client, [{"root": "dev", "path": "", "writable": True}])
+
+    assert response.status_code == 200, response.json()
+    assert TOOLS_MASK in _tmpfs(client)
