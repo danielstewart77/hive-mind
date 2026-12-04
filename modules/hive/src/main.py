@@ -941,18 +941,65 @@ async def require_admin_or_route_bearer(request: Request) -> dict:
     return await require_auth(request)
 
 
+async def _board_owner_of_mind(name: str) -> str:
+    """The person who owns the mind whose key this was, from the hive
+    database, or a plain refusal.
+
+    A mind with no owner has no board to write to and is never handed a
+    shared one: it is refused, and the reason says why, so the mind can tell
+    its user.
+    """
+    from hive_data import core
+
+    mind = await core.get_mind_by_id_or_name(name)
+    owner = auth.normalize_username(str((mind or {}).get("owner") or ""))
+    if not owner:
+        raise HTTPException(
+            status_code=403,
+            detail=(f"The mind {name} has no owner, so it has no board to "
+                    "work on. Ask its person to give it an owner."))
+    return owner
+
+
+async def board_person(request: Request) -> dict:
+    """Whose board this request is on, named before any board work runs.
+
+    A signed-in person works on their own board, administrator or not. A
+    mind presenting its own key works on the board of the person who owns
+    that mind, and never on anyone else's. The route table has already
+    verified the credential; this only decides which board it opens.
+    """
+    via = route_access.bearer_of(request)
+    if via in _BEARER_USERS:
+        name = route_access.identity_of(request)
+        if not name:
+            raise HTTPException(
+                status_code=403,
+                detail="That key is not a mind's own key, so it has no board.")
+        owner = await _board_owner_of_mind(name)
+        kanban_data.act_as(owner, administrator=False)
+        return {"username": name, "via": "bearer", "board_owner": owner}
+    user = await require_auth(request)
+    username = auth.normalize_username(str(user.get("username") or ""))
+    kanban_data.act_as(username, administrator=bool(user.get("is_admin")))
+    return user
+
+
 @app.get("/api/kanban/relations/{record_id}")
 async def api_kanban_relations(
         record_id: str,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     del user
     return await _kanban_call(kanban_data.item_relations, record_id)
 
 
 @app.get("/kanban/item/{record_id}", response_class=HTMLResponse)
 async def kanban_item_page(request: Request, record_id: str):
-    if not await get_current_user_from_request(request):
+    user = await get_current_user_from_request(request)
+    if not user:
         return _login_redirect_for(request)
+    kanban_data.act_as(str(user.get("username") or ""),
+                       administrator=bool(user.get("is_admin")))
     try:
         record = await kanban_data.find_item(record_id)
     except KeyError as exc:
@@ -1033,13 +1080,13 @@ async def _kanban_call(function, *args, **kwargs):
 
 @app.get("/api/kanban/data")
 async def api_kanban_data(
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     del user
     return await _kanban_call(kanban_data.get_data)
 
 
 @app.get("/api/kanban/board")
-async def api_kanban_board(user: dict = Depends(require_auth)):
+async def api_kanban_board(user: dict = Depends(board_person)):
     """The board and every row's order number, from one read, for the page
     that draws one in the order of the other."""
     del user
@@ -1048,7 +1095,7 @@ async def api_kanban_board(user: dict = Depends(require_auth)):
 
 @app.get("/api/kanban/numbers")
 async def api_kanban_numbers(
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     del user
     return await _kanban_call(kanban_data.backlog_numbers)
 
@@ -1061,7 +1108,7 @@ _SINGULAR = {"epics": "epic", "features": "feature", "stories": "story", "tasks"
 @app.get("/api/kanban/{kind}/{record_id}/descendants")
 async def api_kanban_descendants(
         kind: str, record_id: str,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     """What a delete of this row would take with it, counted now.
 
     The page asks immediately before it puts the number in front of Daniel.
@@ -1080,7 +1127,7 @@ async def api_kanban_descendants(
 @app.post("/api/kanban/tasks")
 async def api_kanban_create(
         request: Request,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     del user
     kind = request.url.path.rsplit("/", 1)[-1]
     fields = _KANBAN_CREATE_FIELDS[kind]
@@ -1096,7 +1143,7 @@ async def api_kanban_create(
 @app.patch("/api/kanban/{kind}/{record_id}")
 async def api_kanban_update(
         kind: str, record_id: str, request: Request,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     del user
     if kind not in _KANBAN_UPDATE_FIELDS:
         raise HTTPException(status_code=404, detail="Kanban resource not found")
@@ -1129,7 +1176,7 @@ async def api_kanban_update(
 @app.delete("/api/kanban/{kind}/{record_id}")
 async def api_kanban_delete(
         kind: str, record_id: str, only_if_empty: bool = False,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     """Remove a row and everything under it.
 
     `?only_if_empty=true` refuses a row with anything under it, decided
@@ -1171,7 +1218,7 @@ def _attachment_disposition(disposition: str, filename: str) -> str:
 @app.get("/api/kanban/items/{record_id}/attachments")
 async def api_kanban_attachments(
         record_id: str,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     """This item's attachments, oldest first, without their bytes."""
     del user
     return await _kanban_call(kanban_data.list_attachments, record_id)
@@ -1186,7 +1233,7 @@ _ATTACHMENT_ENVELOPE_BYTES = 64 * 1024
 @app.post("/api/kanban/items/{record_id}/attachments")
 async def api_kanban_attachment_upload(
         record_id: str, request: Request,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     """Keep a file against this item, and answer with what was kept.
 
     Anything but a 200 means the file was not kept, and says why: an empty
@@ -1244,7 +1291,7 @@ async def api_kanban_attachment_upload(
 @app.get("/api/kanban/items/{record_id}/attachments/{attachment_id}")
 async def api_kanban_attachment(
         record_id: str, attachment_id: int,
-        user: dict = Depends(require_admin_or_route_bearer)):
+        user: dict = Depends(board_person)):
     """One attachment's bytes, as the type its own bytes decided.
 
     An image is shown in place; anything else is only ever a download, so a
@@ -2921,7 +2968,8 @@ async def api_chief_of_staff(
     about the same task. `days` is the barrel's window: what finished longer
     ago than that is left out of the answer (feature 6.11).
     """
-    del user
+    # The board it reads is the board of the administrator looking at it.
+    kanban_data.act_as(str(user.get("username") or ""), administrator=True)
     # Each mind's own turn, as the gateway sees it: the one thing on this
     # page the database cannot say. A gateway that does not answer, or an
     # older one without the route, leaves every card read as it was before.

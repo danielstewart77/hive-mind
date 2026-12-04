@@ -12,7 +12,7 @@ from hive_site.testing import run
 
 def _client(monkeypatch, tmp_path):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = run(auth.create_user("editor", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     return client

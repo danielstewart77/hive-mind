@@ -20,7 +20,7 @@ A_SCREENSHOT = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(range(256)) * 4
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = accounts.make_user("kanban", "secret-pass", is_admin=True, replace=True)
+    user = accounts.make_user("board-test-person", "secret-pass", is_admin=True, replace=True)
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
     return client

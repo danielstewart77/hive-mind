@@ -16,6 +16,7 @@ import uuid
 
 import pytest
 
+from tests.conftest import TEST_OWNER
 from hive_data import board, core, memory
 from hive_data.errors import UnsettableColumn, ValueRefused
 
@@ -339,9 +340,9 @@ async def test_a_retype_moves_every_column_the_new_kind_decides_at_once(
     number another row already holds, and the console reads it in between."""
     epic = _name("e")
     story = _name("s")
-    await board.create_work_item(epic, "epic", "an epic", 1)
+    await board.create_work_item(epic, "epic", "an epic", 1, owner=TEST_OWNER)
     await board.create_work_item(story, "story", "a story", 2,
-                                 parent_id=epic, status="backlog")
+                                 parent_id=epic, status="backlog", owner=TEST_OWNER)
 
     await board.retype(story, "feature", status="done", subtype="",
                        parent_id=epic, position=9)
@@ -361,7 +362,7 @@ async def test_a_retype_to_a_kind_the_board_has_no_lane_for_is_refused(
     """The four kinds are the board's whole vocabulary; any other is a row
     the board draws nowhere."""
     item = _name("s")
-    await board.create_work_item(item, "story", "a story", 1)
+    await board.create_work_item(item, "story", "a story", 1, owner=TEST_OWNER)
     with pytest.raises(ValueRefused):
         await board.retype(item, "milestone", position=2)
 
@@ -370,7 +371,7 @@ async def test_a_retype_cannot_make_an_item_its_own_parent(connected):
     """The board walks down from its roots, so a row pointing at itself is a
     row that renders nowhere and a recursive read that never ends."""
     item = _name("s")
-    await board.create_work_item(item, "story", "a story", 1)
+    await board.create_work_item(item, "story", "a story", 1, owner=TEST_OWNER)
     with pytest.raises(ValueRefused):
         await board.retype(item, "story", parent_id=item, position=2)
 
@@ -381,7 +382,7 @@ async def test_an_update_cannot_change_what_an_item_is(connected):
     with them would retype the row with none of the four columns that follow
     from it."""
     item = _name("s")
-    await board.create_work_item(item, "story", "a story", 1)
+    await board.create_work_item(item, "story", "a story", 1, owner=TEST_OWNER)
     with pytest.raises(UnsettableColumn):
         await board.update_work_item(item, {"kind": "epic"})
 

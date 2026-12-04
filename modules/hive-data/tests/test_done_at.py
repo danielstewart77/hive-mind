@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 
+from tests.conftest import TEST_OWNER
 from hive_data import board, staff
 
 
@@ -26,7 +27,7 @@ async def test_a_board_item_records_when_it_finished_and_keeps_it_through_edits(
         connected, inspector):
     story = _id("s")
     await board.create_work_item(story, "story", "a story", 1,
-                                 status="in_progress")
+                                 status="in_progress", owner=TEST_OWNER)
     assert await _board_done_at(inspector, story) is None
 
     before = await inspector.fetchval("SELECT extract(epoch FROM now())")
@@ -45,7 +46,7 @@ async def test_reopening_a_board_item_clears_when_it_finished(connected,
                                                               inspector):
     feature = _id("f")
     await board.create_work_item(feature, "feature", "a feature", 1,
-                                 status="done")
+                                 status="done", owner=TEST_OWNER)
     assert await _board_done_at(inspector, feature) is not None
 
     await board.update_work_item(feature, {"status": "in_progress"})

@@ -97,6 +97,20 @@ async def hold_board(unit: Unit) -> None:
     await unit.hold(BOARD_KEY)
 
 
+def _owner(owner: object) -> str:
+    """The person a board belongs to, as it is stored: trimmed, lower case.
+
+    Refused when empty. A write with no owner would be a row on nobody's
+    board, and a read with none would otherwise be everybody's.
+    """
+    name = str(owner or "").strip().lower()
+    if not name:
+        raise ValueRefused(
+            "a board operation named no owner. Every row on the board is one "
+            "person's, so there is no board to read or write without one.")
+    return name
+
+
 # ------------------------------------------------------------------- reading
 
 #: Every column of a work item, plus the `kind` of the row above it. The
@@ -118,9 +132,14 @@ _ITEM_FROM = (
 _ITEM_ORDER = 'ORDER BY item."position", item."id"'
 
 
-async def work_items(*, kind: str | None = None,
+async def work_items(*, owner: str, kind: str | None = None,
                      unit: Unit | None = None) -> list[Row]:
-    """Every work item in board order, or every one of a single kind.
+    """Every work item on one person's board, in board order, or every one of
+    a single kind.
+
+    `owner` is required and has no default: a read that forgot to say whose
+    board it wants would be a read of everyone's. A row with no owner (one the
+    release before step 24 wrote) is on nobody's board.
 
     One statement for the whole board rather than three. The console renders
     epics, features and stories from one payload and the numbering walks all
@@ -129,9 +148,11 @@ async def work_items(*, kind: str | None = None,
     payload, which the board draws as "Unassigned" and the backlog tree does
     not draw at all.
     """
+    owner = _owner(owner)
     if kind is None:
         return await _fetch(
-            unit, f"SELECT {_ITEM_SELECT} {_ITEM_FROM} {_ITEM_ORDER}")
+            unit, f'SELECT {_ITEM_SELECT} {_ITEM_FROM} '
+            f'WHERE item."owner" = $1 {_ITEM_ORDER}', owner)
     if kind not in KINDS:
         raise ValueRefused(
             f"{kind!r} is not a kind of work item. The board has "
@@ -139,12 +160,18 @@ async def work_items(*, kind: str | None = None,
             "row comes back as an empty board rather than as a typo.")
     return await _fetch(
         unit,
-        f'SELECT {_ITEM_SELECT} {_ITEM_FROM} WHERE item."kind" = $1 '
-        f"{_ITEM_ORDER}", kind)
+        f'SELECT {_ITEM_SELECT} {_ITEM_FROM} WHERE item."owner" = $1 '
+        f'AND item."kind" = $2 {_ITEM_ORDER}', owner, kind)
 
 
 async def work_item(item_id: str, *, unit: Unit | None = None) -> Row | None:
-    """One work item by id, or None when the board has no such row."""
+    """One work item by id, whoever's board it is on, or None when there is no
+    such row.
+
+    The row carries its `owner`; deciding whether the caller may have it is
+    the caller's, because an administrator opens another person's item
+    deliberately and everyone else must be refused it.
+    """
     return await _fetch_one(
         unit, f'SELECT {_ITEM_SELECT} {_ITEM_FROM} WHERE item."id" = $1',
         item_id)
@@ -225,6 +252,18 @@ async def first_position(*, unit: Unit | None = None) -> int:
     return int(row["first"])
 
 
+async def owners_of(item_ids: Iterable[str], *,
+                    unit: Unit | None = None) -> dict[str, str | None]:
+    """Whose board each named item is on; an id with no row is left out."""
+    ids = [i for i in dict.fromkeys(item_ids) if i]
+    if not ids:
+        return {}
+    rows = await _fetch(
+        unit, f'SELECT "id", "owner" FROM {qualified(ITEMS)} '
+        'WHERE "id" = ANY($1::text[])', ids)
+    return {row["id"]: row["owner"] for row in rows}
+
+
 # ------------------------------------------------------ the derived numbering
 
 #: The parent a row is numbered under, which is not always the parent it
@@ -287,14 +326,15 @@ def numbers_for(rows: Sequence[Row]) -> dict[str, str]:
     return numbers
 
 
-async def backlog_numbers(*, unit: Unit | None = None) -> dict[str, str]:
-    """Every row's hierarchy number, from one read of the whole board.
+async def backlog_numbers(*, owner: str,
+                          unit: Unit | None = None) -> dict[str, str]:
+    """Every row's hierarchy number on one person's board, from one read.
 
     One statement, so the numbers are all from the same moment. Numbered
     from two reads, a row created between them is a tree missing the parent
     its children hang off, and every number below that parent shifts.
     """
-    return numbers_for(await work_items(unit=unit))
+    return numbers_for(await work_items(owner=owner, unit=unit))
 
 
 # ------------------------------------------------------------------- writing
@@ -311,7 +351,8 @@ _ITEM_FIELDS = frozenset({
 
 
 async def create_work_item(item_id: str, kind: str, title: str,
-                           position: int, *, parent_id: str | None = None,
+                           position: int, *, owner: str,
+                           parent_id: str | None = None,
                            status: str = "backlog", subtype: str = "",
                            description: str = "", requirements: str = "",
                            acceptance_criteria: str = "", qa_tests: str = "",
@@ -333,7 +374,7 @@ async def create_work_item(item_id: str, kind: str, title: str,
             f"{kind!r} is not a kind of work item: {', '.join(KINDS)}.")
     sql, args = _sql.insert(ITEMS, {
         "id": item_id, "kind": kind, "parent_id": parent_id, "title": title,
-        "status": status, "position": position, "subtype": subtype,
+        "owner": _owner(owner), "status": status, "position": position, "subtype": subtype,
         "description": description, "requirements": requirements,
         "acceptance_criteria": acceptance_criteria, "qa_tests": qa_tests,
     })

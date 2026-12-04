@@ -23,7 +23,7 @@ NOW = 1_800_000_000.0
 @pytest.fixture
 def signed_in(monkeypatch):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = accounts.make_user("cos-page", "secret-pass", is_admin=True,
+    user = accounts.make_user("board-test-person", "secret-pass", is_admin=True,
                               replace=True)
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))

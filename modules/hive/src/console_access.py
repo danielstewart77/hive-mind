@@ -349,7 +349,13 @@ TABLE.add(
     "GET /api/memory/rows",
 )
 
-# The board, reached by a signed-in admin in a browser and by a Mind with
+# The board, reached by any signed-in person in a browser, on their own board,
+# and by a Mind with one of the two board bearers, on its owner's board
+# (feature 979). The handler names whose board it is; no route here reads
+# another person's, and only an administrator opens another person's item or
+# its files by id.
+#
+# Reached, before that feature, by a signed-in admin in a browser and by a Mind with
 # one of the two board bearers. The whole board is one read
 # (`/api/kanban/data`), which the one-database check also makes, so that
 # route names its credential too; the rest are the board's alone.
@@ -362,11 +368,11 @@ TABLE.add(
 # refuse a row with anything under it, which the board tool sends unless
 # the caller asked for the cascade.
 TABLE.add(
-    Rule(ADMIN, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
     "GET /api/kanban/data",
 )
 TABLE.add(
-    Rule(ADMIN, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
     "GET /api/kanban/numbers",
     "GET /api/kanban/relations/{record_id}",
     "GET /api/kanban/{kind}/{record_id}/descendants",
@@ -381,8 +387,18 @@ TABLE.add(
     "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
 )
 TABLE.add(
-    Rule(ADMIN, bearer=BOARD),
+    Rule(USER, bearer=BOARD),
     "DELETE /api/kanban/{kind}/{record_id}",
+)
+# The pages, and the page's own read of the board with its numbers. Each
+# opens the signed-in person's own board.
+TABLE.add(
+    Rule(USER),
+    "GET /kanban",
+    "GET /kanban/board",
+    "GET /kanban/backlog",
+    "GET /kanban/item/{record_id}",
+    "GET /api/kanban/board",
 )
 
 # Moving existing minds onto one key, and retiring the old keys: the
@@ -461,15 +477,8 @@ TABLE.add(
     "GET /api/dashboard/text",
     "GET /harness-runs",
     "GET /api/harness-runs",
-    # kanban — the pages. The board's API routes are classified above, with
-    # the bearer that also admits them.
-    "GET /kanban",
-    "GET /kanban/board",
-    "GET /kanban/backlog",
-    "GET /kanban/item/{record_id}",
-    # The page's own read of the board and its numbers together. A mind has
-    # /api/kanban/data and /api/kanban/numbers; this needs no bearer.
-    "GET /api/kanban/board",
+    # kanban — the pages and the board's API are a person's own, classified
+    # above with the bearer that also admits them.
     # design pages
     "GET /design",
     "GET /design/{design_id}",

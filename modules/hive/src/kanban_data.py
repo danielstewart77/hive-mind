@@ -33,11 +33,103 @@ the only delete button.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import secrets
 import unicodedata
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 import store
+
+
+@dataclass(frozen=True)
+class Acting:
+    """Whose board this call is on, and whether the caller is an administrator.
+
+    Every board is one person's (hive-data step 24). The route that took the
+    request decides who that is - the signed-in person, or the owner of the
+    mind whose key was presented - and says so here before any board
+    operation runs. There is no default: an operation run with nobody named
+    raises rather than reading everybody's board.
+
+    An administrator may *open* another person's item and its files by id
+    (`find_item`, `list_attachments`, `get_attachment`); nothing else crosses
+    from one person's board to another, an administrator's writes included.
+    """
+    owner: str
+    administrator: bool = False
+
+
+_ACTING: contextvars.ContextVar[Acting | None] = contextvars.ContextVar(
+    "kanban_acting", default=None)
+
+
+def _owner_key(owner: str) -> str:
+    return str(owner or "").strip().lower()
+
+
+def act_as(owner: str, administrator: bool = False) -> None:
+    """Name whose board the rest of this request's board work is on.
+
+    Called by the route's dependency, which runs in the request's own task, so
+    the choice ends with the request and never reaches another one.
+    """
+    key = _owner_key(owner)
+    if not key:
+        raise ValueError(
+            "no person was named for the board. Every board is one person's, "
+            "so there is nothing to read or write without one.")
+    _ACTING.set(Acting(key, administrator))
+
+
+@contextlib.contextmanager
+def acting_as(owner: str, administrator: bool = False) -> Iterator[None]:
+    """`act_as` for the length of a `with` block."""
+    before = _ACTING.get()
+    try:
+        act_as(owner, administrator)
+        yield
+    finally:
+        _ACTING.set(before)
+
+
+def _acting() -> Acting:
+    acting = _ACTING.get()
+    if acting is None:
+        raise RuntimeError(
+            "the board was used with no person named. Every board is one "
+            "person's; the caller must say whose before it reads or writes.")
+    return acting
+
+
+async def _rows() -> list[dict[str, Any]]:
+    """Every row on the acting person's board, in board order."""
+    return await store.work_items(_acting().owner)
+
+
+async def _own(record_id: str) -> dict[str, Any] | None:
+    """The row, only when it is on the acting person's board.
+
+    Another person's row is answered as no row at all, so an id from
+    somebody else's board reads exactly like an id that does not exist.
+    """
+    row = await store.work_item(record_id)
+    if row is None or _owner_key(row.get("owner")) != _acting().owner:
+        return None
+    return row
+
+
+async def _openable(record_id: str) -> dict[str, Any] | None:
+    """The row when the acting person may *open* it: their own, or, for an
+    administrator, anyone's. Reading only: every write goes through `_own`."""
+    row = await store.work_item(record_id)
+    if row is None:
+        return None
+    if _owner_key(row.get("owner")) == _acting().owner or _acting().administrator:
+        return row
+    return None
+
 
 STATUSES = ("backlog", "committed", "in_progress", "done")
 
@@ -139,14 +231,14 @@ def _row_to_record(row: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _fetch(record_id: str, kind: str) -> dict[str, Any]:
-    row = await store.work_item(record_id)
+    row = await _own(record_id)
     if row is None or row["kind"] != kind:
         raise KeyError(f"{_LABEL[kind]} not found: {record_id}")
     return row
 
 
 async def _exists(record_id: str) -> bool:
-    return await store.work_item(record_id) is not None
+    return await _own(record_id) is not None
 
 
 def _numbered_list(rows: list[dict[str, Any]],
@@ -199,7 +291,7 @@ async def _settle(before: list[dict[str, Any]], placed: str) -> None:
     instead, in the order they had, after the item the write placed.
     """
     was = {row["id"]: _numbering_parent(_row_to_record(row)) for row in before}
-    rows = await store.work_items()
+    rows = await _rows()
     shifted = [row["id"] for row in rows
                if row["id"] != placed and row["id"] in was
                and was[row["id"]] != _numbering_parent(_row_to_record(row))]
@@ -216,10 +308,10 @@ async def _place_in_list(item_id: str, parent_id: str | None,
     The whole numbered list is written back, so every position in it is
     distinct and the order is exactly the one decided here.
     """
-    rows = await store.work_items()
+    rows = await _rows()
     _refuse_cycle(rows, item_id, parent_id)
     await store.place(item_id, parent_id, store.MIN_POSITION)
-    rows = await store.work_items()
+    rows = await _rows()
     moved = next(row for row in rows if row["id"] == item_id)
     siblings = [i for i in _numbered_list(
         rows, _numbering_parent(_row_to_record(moved))) if i != item_id]
@@ -234,7 +326,7 @@ async def _move_epic(item_id: str, before_id: str | None) -> None:
     """Place an epic before another top-level item, or at the end when none."""
     row = await _fetch(item_id, "epic")
     if before_id is not None and before_id not in _numbered_list(
-            await store.work_items(), None):
+            await _rows(), None):
         raise ValueError("drop target is not a top-level item")
     await _place_in_list(item_id, row["parent_id"], before_id)
 
@@ -243,7 +335,7 @@ async def _move_child(item_id: str, kind: str, parent_id: str,
                       before_id: str | None) -> dict[str, Any]:
     await _fetch(item_id, kind)
     if before_id is not None and before_id not in _numbered_list(
-            await store.work_items(), parent_id):
+            await _rows(), parent_id):
         raise ValueError("drop target is not a child of the destination")
     # The parent moves with a position rather than on its own: a row whose
     # parent changed and whose position did not is holding a number that was
@@ -300,7 +392,7 @@ async def backlog_numbers() -> dict[str, str]:
     a row created between them is a tree missing the parent its children hang
     off, and every number below that parent shifts.
     """
-    return _numbers_for(await store.work_items())
+    return _numbers_for(await _rows())
 
 
 async def get_data() -> dict[str, list[dict[str, Any]]]:
@@ -316,7 +408,7 @@ async def get_data() -> dict[str, list[dict[str, Any]]]:
     "Unassigned" and the backlog tree, walking down from the epics it was
     given, does not draw at all.
     """
-    rows = await store.work_items()
+    rows = await _rows()
     out: dict[str, list[dict[str, Any]]] = {
         name: [] for name in _COLLECTION.values()}
     for row in rows:
@@ -332,7 +424,7 @@ async def get_board() -> dict[str, Any]:
     are the same moment: fetched as two, a drag landing between them draws
     one board with another board's numbers.
     """
-    rows = await store.work_items()
+    rows = await _rows()
     out: dict[str, Any] = {name: [] for name in _COLLECTION.values()}
     for row in rows:
         out[_COLLECTION[row["kind"]]].append(_row_to_record(row))
@@ -354,7 +446,12 @@ async def find_item(record_id: str) -> dict[str, Any]:
     read rather than fetched beside it — two reads are two boards, and the
     number would be computed against one the item may not be in.
     """
-    rows = await store.work_items()
+    row = await _openable(record_id)
+    if row is None:
+        raise KeyError(f"Item not found: {record_id}")
+    # The item's own person's board, which is the acting person's unless an
+    # administrator is opening somebody else's: its number is its place there.
+    rows = await store.work_items(_owner_key(row["owner"]))
     row = next((r for r in rows if r["id"] == record_id), None)
     if row is None:
         raise KeyError(f"Item not found: {record_id}")
@@ -376,7 +473,7 @@ async def item_relations(record_id: str) -> dict[str, Any]:
     below is a slice of the same rows, so they cannot disagree about what is
     on the board.
     """
-    rows = await store.work_items()
+    rows = await _rows()
     by_id = {row["id"]: row for row in rows}
     row = by_id.get(record_id)
     if row is None:
@@ -428,7 +525,7 @@ async def item_relations(record_id: str) -> dict[str, Any]:
 
 
 async def _list(kind: str) -> list[dict[str, Any]]:
-    return [_row_to_record(row) for row in await store.work_items(kind)]
+    return [_row_to_record(row) for row in await store.work_items(_acting().owner, kind)]
 
 
 async def list_epics() -> list[dict[str, Any]]:
@@ -463,7 +560,7 @@ async def count_descendants(record_id: str,
     operator. Its own copy of the board is whatever it loaded, which may be
     an hour old.
     """
-    row = await store.work_item(record_id)
+    row = await _own(record_id)
     if row is None or (kind is not None and row["kind"] != kind):
         label = _LABEL.get(kind or "", "Item")
         raise KeyError(f"{label} not found: {record_id}")
@@ -588,7 +685,7 @@ async def add_attachment(record_id: str, filename: Any,
 
 async def list_attachments(record_id: str) -> list[dict[str, Any]]:
     """An item's attachments, oldest first, without their bytes."""
-    if not await _exists(record_id):
+    if await _openable(record_id) is None:
         raise KeyError(f"Item not found: {record_id}")
     return [_attachment_record(row)
             for row in await store.attachments(record_id)]
@@ -601,7 +698,8 @@ async def get_attachment(record_id: str,
     Asked for through the item: an attachment id under another item's id is
     not found, so one item's file is never served as another's.
     """
-    row = await store.attachment(record_id, attachment_id)
+    row = (await store.attachment(record_id, attachment_id)
+           if await _openable(record_id) is not None else None)
     if row is None:
         raise KeyError(f"Attachment not found: {attachment_id}")
     record = _attachment_record(row)
@@ -612,7 +710,7 @@ async def get_attachment(record_id: str,
 async def kind_of(record_id: str) -> str:
     """The kind a row is now, which may differ from the kind its URL was
     built with."""
-    row = await store.work_item(record_id)
+    row = await _own(record_id)
     if row is None:
         raise KeyError(f"Item not found: {record_id}")
     return str(row["kind"])
@@ -620,7 +718,7 @@ async def kind_of(record_id: str) -> str:
 
 async def current_type(record_id: str) -> str:
     """The type a row has now, as change_type accepts it: a bug stays a bug."""
-    row = await store.work_item(record_id)
+    row = await _own(record_id)
     if row is None:
         raise KeyError(f"Item not found: {record_id}")
     if row["kind"] == "story" and (row["subtype"] or "") == "bug":
@@ -642,7 +740,8 @@ async def _insert(kind: str, title: str, parent_id: str | None,
     qa_tests = _no_nul("qa_tests", qa_tests)
     record_id = _new_id(kind)
     await store.create_work_item(
-        record_id, kind, title, position, parent_id=parent_id, status=status,
+        record_id, kind, title, position, owner=_acting().owner,
+        parent_id=parent_id, status=status,
         subtype=subtype, description=description, requirements=requirements,
         acceptance_criteria=acceptance_criteria, qa_tests=qa_tests)
     return _row_to_record(await _fetch(record_id, kind))
@@ -831,7 +930,7 @@ async def change_type(record_id: str, new_kind: str,
     target_kind = "story" if new_kind == "bug" else new_kind
     subtype = "bug" if new_kind == "bug" else ""
     async with store.board_transaction():
-        row = await store.work_item(record_id)
+        row = await _own(record_id)
         if row is None:
             raise KeyError(f"Item not found: {record_id}")
         if parent_id is not None:
@@ -839,14 +938,14 @@ async def change_type(record_id: str, new_kind: str,
                 raise ValueError("An item cannot be its own parent")
             if not await _exists(parent_id):
                 raise KeyError(f"Item not found: {parent_id}")
-            _refuse_cycle(await store.work_items(), record_id, parent_id)
+            _refuse_cycle(await _rows(), record_id, parent_id)
             new_parent = parent_id
         elif clear_parent or target_kind == "epic":
             new_parent = None
         else:
             new_parent = row["parent_id"]
         status = row["status"] or "backlog"
-        before = await store.work_items()
+        before = await _rows()
         kinds = {r["id"]: r["kind"] for r in before}
         # A change that leaves the item in the list it numbers in (a story to
         # a bug, a feature to a story under the same epic) keeps its place;
@@ -859,7 +958,7 @@ async def change_type(record_id: str, new_kind: str,
                            position=(row["position"] if stays
                                      else await store.next_position()))
         await _settle(before, record_id)
-        moved = await store.work_item(record_id)
+        moved = await _own(record_id)
         assert moved is not None  # it was read above, inside this unit
         return _row_to_record(moved)
 
@@ -877,10 +976,10 @@ async def place_before(record_id: str, before_id: str) -> dict[str, Any]:
     if before_id == record_id:
         raise ValueError("An item cannot be placed before itself")
     async with store.board_transaction():
-        target = await store.work_item(before_id)
+        target = await _own(before_id)
         if target is None:
             raise KeyError(f"Item not found: {before_id}")
-        rows = await store.work_items()
+        rows = await _rows()
         by_id = {row["id"]: row for row in rows}
         moved_row = by_id.get(record_id)
         if moved_row is None:
@@ -912,7 +1011,7 @@ async def place_before(record_id: str, before_id: str) -> dict[str, Any]:
                 "numbered and drawn somewhere else. Drop it before an item of "
                 "the list it belongs in, or onto the item it should go under.")
         await _place_in_list(record_id, fitting[0], before_id)
-        moved = await store.work_item(record_id)
+        moved = await _own(record_id)
         assert moved is not None
         return _row_to_record(moved)
 
@@ -931,11 +1030,11 @@ async def set_parent(record_id: str,
             raise KeyError(f"Item not found: {record_id}")
         if parent_id is not None and not await _exists(parent_id):
             raise KeyError(f"Item not found: {parent_id}")
-        before = await store.work_items()
+        before = await _rows()
         _refuse_cycle(before, record_id, parent_id)
         await store.place(record_id, parent_id, await store.next_position())
         await _settle(before, record_id)
-        moved = await store.work_item(record_id)
+        moved = await _own(record_id)
         assert moved is not None
         return _row_to_record(moved)
 

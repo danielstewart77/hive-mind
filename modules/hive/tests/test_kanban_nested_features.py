@@ -17,7 +17,7 @@ def test_children_keep_their_parent_when_their_parent_changes_type(tmp_path, mon
     run(store.change_type(parent["id"], "feature", epic["id"]))
     grandchild = run(store.create_feature(epic["id"], "Grandchild"))
     run(store.change_type(grandchild["id"], "feature", child["id"]))
-    user = run(auth.create_user("nest", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     board = client.get("/api/kanban/data").json()

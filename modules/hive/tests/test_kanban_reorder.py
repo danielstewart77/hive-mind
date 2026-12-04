@@ -9,6 +9,7 @@ import kanban_data as store
 @pytest.fixture(autouse=True)
 def fresh_store():
     importlib.reload(store)
+    store.act_as("board-test-person")
 
 
 async def test_full_backlog_numbers_follow_sibling_reorders():
@@ -54,6 +55,7 @@ async def test_moving_story_at_drop_position_and_reloading_preserves_order():
 
     await store.update_story(story["id"], feature_id=target["id"], before_id=last["id"])
     importlib.reload(store)
+    store.act_as("board-test-person")
     stories = [s["id"] for s in (await store.get_data())["stories"] if s.get("feature_id") == target["id"]]
     assert stories == [first["id"], story["id"], last["id"]]
 

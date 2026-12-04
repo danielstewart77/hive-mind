@@ -39,6 +39,8 @@ from tests._scratch import claimed_database, sweep_stale
 #: loopback and demands scram from everywhere else, so a wrong password over
 #: loopback *succeeds* and the refused-credential test would pass for a
 #: reason that has nothing to do with this code.
+TEST_OWNER = "the-test-person"
+
 ADMIN_DSN = os.environ.get("HIVE_DATA_TEST_ADMIN_DSN", "").strip()
 
 #: Said once, where a reader will look for it, rather than per test.
