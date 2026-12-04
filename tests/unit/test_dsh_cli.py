@@ -799,7 +799,11 @@ async def test_the_proxy_credential_is_translated_to_the_name_the_route_resolves
     resolves one name, and the proxy answers 401 without a key — so an
     untranslated credential is every turn of this mind failing at its first
     model request."""
-    _session(dsh)
+    session = _session(dsh)
+    # Sized by the conversation, so the turn does not ask the listing: the
+    # listing is asked with a key from the environment, and every name the
+    # key could be under there is about to be cleared.
+    session["conversation_env"] = {"HIVE_MODEL_CONTEXT_WINDOW": "131072"}
     for name in dsh._PROXY_KEY_SOURCES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delitem(dsh.RUNTIME_ENV, "OPENAI_API_KEY", raising=False)
