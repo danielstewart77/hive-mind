@@ -6,8 +6,8 @@
 -- mind that asked, by that mind's own bot. The tools write the notice they
 -- want sent; the mind's bot collects it from the gateway and says whether
 -- Telegram took it. These three columns are where that is kept, so a request
--- that could not be announced says so and why, where the hive site and the
--- mind that asked can read it.
+-- that could not be announced says so and why, where the log and the
+-- mind that asked can read it. The hive site does not show it.
 --
 -- `announce_state` is null for a request nobody announced (decided before
 -- this step, or raised by a service rather than a mind), then queued, sending,
