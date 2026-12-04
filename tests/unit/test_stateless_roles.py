@@ -102,9 +102,24 @@ def test_a_refused_credential_is_reported_as_such_without_printing_the_token(
     assert "a-wrong-one" not in json.dumps(answer)
 
 
+def test_a_mind_from_before_the_one_key_presents_its_gateway_credential(
+        console, capsys, monkeypatch):
+    """An install made before a mind held one key gives the mind that same
+    credential as COMMS_BEARER_TOKEN and no MIND_KEY at all."""
+    monkeypatch.delenv("MIND_KEY")
+    monkeypatch.setenv("COMMS_BEARER_TOKEN", _TOKEN)
+
+    code, answer = _run(capsys, "list")
+
+    assert code == 0
+    assert {auth for *_, auth in console.seen} == {f"Bearer {_TOKEN}"}
+    assert _TOKEN not in json.dumps(answer)
+
+
 def test_an_unset_token_makes_no_request_and_says_what_is_missing(
         console, capsys, monkeypatch):
     monkeypatch.delenv("MIND_KEY")
+    monkeypatch.delenv("COMMS_BEARER_TOKEN", raising=False)
 
     code, answer = _run(capsys, "list")
 
