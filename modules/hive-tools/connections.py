@@ -155,7 +155,7 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
     data = _safe_json(resp)
     access = data.get("access_token") if isinstance(data, dict) else None
     expires_in = _seconds_left(data.get("expires_in") if isinstance(data, dict) else None)
-    if not (isinstance(access, str) and access.strip()) :
+    if not (isinstance(access, str) and access.strip()):
         newer = data.get("refresh_token") if isinstance(data, dict) else None
         if newer and newer != refresh:
             # LinkedIn spent the old renewal token and handed back a new one
@@ -174,15 +174,22 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
 
 def _seconds_left(raw: Any) -> int:
     """How long a renewed LinkedIn access lasts. An answer that gives none, or
-    one that cannot be read as a number of seconds, is given a short hour
-    rather than thrown away with the new renewal token it came with; anything
-    given is kept between two minutes and the sixty days LinkedIn grants."""
-    if raw is None or isinstance(raw, bool):
-        return 3600
+    one that cannot be read as a positive number of seconds, is given an hour
+    rather than thrown away with the new renewal token it came with, and the
+    guess is logged as a warning. A given lifetime is kept between two minutes
+    and the sixty days LinkedIn grants."""
+    import logging
+
     try:
-        return max(120, min(int(float(raw)), 5184000))
+        seconds = None if raw is None or isinstance(raw, bool) else int(float(raw))
     except (TypeError, ValueError, OverflowError):
+        seconds = None
+    if seconds is None or seconds <= 0:
+        logging.getLogger(__name__).warning(
+            "LinkedIn's renewal gave no usable lifetime (%r); keeping the new "
+            "sign-in for an hour", raw)
         return 3600
+    return max(120, min(seconds, 5184000))
 
 
 def _safe_json(resp: Any) -> Any:

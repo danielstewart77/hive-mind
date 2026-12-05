@@ -408,7 +408,7 @@ async def test_a_linkedin_answer_with_an_unreadable_lifetime_is_kept_for_a_short
                                                       .replace("Infinity", "1e999")))
         left = kept["expires_at"] - time.time()
         assert kept["access_token"] == "new" and kept["refresh_token"] == "R2"
-        assert 100 < left <= 5184000 + 5
+        assert 3500 < left <= 3700
 
 
 async def test_a_renewal_cancelled_after_the_token_rotated_still_stops_the_connection(
@@ -455,3 +455,13 @@ async def test_a_renewal_that_cannot_even_mark_the_connection_stopped_still_tell
             await store.renewed_connection(pid, "linkedin", lambda row: False, renew)
 
     assert "could not save the new sign-in" in str(stopped.value)
+
+
+async def test_a_linkedin_lifetime_is_kept_between_two_minutes_and_sixty_days() -> None:
+    import json
+    import time
+
+    for given, low, high in ((30, 100, 130), (5184000 * 10, 5183900, 5184100)):
+        body = {"access_token": "new", "refresh_token": "R2", "expires_in": given}
+        kept = json.loads(await _renew_linkedin_with(200, body))
+        assert low < kept["expires_at"] - time.time() < high
