@@ -302,6 +302,9 @@ async def account_changed(mind: str, service: str, owner: str,
         now = await account_for(mind, service)
     except HTTPException as exc:
         if exc.status_code == 503:
+            log.error("a yes for %s's %s request could not be checked: whose "
+                      "account it is could not be read; the yes was not "
+                      "recorded", mind, service)
             raise
         return True
     return now.owner != owner or now.connection_id != connection_id
