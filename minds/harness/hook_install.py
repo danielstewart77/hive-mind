@@ -1,0 +1,52 @@
+"""How a tracked hook file is put in place: kept first, replaced whole.
+
+Both hook installers (the per-message and after-turn programs, and the dsh
+memory programs) use this, so a copy is replaced the same way everywhere.
+
+* What a file replaces is kept beside it as ``<name>.before-install-<UTC date
+  and time>``, for example ``auto_remember.sh.before-install-20261205T184100Z``.
+  If two installs land in the same second the second gets ``.1``, and so on:
+  an earlier copy is never overwritten.
+* The new file is written to a temporary name in the same folder and moved
+  over the old one in one step. A program that is running while it is
+  replaced (an after-turn save takes tens of seconds, and the shell reads a
+  script as it goes) keeps reading the old file, or starts the new one, and
+  never reads half of either.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import os
+import shutil
+from pathlib import Path
+
+
+def backup_path(path: Path, now: _dt.datetime | None = None) -> Path:
+    """Where the copy of ``path`` about to be replaced goes."""
+    stamp = (now or _dt.datetime.now(_dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    backup = path.with_name(f"{path.name}.before-install-{stamp}")
+    n = 0
+    while backup.exists():
+        n += 1
+        backup = path.with_name(f"{path.name}.before-install-{stamp}.{n}")
+    return backup
+
+
+def keep(path: Path, now: _dt.datetime | None = None) -> Path:
+    """Copy ``path`` beside itself under a dated name; the copy's path."""
+    backup = backup_path(path, now)
+    shutil.copyfile(path, backup)
+    return backup
+
+
+def replace_whole(source: Path, out: Path, mode: int = 0o755) -> None:
+    """Put ``source``'s bytes at ``out`` in one step."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temp = out.with_name(f".{out.name}.install-tmp")
+    try:
+        shutil.copyfile(source, temp)
+        os.chmod(temp, mode)
+        os.replace(temp, out)
+    finally:
+        if temp.exists():
+            temp.unlink()

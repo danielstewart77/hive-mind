@@ -67,7 +67,8 @@ def test_installing_replaces_an_old_memory_program_keeping_it_and_runs_through_a
 
     tracked = dh.SCRIPTS_DIR / "contextual_retrieval.py"
     assert (home / "hooks/contextual_retrieval.py").read_bytes() == tracked.read_bytes()
-    assert (home / "hooks/contextual_retrieval.py.before-install").read_text() == "an old hand-kept copy\n"
+    kept = list((home / "hooks").glob("contextual_retrieval.py.before-install-*"))
+    assert [p.read_text() for p in kept] == ["an old hand-kept copy\n"]
     assert set(result["files_replaced"]) == set(dh.MEMORY_PROGRAM_FILES)
 
 

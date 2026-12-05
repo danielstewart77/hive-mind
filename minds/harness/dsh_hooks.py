@@ -43,6 +43,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from minds.harness import hook_install
 from minds.harness.dsh_profile import profile_dir
 from minds.harness.hook_commands import managed_python_command
 
@@ -273,7 +274,7 @@ def program_drift(minds_dir: Path) -> list[str]:
 
 def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     """Bring only this mind's memory program up to date: the tracked program files (what
-    they replace is kept beside them as ``<name>.before-install``) and the timeout of the
+    they replace is kept beside them as ``<name>.before-install-<date and time>``) and the timeout of the
     memory entry in its hook file. Nothing else is touched, so a mind with a rotation
     check of its own does not get a second one. A shell wrapper that runs the program
     keeps working, since it runs the file placed here. Raises ``ValueError`` saying why
@@ -305,14 +306,8 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
         if out.is_file() and _digest(out) == _digest(SCRIPTS_DIR / name):
             continue
         if out.is_file():
-            backup = out.with_name(out.name + ".before-install")
-            n = 0
-            while backup.exists():
-                n += 1
-                backup = out.with_name(f"{out.name}.before-install.{n}")
-            shutil.copyfile(out, backup)
-        shutil.copyfile(SCRIPTS_DIR / name, out)
-        out.chmod(0o755)
+            hook_install.keep(out)
+        hook_install.replace_whole(SCRIPTS_DIR / name, out)
         replaced.append(name)
     encoded = json.dumps(_with_memory_timeout(config), indent=2) + "\n"
     if encoded != original:

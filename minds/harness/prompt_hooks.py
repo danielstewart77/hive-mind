@@ -18,6 +18,8 @@ import json
 import shutil
 from pathlib import Path
 
+from minds.harness import hook_install
+
 _HERE = Path(__file__).resolve().parent
 
 #: Where the tracked copy is kept in this repository.
@@ -47,18 +49,13 @@ def target(mind_dir: Path, kind: str) -> Path:
 
 
 def _place(source: Path, out: Path) -> None:
-    """Copy one tracked file into place, keeping what it replaces: beside it as
-    ``<name>.before-install``, numbered if one is already there."""
+    """Copy one tracked file into place, keeping what it replaces: beside it under
+    a dated name (``<name>.before-install-<date and time>``), and replacing the file
+    in one step so a program running from it is never left reading half of two."""
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.is_file() and _digest(out) != _digest(source):
-        backup = out.with_name(out.name + ".before-install")
-        n = 0
-        while backup.exists():  # an earlier backup is never overwritten
-            n += 1
-            backup = out.with_name(f"{out.name}.before-install.{n}")
-        shutil.copyfile(out, backup)
-    shutil.copyfile(source, out)
-    out.chmod(0o755)
+        hook_install.keep(out)
+    hook_install.replace_whole(source, out)
 
 
 def install(mind_dir: Path, kind: str) -> Path:
@@ -66,7 +63,7 @@ def install(mind_dir: Path, kind: str) -> Path:
     program's path.
 
     Replaces the mind's existing copies. What each replaces is first kept
-    beside it as ``<name>.before-install`` (numbered if one is already there),
+    beside it under a dated name (``<name>.before-install-<date and time>``),
     so nothing is lost.
     """
     out = target(mind_dir, kind)
@@ -332,7 +329,7 @@ def _folders(folders: list[Path], *, install: bool, check: bool) -> int:
         if install and not check:
             install_folder(folder)
             print(f"{folder}: installed {', '.join(wrong)} (any old copy kept as "
-                  f"<name>.before-install)")
+                  f"<name>.before-install-<date and time>)")
         else:
             print(f"{folder}: {', '.join(wrong)} differ or are missing"
                   + ("" if check else "; run again with --install"))
@@ -348,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Claude and codex minds. Shows by default; changes nothing "
                     "unless --install is given. Installing REPLACES a mind's "
                     "existing copy; the replaced file is kept beside it as "
-                    "contextual_retrieval.py.before-install. It never starts, "
+                    "contextual_retrieval.py.before-install-<date and time>. It never starts, "
                     "stops or restarts anything.")
     ap.add_argument("--minds-dir", type=Path,
                     help="the folder holding one folder per mind")
@@ -380,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.install and not args.check:
                 install(mind, kind)
                 print(f"{mind.name} {kind}: installed (any old copy kept as "
-                      f"<name>.before-install)")
+                      f"<name>.before-install-<date and time>)")
             else:
                 state = ("would replace its copies" if copy.is_file()
                          else "would add the copies")

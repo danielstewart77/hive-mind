@@ -75,13 +75,25 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         if printf '%s' "$_FILE_KEY" | grep -Eq '^[A-Za-z0-9._~+/=-]{8,4096}$'; then
             _KEY="$_FILE_KEY"
         else
+            # Told to the mind on its next message, whether or not another key
+            # then lets the save through, and written to the log too.
             mkdir -p "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}" 2>/dev/null
             printf '%s\n' "$(date -u +%FT%TZ) the key file could not be used (unreadable or not a key); using MIND_KEY from the environment" \
                 >> "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}/hooks.log" 2>/dev/null
+            if [ -n "$_KEY" ]; then
+                _note "the file that holds this mind's key" "it could not be read or does not hold a key, so the key from this mind's environment was used for the save"
+            else
+                _note "the file that holds this mind's key" "it could not be read or does not hold a key, and this mind has no other key"
+            fi
         fi
     fi
-    LUCENT_AUTH="Authorization: Bearer ${_KEY:-${LUCENT_BEARER_TOKEN:-}}"
     HIVE_TOOLS_TOKEN="${_KEY:-${HIVE_TOOLS_TOKEN:-}}"
+    LUCENT_TOKEN="${_KEY:-${LUCENT_BEARER_TOKEN:-}}"
+    # The key is never on a command line, where a list of processes shows it:
+    # each request reads its header from a file descriptor made by these, and
+    # printf is a shell builtin, so no process is started with the key in it.
+    _lucent_header() { printf 'Authorization: Bearer %s\n' "$LUCENT_TOKEN"; }
+    _tools_header()  { printf 'Authorization: Bearer %s\n' "$HIVE_TOOLS_TOKEN"; }
     SPECS_DIR="${SPECS_DIR:-$MIND_ROOT/specs/data-classes}"
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
     if [ -z "${MIND_NAME:-}" ] || [ -z "${MIND_ID:-}" ]; then
@@ -158,7 +170,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         # The name travels in the body: on a query string it landed verbatim
         # in Zeek's http.log, in uvicorn's access log and in Loki. The reply
         # is unwrapped to the single-name shape the jq below already reads.
-        SOUL_RAW=$(curl -sS -f -m 10 -X POST -H "$LUCENT_AUTH" \
+        SOUL_RAW=$(curl -sS -f -m 10 -X POST -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             --data-binary "$(jq -nc --arg n "$ID_ENTITY" '{names:[$n], depth:1}')" \
             "$LUCENT_URL/graph/query" 2>/dev/null)
@@ -221,7 +233,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s' "$SOUL_REQ" > "$SOUL_RUN_DIR/ollama-request.json"
 
         SOUL_OLLAMA_RESP=$(curl -sS -f -m 90 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
-            -H "Authorization: Bearer $HIVE_TOOLS_TOKEN" \
+            -H @<(_tools_header) \
             -H "Content-Type: application/json" \
             -d "$SOUL_REQ" 2>&1)
         SOUL_OLLAMA_EXIT=$?
@@ -268,7 +280,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s' "$MERGE_BODY" > "$SOUL_RUN_DIR/merge-request.json"
 
         MERGE_RESP=$(curl -sS -m 30 -X POST "$LUCENT_URL/graph/properties/merge" \
-            -H "$LUCENT_AUTH" \
+            -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             -d "$MERGE_BODY" 2>&1)
         MERGE_EXIT=$?
@@ -315,7 +327,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     FEEDBACK_SPEC=$(cat "$SPECS_DIR/feedback.md")
 
     # --- Fetch KG schema and format as a compact <kg-schema> block ---
-    KG_SCHEMA_RESP=$(curl -sS -f -m 5 -G -H "$LUCENT_AUTH" "$LUCENT_URL/graph/schema" 2>/dev/null)
+    KG_SCHEMA_RESP=$(curl -sS -f -m 5 -G -H @<(_lucent_header) "$LUCENT_URL/graph/schema" 2>/dev/null)
     if [ $? -ne 0 ]; then
         KG_SCHEMA_RESP='{}'
         _note "the memory of the last turn" "the memory store's shape could not be fetched, so the judging of this turn ran without it"
@@ -387,7 +399,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     printf '%s' "$REQ_BODY" > "$RUN_DIR/ollama-request.json"
 
     OLLAMA_RESP=$(curl -sS -f -m 120 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
-        -H "Authorization: Bearer $HIVE_TOOLS_TOKEN" \
+        -H @<(_tools_header) \
         -H "Content-Type: application/json" \
         -d "$REQ_BODY" 2>&1)
     OLLAMA_EXIT=$?
@@ -434,7 +446,7 @@ EOF
         printf '%s' "$body" > "$RUN_DIR/lucent-request-${branch}.json"
         local resp exit_code
         resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
-            -H "$LUCENT_AUTH" -H "Content-Type: application/json" -d "$body" 2>&1)
+            -H @<(_lucent_header) -H "Content-Type: application/json" -d "$body" 2>&1)
         exit_code=$?
         printf '%s' "$resp" > "$RUN_DIR/lucent-response-${branch}.json"
         local eid dd
@@ -483,7 +495,7 @@ EOF
         # curl without it exits 0 on a 404, jq reads no count, and the
         # observation is discarded under a reason that sends whoever reads
         # the log into the knowledge graph instead of at the route.
-        PERSON_RESP=$(curl -sS -f -m 5 -X POST -H "$LUCENT_AUTH" \
+        PERSON_RESP=$(curl -sS -f -m 5 -X POST -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             --data-binary "$(jq -nc --arg n "$P_NAME" '{names:[$n], depth:1}')" \
             "$LUCENT_URL/graph/query" 2>/dev/null)

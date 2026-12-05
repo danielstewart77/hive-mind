@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -439,8 +440,9 @@ def test_install_replaces_an_existing_copy_and_keeps_what_it_replaced(tmp_path):
     prompt_hooks.install(mind, "claude")
 
     assert old.read_bytes() == prompt_hooks.SCRIPT.read_bytes()
-    assert (old.parent / "contextual_retrieval.py.before-install").read_text() == \
-        "# the copy that was there\n"
+    kept = list(old.parent.glob("contextual_retrieval.py.before-install-*"))
+    assert [p.read_text() for p in kept] == ["# the copy that was there\n"]
+    assert re.fullmatch(r"contextual_retrieval\.py\.before-install-\d{8}T\d{6}Z", kept[0].name)
 
 
 def test_the_install_command_changes_nothing_unless_asked_and_says_it_replaces(tmp_path):
@@ -586,7 +588,7 @@ def test_a_second_install_keeps_the_first_backup(tmp_path):
     old.write_text("# a copy made after\n")
     prompt_hooks.install(mind, "claude")
 
-    backups = sorted(p.read_text() for p in old.parent.glob("contextual_retrieval.py.before-install*"))
+    backups = sorted(p.read_text() for p in old.parent.glob("contextual_retrieval.py.before-install-*"))
     assert backups == ["# a copy made after\n", "# the very first copy\n"]
 
 
