@@ -4295,6 +4295,13 @@ async def api_mind_mount_folder_create(
     return created
 
 
+def _log_recreate_failed(user: dict, name: str, reason: str) -> None:
+    """A folder save that was written but whose container was not replaced."""
+    log_event(
+        log, "mind.mounts.recreate_failed", level=logging.WARNING, **_actor_fields(user),
+        mind_name=name, reason=reason)
+
+
 @app.put("/api/minds/{name}/mounts")
 async def api_mind_mounts_update(
     name: str, request: Request, user: dict = Depends(require_auth)
@@ -4333,8 +4340,15 @@ async def api_mind_mounts_update(
         log_event(
             log, "mind.mounts.refused", level=logging.WARNING, **_actor_fields(user),
             mind_name=name, reason=str(exc), error_type=type(exc).__name__)
+        if isinstance(exc, mind_mounts.SaveResultUnreadable):
+            # Not the person's to mend: a fault in this site's own edit.
+            log_event(
+                log, "mind.mounts.save_fault", level=logging.ERROR, **_actor_fields(user),
+                mind_name=name, reason=f"The folder save for mind {name} built a container "
+                f"file that cannot be read; nothing was written: {exc.__cause__}")
         status = (403 if isinstance(exc, mind_mounts.WritableRefused)
-                  else 409 if isinstance(exc, mind_mounts.StaleFragment) else 400)
+                  else 409 if isinstance(exc, mind_mounts.StaleFragment)
+                  else 500 if isinstance(exc, mind_mounts.SaveResultUnreadable) else 400)
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     log_event(
         log, "mind.mounts.updated", **_actor_fields(user), mind_name=name,
@@ -4346,7 +4360,20 @@ async def api_mind_mounts_update(
     # reason then applies an edit the operator believes was refused.
     written = (
         "The folders were written to this Mind's compose file, but recreating "
-        "its container did not happen, so nothing inside it has changed yet: "
+        "its container did not go through, so nothing inside it has changed yet: "
+    )
+    # An error came back, so the recreate was asked for and may have started,
+    # stopped the old container or finished before it failed. Not known which.
+    errored = (
+        "The folders were written to this Mind's compose file and replacing its "
+        "container was asked for, but an error came back. The container may have "
+        "been stopped, replaced or left as it was, so look at the Mind before "
+        "saving again. The error: "
+    )
+    unconfirmed = (
+        "The folders were written to this Mind's compose file and replacing its "
+        "container was asked for, but no answer confirmed it. It may still be "
+        "running or may still finish, so check the Mind before saving again: "
     )
     try:
         recreate = await _hive_tools_request(
@@ -4356,7 +4383,19 @@ async def api_mind_mounts_update(
             timeout=310.0,
         )
     except HTTPException as exc:
-        raise HTTPException(status_code=502, detail=written + str(exc.detail)) from exc
+        _log_recreate_failed(user, name, str(exc.detail))
+        # Only the tools' own no (a person's refusal, or nobody approving in
+        # time) is known to have left the container alone: they give it before
+        # running anything. An error status, from the tools or from anything in
+        # front of them, may come after the recreate began; a wait that ran out
+        # or a connection that dropped is not known either way.
+        if exc.status_code in (403, 408):
+            lead = written
+        elif isinstance(exc.__cause__, httpx.HTTPStatusError):
+            lead = errored
+        else:
+            lead = unconfirmed
+        raise HTTPException(status_code=502, detail=lead + str(exc.detail)) from exc
     if recreate.get("hitl_request_id"):
         await console_access.record_operation_from(recreate, user)
         return {
@@ -4371,11 +4410,9 @@ async def api_mind_mounts_update(
             **state,
         }
     if recreate.get("error") or recreate.get("status") == "error":
-        raise HTTPException(
-            status_code=502,
-            detail=written
-            + str(recreate.get("error") or recreate.get("stderr") or "no detail"),
-        )
+        reason = str(recreate.get("error") or recreate.get("stderr") or "no detail")
+        _log_recreate_failed(user, name, reason)
+        raise HTTPException(status_code=502, detail=errored + reason)
     return {"saved": True, "recreated": True, **state}
 
 
