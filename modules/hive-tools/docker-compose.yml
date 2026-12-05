@@ -32,6 +32,10 @@ services:
     ports:
       - "9421:9421"
     volumes:
+      # Read-only, and read by one thing only: `carry_over.py`, which the
+      # operator runs once to carry the administrator's old Google and
+      # LinkedIn files into the database as that person's own connections.
+      # Nothing in the tools reads a person's connection from a file.
       - ${HIVE_TOOLS_STATE_DIR:-${HOME}/.config/hive-tools}/credentials:/app/credentials:ro
       # The one hive service that holds the host's Docker socket (root-
       # equivalent on the host). No other compose file in hive-mind may.
