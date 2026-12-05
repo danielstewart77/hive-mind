@@ -360,8 +360,7 @@ async def test_a_linkedin_answer_that_spent_the_old_token_but_cannot_be_used_sto
 async def test_a_linkedin_answer_that_cannot_be_used_and_kept_the_old_token_is_only_unreachable() -> None:
     import connections
 
-    for body in ({"access_token": "n", "refresh_token": "R1", "expires_in": "x"},
-                 b"not json at all"):
+    for body in ({"refresh_token": "R1"}, b"not json at all"):
         with pytest.raises(connections.Unreachable):
             await _renew_linkedin_with(200, body)
 
@@ -397,3 +396,62 @@ async def test_a_commit_that_fails_on_a_renewal_that_kept_the_same_token_is_not_
             await store.renewed_connection(pid, "gmail", lambda row: False, renew)
 
     assert (await tools.connection(pid, "gmail"))["broken_at"] is None
+
+
+async def test_a_linkedin_answer_with_an_unreadable_lifetime_is_kept_for_a_short_while_not_thrown_away() -> None:
+    import json
+    import time
+
+    for odd in (None, "x", 1e999, True, 0):
+        body = {"access_token": "new", "refresh_token": "R2", "expires_in": odd}
+        kept = json.loads(await _renew_linkedin_with(200, json.dumps(body)
+                                                      .replace("Infinity", "1e999")))
+        left = kept["expires_at"] - time.time()
+        assert kept["access_token"] == "new" and kept["refresh_token"] == "R2"
+        assert 100 < left <= 5184000 + 5
+
+
+async def test_a_renewal_cancelled_after_the_token_rotated_still_stops_the_connection(
+        db_conn: RawSQL) -> None:
+    import asyncio
+    import json
+
+    await connect_accounts("erin", ("linkedin",))
+    pid = await _person_id("erin")
+
+    async def renew(row):
+        return json.dumps({**json.loads(row["token"]), "refresh_token": "the-new-one"})
+
+    async def cancelled(*_a, **_k):
+        raise asyncio.CancelledError()
+
+    with patch.object(tools, "refresh_connection", cancelled):
+        with pytest.raises(asyncio.CancelledError):
+            await store.renewed_connection(pid, "linkedin", lambda row: False, renew)
+
+    row = await tools.connection(pid, "linkedin")
+    assert "could not save the new sign-in" in row["broken_reason"]
+
+
+async def test_a_renewal_that_cannot_even_mark_the_connection_stopped_still_tells_the_mind_why(
+        db_conn: RawSQL) -> None:
+    import json
+
+    await connect_accounts("erin", ("linkedin",))
+    pid = await _person_id("erin")
+
+    async def renew(row):
+        return json.dumps({**json.loads(row["token"]), "refresh_token": "the-new-one"})
+
+    async def cannot_save(*_a, **_k):
+        raise OSError("down")
+
+    async def cannot_mark(*_a, **_k):
+        raise OSError("down too")
+
+    with patch.object(tools, "refresh_connection", cannot_save), \
+            patch.object(store, "break_connection", cannot_mark):
+        with pytest.raises(store.ConnectionStopped) as stopped:
+            await store.renewed_connection(pid, "linkedin", lambda row: False, renew)
+
+    assert "could not save the new sign-in" in str(stopped.value)

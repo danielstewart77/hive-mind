@@ -154,11 +154,8 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
         raise Unreachable(f"LinkedIn answered {resp.status_code} to the renewal")
     data = _safe_json(resp)
     access = data.get("access_token") if isinstance(data, dict) else None
-    try:
-        expires_in = int(data.get("expires_in", 5184000)) if isinstance(data, dict) else 0
-    except (TypeError, ValueError):
-        expires_in = 0
-    if not (isinstance(access, str) and access.strip()) or expires_in <= 0:
+    expires_in = _seconds_left(data.get("expires_in") if isinstance(data, dict) else None)
+    if not (isinstance(access, str) and access.strip()) :
         newer = data.get("refresh_token") if isinstance(data, dict) else None
         if newer and newer != refresh:
             # LinkedIn spent the old renewal token and handed back a new one
@@ -173,6 +170,19 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
     if data.get("refresh_token"):
         info["refresh_token"] = data["refresh_token"]
     return json.dumps(info)
+
+
+def _seconds_left(raw: Any) -> int:
+    """How long a renewed LinkedIn access lasts. An answer that gives none, or
+    one that cannot be read as a number of seconds, is given a short hour
+    rather than thrown away with the new renewal token it came with; anything
+    given is kept between two minutes and the sixty days LinkedIn grants."""
+    if raw is None or isinstance(raw, bool):
+        return 3600
+    try:
+        return max(120, min(int(float(raw)), 5184000))
+    except (TypeError, ValueError, OverflowError):
+        return 3600
 
 
 def _safe_json(resp: Any) -> Any:

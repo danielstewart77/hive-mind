@@ -332,7 +332,7 @@ async def test_a_yes_for_a_closed_tool_after_the_mind_changed_hands_runs_nothing
 
     keys = await _mind_and_people(db_conn)
     _, client = await an_app()
-    await store.set_setting("browser_navigate", "on", 5)
+    await store.set_setting("browser_navigate", "sudo", 30)
     call = asyncio.create_task(client.post(
         "/browser/navigate", json={"url": "https://example.invalid/"},
         headers=bearer(keys["ada"])))
@@ -354,3 +354,5 @@ async def test_a_yes_for_a_closed_tool_after_the_mind_changed_hands_runs_nothing
     assert decided.json()["status"] == "approved"
     assert "nothing will run" in decided.json()["note"]
     assert (await store.request(request_id))["status"] == "approved"
+    assert await store.active_grant("browser_navigate", "ada", int(time.time()),
+                                    None, None) is None
