@@ -41,7 +41,7 @@ def gateway(monkeypatch, comms_db):  # noqa: F811
             await register_mind(ALPHA, owner="daniel")
             await register_mind(BETA, owner="daniel")
             await seed_session("beta-session", surface="web", surface_id="u1",
-                               mind_id=BETA)
+                               mind_id=BETA, bind=("web", "bound-ref"))
         http.portal.call(seed)
         yield http, server
 
@@ -117,5 +117,108 @@ def test_an_operator_minds_key_may_stop_suspend_and_resume_a_siblings_session(
             response = http.post(path, json={"client_type": "web", "client_ref": "x"},
                                  headers=_as(ALPHA_KEY))
         assert response.status_code == 200
+    finally:
+        http.portal.call(roles.set_mind_roles, ALPHA, [])
+
+
+@pytest.mark.parametrize("content, action", [
+    ("/model opus", "switch_model"),
+    ("/effort high", "set_effort"),
+    ("/harness codex_cli gpt-5", "switch_harness"),
+    ("/new", "kill_session"),
+    ("/clear", "kill_session"),
+])
+def test_a_mind_key_cannot_change_or_end_a_siblings_conversation_by_chat_command(
+        gateway, content, action):
+    """The chat command route reaches the conversation bound to a reference;
+    a mind that knows a sibling's reference must not change or end it."""
+    http, server = gateway
+
+    def send(key: str, mind: str):
+        return http.post("/command", headers=_as(key), json={
+            "content": content, "surface": "web", "surface_id": "u1",
+            "client_ref": "bound-ref", "mind_id": mind})
+
+    with patch.object(server.session_mgr, action, new=AsyncMock(return_value={})) as acted, \
+            patch.object(server.session_mgr, "create_session", new=AsyncMock(return_value={})):
+        sibling = send(ALPHA_KEY, ALPHA)
+        assert sibling.json() == {"error": "Session not found"}
+        assert acted.await_count == 0
+        own = send(BETA_KEY, BETA)
+        assert own.status_code == 200
+        assert "error" not in own.json() or own.json()["error"] != "Session not found"
+        assert acted.await_count == 1
+
+
+@pytest.mark.parametrize("path", ["/sessions/beta-session/events"])
+def test_a_mind_key_cannot_watch_a_siblings_tool_calls_live(gateway, path):
+    http, server = gateway
+
+    async def nothing(_id):
+        return
+        yield  # an empty stream
+
+    with patch.object(server.session_mgr, "stream_session_events", new=nothing):
+        sibling = http.get(path, headers=_as(ALPHA_KEY))
+        own = http.get(path, headers=_as(BETA_KEY))
+    assert sibling.status_code == 404
+    assert own.status_code == 200
+
+
+def test_a_mind_key_cannot_open_a_siblings_message_stream(gateway):
+    http, _ = gateway
+    with pytest.raises(WebSocketDisconnect):
+        with http.websocket_connect(
+                "/sessions/beta-session/stream", headers=_as(ALPHA_KEY)) as ws:
+            ws.receive_json()
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/sessions/beta-session/activate", {"client_type": "web", "client_ref": "x"}),
+    ("/sessions/beta-session/model", {"model": "opus"}),
+    ("/sessions/beta-session/remote-control", None),
+])
+def test_an_operator_minds_key_still_cannot_activate_retarget_or_remote_control_a_sibling(
+        gateway, path, body):
+    """Daniel, 26 November: an operator keeps stop, suspend and resume only."""
+    from hive_data import roles
+
+    http, server = gateway
+
+    async def make_alpha_operator() -> None:
+        found = await roles.role_by_slug("operator")
+        role = found or (await roles.create_role("Operator", slug="operator"))["row"]
+        await roles.set_mind_roles(ALPHA, [role["id"]])
+
+    http.portal.call(make_alpha_operator)
+    try:
+        with patch.object(server.session_mgr, "activate_session", new=AsyncMock(return_value={})) as a, \
+                patch.object(server.session_mgr, "switch_model", new=AsyncMock(return_value={})) as m, \
+                patch.object(server.session_mgr, "spawn_rc_process", new=AsyncMock(return_value=_ANSWER["spawn_rc_process"])) as r:
+            response = http.post(path, json=body, headers=_as(ALPHA_KEY))
+        assert response.status_code == 404
+        assert a.await_count == m.await_count == r.await_count == 0
+    finally:
+        http.portal.call(roles.set_mind_roles, ALPHA, [])
+
+
+def test_an_operator_minds_key_cannot_use_the_chat_command_on_a_siblings_conversation(gateway):
+    from hive_data import roles
+
+    http, server = gateway
+
+    async def make_alpha_operator() -> None:
+        found = await roles.role_by_slug("operator")
+        role = found or (await roles.create_role("Operator", slug="operator"))["row"]
+        await roles.set_mind_roles(ALPHA, [role["id"]])
+
+    http.portal.call(make_alpha_operator)
+    try:
+        with patch.object(server.session_mgr, "switch_model", new=AsyncMock(return_value={})) as m:
+            response = http.post("/command", headers=_as(ALPHA_KEY), json={
+                "content": "/model opus", "surface": "web", "surface_id": "u1",
+                "client_ref": "bound-ref", "mind_id": ALPHA})
+        assert response.json() == {"error": "Session not found"}
+        assert m.await_count == 0
     finally:
         http.portal.call(roles.set_mind_roles, ALPHA, [])

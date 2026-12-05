@@ -1677,6 +1677,9 @@ async def list_watches(session_id: str, request: Request):
 @app.get("/sessions/{session_id}/events")
 async def stream_session_events(session_id: str, request: Request):
     """Read-only SSE stream for passive session observers."""
+    # A mind's key watches its own mind's conversations only: the stream
+    # carries tool calls and their results live (feature 834, requirement 2).
+    await _refuse_foreign_session(request, session_id)
     session = await session_mgr.get_session(session_id)
     if not session:
         return JSONResponse({"error": "Session not found"}, status_code=404)
@@ -2013,6 +2016,11 @@ async def ws_stream(ws: WebSocket, session_id: str):
     # reading at the tile as a bad service token.
     if not _caller(ws).recognised:
         await ws.close(code=4401)
+        return
+    try:
+        await _refuse_foreign_session(ws, session_id)
+    except HTTPException:
+        await ws.close(code=4404)
         return
     await ws.accept()
 
@@ -2437,8 +2445,11 @@ async def _handle_command(
         # A surface reference bound to a conversation on someone else's mind
         # is refused in the same words an absent one gets, so the command
         # cannot be used to find out which references are live.
-        if active and not await user_access.owns_mind(
-            caller, active.get("mind_id")
+        # Same person is not enough: a mind's key acts on its own mind's
+        # conversations only, so a sibling's bound reference is refused too.
+        if active and not (
+            await user_access.owns_mind(caller, active.get("mind_id"))
+            and await _names_own_mind(caller, active.get("mind_id"))
         ):
             return {"error": "Session not found"}
 
@@ -2850,8 +2861,12 @@ async def broker_register_mind(request: Request, body: RegisterMindRequest):
         # with. A build that predates the one key still sends the value it
         # keeps in its old file, and that stays its own affair until it moves
         # (items 841 and 842); a mind on its one key sends nothing.
-        if caller.holder not in {str(body.mind_id or "").strip().lower(),
-                                 user_access.normalize_username(body.name)}:
+        # The mind itself is named by its id or its name, either of which a
+        # rename changes; the registry row for the holder says which it is.
+        own_keys = await user_access.holder_keys(caller) or set()
+        if not (caller.holder in {str(body.mind_id or "").strip().lower(),
+                                  user_access.normalize_username(body.name)}
+                or user_access.mind_is_named_in(own_keys, body.mind_id)):
             # An operator moving a sibling's address. What the gateway shows
             # that mind is made from the mind's own key, so a value chosen by
             # the operator is ignored: the stored one stays.
@@ -3473,15 +3488,24 @@ async def _sms_inbound_enabled() -> bool:
     return value == "true"
 
 
+def _refuse_mind_key(request: Request) -> None:
+    """The inbound-text switch is the hive's, not a mind's: no mind's key, of
+    any owner, reads or turns it. People, the console and the machinery keep it."""
+    if _caller(request).role == user_access.MIND:
+        raise HTTPException(404, "Not found")
+
+
 @app.get("/sms/inbound/enabled")
-async def get_sms_inbound_enabled():
+async def get_sms_inbound_enabled(request: Request):
     """Report whether inbound SMS processing is active."""
+    _refuse_mind_key(request)
     return {"enabled": await _sms_inbound_enabled()}
 
 
 @app.put("/sms/inbound/enabled")
-async def set_sms_inbound_enabled(body: dict):
+async def set_sms_inbound_enabled(body: dict, request: Request):
     """Toggle inbound SMS processing on or off."""
+    _refuse_mind_key(request)
     if "enabled" not in body or not isinstance(body["enabled"], bool):
         raise HTTPException(400, "body must be {\"enabled\": bool}")
     await broker.set_setting(

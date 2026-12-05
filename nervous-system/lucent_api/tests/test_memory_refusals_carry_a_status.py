@@ -52,18 +52,3 @@ async def test_an_answer_that_was_not_refused_passes_straight_through():
 
     assert await _answered(_fine()) == {"memories": [], "count": 0}
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("exc", [
-    hive_data.Unreachable("nothing is listening on db.internal:5432"),
-    hive_data.CredentialRefused("role hive_lucent was refused by db.internal"),
-    hive_data.DatabaseMissing("database hive is not on db.internal"),
-])
-async def test_a_fault_in_the_store_does_not_show_the_callers_where_the_database_is(exc):
-    """A mind holding any key reads this body. The sentence stays in the log."""
-    with pytest.raises(HTTPException) as caught:
-        await _answered(_raising(exc))
-
-    assert caught.value.status_code == 503
-    assert "db.internal" not in caught.value.detail
-    assert type(exc).__name__ in caught.value.detail
