@@ -33,8 +33,16 @@ import urllib.parse
 import urllib.request
 
 _MIND_NAME = os.environ.get("MIND_NAME", "")
+#: Present in every Docker container and nowhere else.
+_IN_CONTAINER = os.path.exists("/.dockerenv")
 MIND_ROOT = (
     os.environ.get("MIND_ROOT")
+    # A mind on its own machine has its folder as the project it was installed in:
+    # HIVE_PROJECT_DIR, or the older <NAME>_PROJECT_ROOT an edge mind's own hook
+    # copies read.
+    or (not _IN_CONTAINER and (os.environ.get("HIVE_PROJECT_DIR")
+                               or (os.environ.get(f"{_MIND_NAME.upper()}_PROJECT_ROOT")
+                                   if _MIND_NAME else None)))
     or (f"/usr/src/app/minds/{_MIND_NAME}" if _MIND_NAME else "/usr/src/app")
 )
 
@@ -357,6 +365,27 @@ def _query_persons(
     return kept
 
 
+def _mind_key() -> str:
+    """The mind's one key: the file ``MIND_KEY_FILE`` names when it holds a key, else
+    ``MIND_KEY``, else "". Read at every run, so a key replaced on the machine is the
+    mind's key at its next message. A file that cannot be read or holds no key is not
+    used and the program says so on its error output (never the key)."""
+    path = os.environ.get("MIND_KEY_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as stream:
+                value = stream.readline().strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.stderr.write(f"the key file could not be read ({type(exc).__name__}); "
+                             "using MIND_KEY from the environment\n")
+        else:
+            if re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,4096}", value):
+                return value
+            sys.stderr.write("the key file does not hold a key (wrong shape); "
+                             "using MIND_KEY from the environment\n")
+    return os.environ.get("MIND_KEY", "").strip()
+
+
 def _load_env() -> None:
     env_path = os.path.join(MIND_ROOT, ".env")
     if not os.path.isfile(env_path):
@@ -558,8 +587,12 @@ def _state_dir() -> str:
 
 def _setup() -> tuple[str, str, dict[str, str], str]:
     _load_env()
-    lucent_url = os.environ.get("LUCENT_URL", "http://hive-lucent:8424")
-    bearer = os.environ.get("LUCENT_BEARER_TOKEN", "")
+    # What the mind was handed wins. Otherwise a container names the hive's memory
+    # store as the hive's network does, and a mind on its own machine asks the port
+    # its store listens on there.
+    lucent_url = (os.environ.get("LUCENT_URL") or os.environ.get("LUCENT_URL_SELF")
+                  or ("http://hive-lucent:8424" if _IN_CONTAINER else "http://127.0.0.1:8425"))
+    bearer = _mind_key() or os.environ.get("LUCENT_BEARER_TOKEN", "")
     return lucent_url, bearer, ({"Authorization": f"Bearer {bearer}"} if bearer else {}), \
         os.environ.get("MIND_ID", "")
 
