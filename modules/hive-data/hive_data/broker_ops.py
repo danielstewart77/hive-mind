@@ -317,49 +317,6 @@ async def surface_accounts_of(username: str, *,
         username)
 
 
-async def announcement_chat(mind: str, surface: str = "telegram", *,
-                            unit: Unit | None = None) -> Row:
-    """Where a notice for the person who owns `mind` can be sent, on that
-    mind's own bot, or why it cannot.
-
-    The answer is `{"owner", "chat_ref", "reason"}`. `chat_ref` is set only
-    when the mind has an owner, the mind's bot for `surface` has been claimed,
-    and the account that claimed it is linked to that same owner: the bot is
-    the one that person opened, and the chat is theirs. Anything short of that
-    leaves `chat_ref` None and `reason` a sentence saying which part is
-    missing. It never reaches for another person's account, nor for another
-    mind's bot, to make up the difference.
-    """
-    row = await _fetch_one(
-        unit,
-        f'SELECT {select_list("minds")} FROM core."minds" '
-        'WHERE "mind_id" = $1 OR lower("name") = lower($1)', mind)
-    if row is None:
-        return {"owner": None, "chat_ref": None,
-                "reason": f"{mind} is not a mind registered on this hive"}
-    name = str(row["name"])
-    owner = str(row["owner"] or "").strip().lower()
-    if not owner:
-        return {"owner": "", "chat_ref": None,
-                "reason": f"{name} has no owner, so there is nobody to announce to"}
-    claim = await _fetch_one(
-        unit,
-        f'SELECT {select_list("surface_claims")} FROM core."surface_claims" '
-        'WHERE "mind_id" = $1 AND "surface" = $2', row["mind_id"], surface)
-    ref = str((claim or {}).get("claimed_ref") or "").strip()
-    if not ref:
-        return {"owner": owner, "chat_ref": None,
-                "reason": (f"{name}'s {surface} bot has not been opened by "
-                           f"{owner}, so there is no chat to announce to")}
-    account = await surface_account(surface, ref, unit=unit)
-    if account is None or str(account["username"]).strip().lower() != owner:
-        return {"owner": owner, "chat_ref": None,
-                "reason": (f"the {surface} account that opened {name}'s bot "
-                           f"is not linked to {owner}, so it is not "
-                           f"announced to")}
-    return {"owner": owner, "chat_ref": ref, "reason": ""}
-
-
 # ---------------------------------------------------------------------------
 # surface claims
 # ---------------------------------------------------------------------------

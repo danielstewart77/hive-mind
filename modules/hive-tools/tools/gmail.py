@@ -7,6 +7,7 @@ import html
 import logging
 import re
 from email.mime.text import MIMEText
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -14,7 +15,6 @@ import httpx
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
-from auth_api import the_account
 from hitl import hitl_gate
 
 log = logging.getLogger(__name__)
@@ -28,22 +28,45 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 
 
 def _get_gmail_service() -> Any:
-    """Build and return a Gmail API service on the Google account of the
-    mind's owner, or None.
-
-    The account is the one the gate named for this call (`the_account`): the
-    person who owns the mind, and nobody else. Its sign-in was renewed by the
-    gate, so nothing here reads a file or writes one.
-    """
+    """Build and return an authenticated Gmail API service, or None."""
     try:
+        from google.auth.exceptions import RefreshError
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
-
-        import connections
     except ImportError:
         log.error("Google API libraries not installed")
         return None
 
-    creds = connections.google_credentials(the_account().token, SCOPES)
+    token_paths = [
+        Path("credentials/token.json"),
+        Path.home() / ".gmail-mcp" / "token.json",
+    ]
+
+    creds = None
+    for path in token_paths:
+        if path.exists():
+            creds = Credentials.from_authorized_user_file(str(path), SCOPES)
+            break
+
+    if creds is None:
+        log.error("No Gmail token found")
+        return None
+
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            for path in token_paths:
+                if path.exists():
+                    try:
+                        path.write_text(creds.to_json())
+                    except OSError:
+                        log.warning("Could not persist refreshed token to %s", path)
+                    break
+        except RefreshError:
+            log.error("Gmail refresh token expired")
+            return None
+
     return build("gmail", "v1", credentials=creds)
 
 
@@ -301,7 +324,7 @@ class GmailUnsubscribeBody(BaseModel):
 async def read_emails(
     query: str = Query(...),
     max_results: int = 10,
-    caller: str = Depends(hitl_gate("gmail_read_emails", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_read_emails")),
 ) -> Any:
     """Search and fetch emails."""
     service = _get_gmail_service()
@@ -353,7 +376,7 @@ async def read_emails(
 @router.get("/messages/{message_id}")
 async def get_email(
     message_id: str,
-    caller: str = Depends(hitl_gate("gmail_get_email", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_get_email")),
 ) -> Any:
     """Fetch a single email by ID."""
     service = _get_gmail_service()
@@ -387,7 +410,7 @@ async def get_email(
 
 @router.get("/labels")
 async def list_labels(
-    caller: str = Depends(hitl_gate("gmail_list_labels", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_list_labels")),
 ) -> Any:
     """List all Gmail labels."""
     service = _get_gmail_service()
@@ -411,7 +434,7 @@ async def list_labels(
 @router.post("/send")
 async def send_email(
     body: GmailSendBody,
-    caller: str = Depends(hitl_gate("gmail_send_email", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_send_email")),
 ) -> Any:
     """Send an email via Gmail."""
     service = _get_gmail_service()
@@ -462,7 +485,7 @@ async def send_email(
 @router.post("/reply")
 async def reply_to_email(
     body: GmailReplyBody,
-    caller: str = Depends(hitl_gate("gmail_reply_email", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_reply_email")),
 ) -> Any:
     """Reply to an email thread."""
     service = _get_gmail_service()
@@ -499,7 +522,7 @@ async def reply_to_email(
 @router.post("/trash")
 async def trash_email(
     body: GmailTrashBody,
-    caller: str = Depends(hitl_gate("gmail_delete_email", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_delete_email")),
 ) -> Any:
     """Move a Gmail message to Trash."""
     service = _get_gmail_service()
@@ -517,7 +540,7 @@ async def trash_email(
 @router.post("/move")
 async def move_email(
     body: GmailMoveBody,
-    caller: str = Depends(hitl_gate("gmail_move_email", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_move_email")),
 ) -> Any:
     """Modify Gmail labels on a message."""
     add = [lbl.strip() for lbl in body.add_labels.split(",") if lbl.strip()] if body.add_labels else []
@@ -554,7 +577,7 @@ async def move_email(
 @router.post("/labels")
 async def create_label(
     body: GmailCreateLabelBody,
-    caller: str = Depends(hitl_gate("gmail_create_label", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_create_label")),
 ) -> Any:
     """Create a label (nested via "/"), or return the one already there."""
     name = body.name.strip()
@@ -593,7 +616,7 @@ async def create_label(
 @router.post("/unsubscribe")
 async def unsubscribe(
     body: GmailUnsubscribeBody,
-    caller: str = Depends(hitl_gate("gmail_unsubscribe", service="gmail")),
+    caller: str = Depends(hitl_gate("gmail_unsubscribe")),
 ) -> Any:
     """Unsubscribe from a message's list via its List-Unsubscribe headers."""
     service = _get_gmail_service()
