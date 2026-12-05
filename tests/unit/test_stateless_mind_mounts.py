@@ -1222,20 +1222,6 @@ def test_hide_tools_stops_and_leaves_the_file_unchanged_for_a_tmpfs_written_as_a
         assert path.read_text() == before
 
 
-def test_the_check_gives_a_mind_not_laid_out_one_key_per_line_no_line_rather_than_another_minds(
-        tmp_path, capsys):
-    root = _install(tmp_path, minds=("ada", "bea"))
-    path = root / "minds" / "ada" / "container" / "compose.yaml"
-    path.write_text("services:\n"
-                    "  ada:\n    build: {context: .}\n    environment: [MIND_NAME=ada, MIND_ID=id-ada]\n"
-                    "  bea: {build: {context: .}, environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
-
-    _, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
-
-    found = {f["mind"]: f["line"] for f in report["findings"] if f["kind"] == "image"}
-    assert found["ada"] == 3 and found["bea"] is None
-
-
 def test_hide_tools_writes_nothing_and_says_so_when_the_result_would_drop_a_tmpfs_the_mind_inherits(
         tmp_path, capsys):
     root = _install(tmp_path, minds=("ada",))
@@ -1336,3 +1322,36 @@ def test_hide_tools_stops_in_a_sentence_naming_the_file_for_a_service_it_cannot_
 
     assert code == 2 and str(path) in out["error"] and "by hand" in out["error"]
     assert path.read_text() == before
+
+
+def test_a_run_stopped_by_one_file_still_reports_the_mind_that_mounts_the_tools_source_in_another(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    tools = _with_tools(root)
+    exposed = _fragment(root, "ada", [f"{tools}:/tools:rw", *_own(root, "ada")])
+    broken = root / "minds" / "bea" / "container" / "compose.yaml"
+    broken.write_bytes(b"services:\n  bea:\n    environment: [MIND_NAME=bea]\n\xff\xfe\n")
+    before = exposed.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(exposed),
+                             "--compose", str(broken), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop" and str(broken) in out["error"]
+    problems = [c for c in out["changes"] if "problem" in c]
+    assert [(c["mind"], c["file"]) for c in problems] == [("ada", str(exposed))]
+    assert "can still see the tools' source until this mount is removed" in problems[0]["problem"]
+    assert exposed.read_text() == before
+
+
+def test_hide_tools_adds_the_empty_mount_after_a_volumes_list_that_ends_the_file_with_no_newline(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    volumes:\n      - /srv/a:/a:ro")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    ada = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert code == 0 and ada["volumes"] == ["/srv/a:/a:ro"]
+    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]

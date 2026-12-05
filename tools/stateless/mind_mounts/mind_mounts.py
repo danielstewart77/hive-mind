@@ -492,12 +492,28 @@ def _image_line(text: str, entry: str, service: str) -> int | None:
     return _line_of(text, entry, service)
 
 
+def _yaml_words(exc: yaml.YAMLError) -> str:
+    """One plain line for a parser's complaint: where, and what it found."""
+    mark = getattr(exc, "problem_mark", None)
+    problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+    where = f"line {mark.line + 1}: " if mark is not None else ""
+    if "\\t" in problem or "\t" in problem:
+        return f"{where}a tab is used where YAML needs spaces; replace it with spaces"
+    if "single document" in problem or "single document" in str(exc):
+        return ("it holds more than one document (a line of three dashes in the middle); "
+                "Compose reads one, so join them or split the file")
+    return f"{where}{problem}"
+
+
 def _mind_services(path: Path, known: set[str] = frozenset()) -> list[tuple[str, dict, str]]:
     try:
         raw = path.read_text()
-        doc = yaml.safe_load(raw) or {}
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise Stop(f"cannot read {path}: {exc}") from exc
+    try:
+        doc = yaml.safe_load(raw) or {}
+    except yaml.YAMLError as exc:
+        raise Stop(f"cannot read {path}: {_yaml_words(exc)}") from exc
     if not isinstance(doc, dict):
         raise Stop(f"{path} is not a compose file")
     services = doc.get("services") or {}
@@ -1032,14 +1048,17 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
              if minds_dir.is_dir() else set())
     changes: list[dict] = []
     pending: list[tuple[Path, str]] = []    # written only once every file has read back
+    stops: list[str] = []                   # a file that cannot be edited: told after every file is read
     for path in compose_files:
         try:
-            with open(path, newline="") as handle:
+            with open(path, encoding="utf-8", newline="") as handle:
                 raw = handle.read()
-        except (OSError, UnicodeDecodeError) as exc:
-            raise Stop(f"cannot read {path}: {exc}") from exc
+            found_services = _mind_services(path, known)
+        except (OSError, UnicodeDecodeError, Stop) as exc:
+            stops.append(str(exc) if isinstance(exc, Stop) else f"cannot read {path}: {exc}")
+            continue
         added: dict[str, list[str]] = {}
-        for key, service, _ in _mind_services(path, known):
+        for key, service, _ in found_services:
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
                                        if os.path.normpath(s_) == "/dev/null" and t]
             # No image can be read here, so every mind with nothing over the image's
@@ -1056,8 +1075,9 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                 for tools in secrets.tools:
                     if _within(where, tools):
                         changes.append({"mind": key, "file": str(path), "entry": text,
-                                        "problem": "mounts the tools' source itself or a folder in it: "
-                                                   "remove this mount"})
+                                        "problem": "mounts the tools' source itself or a folder in it, so "
+                                                   "this mind can still see the tools' source until "
+                                                   "this mount is removed: remove this mount"})
                     elif _within(tools, where):
                         seen = os.path.normpath(os.path.join(
                             target, os.path.relpath(tools, where)))
@@ -1070,27 +1090,51 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
         if added:
             # Dry run or not, the edit is made and read back, so a file this step
             # cannot edit is reported before anyone runs it with `write`.
-            crlf = "\r\n" in raw
-            plain = raw.replace("\r\n", "\n")
+            if "\r" in raw.replace("\r\n", ""):
+                stops.append(f"{path}: it has a line ending of a lone carriage return, which this step "
+                             "does not edit; save the file with plain or Windows line endings, or add "
+                             "the empty mounts by hand: "
+                             + "; ".join(f"{k}: {', '.join(v)}" for k, v in added.items()))
+                continue
+            bom = "\ufeff" if raw.startswith("\ufeff") else ""
+            body = raw[len(bom):]
             try:
-                text = _add_tmpfs(plain, added)
+                text = _add_tmpfs(body, added)
+                _read_back(path, body, text, added)
             except Stop as exc:
-                raise Stop(f"{path}: {exc}") from exc
-            _read_back(path, plain, text, added)
-            pending.append((path, text.replace("\n", "\r\n") if crlf else text))
+                stops.append(str(exc) if str(exc).startswith(str(path)) else f"{path}: {exc}")
+                continue
+            pending.append((path, bom + text))
         for key, entries in added.items():
-            changes.append({"mind": key, "file": str(path), "add": entries, "written": write})
+            changes.append({"mind": key, "file": str(path), "add": entries, "written": False})
+    if stops:
+        # Whatever stops the run, every problem found in every file is still told.
+        raise StopWithReport(
+            "; ".join(stops) + ("; nothing was written to any file" if write
+                                else "; nothing was written (a dry run), and a run with the write "
+                                     "option would stop here too"),
+            {"changes": changes})
     if write:
         done: list[str] = []
         for path, text in pending:
             try:
-                with open(path, "w", newline="") as handle:
+                with open(path, "w", encoding="utf-8", newline="") as handle:
                     handle.write(text)
             except OSError as exc:
                 raise Stop(f"cannot write {path}: {exc}; written before it: "
                            f"{', '.join(done) or 'nothing'}") from exc
             done.append(str(path))
+        for c in changes:
+            c["written"] = "add" in c
     return {"ok": not any("problem" in c for c in changes), "changes": changes}
+
+
+class StopWithReport(Stop):
+    """A stop that still carries what the run found, so a person reads every problem."""
+
+    def __init__(self, message: str, report: dict) -> None:
+        super().__init__(message)
+        self.report = report
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -1127,7 +1171,7 @@ def _read_back(path: Path, before: str, after: str, added: dict[str, list[str]])
         old = yaml.safe_load(before) or {}
         new = yaml.load(after, Loader=_StrictLoader) or {}
     except yaml.YAMLError as exc:
-        raise fail(f"it does not read: {exc}") from exc
+        raise fail(f"it does not read: {_yaml_words(exc)}") from exc
     if not isinstance(new, dict) or not isinstance(new.get("services"), dict):
         raise fail("it has no services section")
     if {k: v for k, v in new.items() if k != "services"} != {
@@ -1154,7 +1198,22 @@ def _read_back(path: Path, before: str, after: str, added: dict[str, list[str]])
 def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
     """The file with each entry added to its service's `tmpfs` list, or a new
     `tmpfs` list put after its `volumes` list. Every other line is untouched."""
-    lines = raw.splitlines(keepends=True)
+    lines = re.findall(r"[^\n]*\n|[^\n]+", raw)
+
+    def eol(at: int) -> str:
+        """The line ending of the line at `at`, else of the nearest line above that has one."""
+        for i in range(min(at, len(lines) - 1), -1, -1):
+            if lines[i].endswith("\r\n"):
+                return "\r\n"
+            if lines[i].endswith("\n"):
+                return "\n"
+        return "\r\n" if "\r\n" in raw else "\n"
+
+    def close(at: int) -> str:
+        """Give the line at `at` an ending if it has none (the file's last line); return the ending to use below it."""
+        if not lines[at].endswith("\n"):
+            lines[at] += eol(at - 1)
+        return eol(at)
     for service, entries in added.items():
         s_at = _service_line(lines, service)
         s_indent = len(lines[s_at]) - len(lines[s_at].lstrip())
@@ -1171,7 +1230,7 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
 
         def find(key: str) -> tuple[int, int, str] | None:
             for i in range(s_at + 1, end):
-                if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")) \
+                if re.fullmatch(rf"\s*{key}:\s*(#.*)?", lines[i].rstrip("\r\n")) \
                         and len(lines[i]) - len(lines[i].lstrip()) == own:
                     k_indent = own
                     stop, item = i + 1, " " * (k_indent + 2)
@@ -1193,9 +1252,8 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
         block = find("tmpfs")
         if block:
             _, stop, item = block
-            if stop and not lines[stop - 1].endswith("\n"):
-                lines[stop - 1] += "\n"
-            lines[stop:stop] = [f"{item}- {e}\n" for e in entries]
+            nl = close(stop - 1) if stop else eol(stop)
+            lines[stop:stop] = [f"{item}- {e}{nl}" for e in entries]
             continue
         # A `tmpfs:` written in any form this editor does not read (`tmpfs: []`, a
         # single string) would be a second key: say so rather than write a broken file.
@@ -1207,19 +1265,17 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
         if vols is None:
             # Neither list: a new `tmpfs` list after the service's last line.
             last = max((i for i in range(s_at + 1, end) if lines[i].strip()), default=s_at)
-            if not lines[last].endswith("\n"):
-                lines[last] += "\n"
+            nl = close(last)
             key_indent = next((l[: len(l) - len(l.lstrip())] for l in lines[s_at + 1:end]
                                if l.strip() and not l.lstrip().startswith("#")),
                               " " * (s_indent + 2))
-            lines[last + 1:last + 1] = [f"{key_indent}tmpfs:\n"] + [
-                f"{key_indent}  - {e}\n" for e in entries]
+            lines[last + 1:last + 1] = [f"{key_indent}tmpfs:{nl}"] + [
+                f"{key_indent}  - {e}{nl}" for e in entries]
             continue
         v_at, stop, item = vols
         k_indent = " " * (len(lines[v_at]) - len(lines[v_at].lstrip()))
-        if stop and not lines[stop - 1].endswith("\n"):
-            lines[stop - 1] += "\n"
-        lines[stop:stop] = [f"{k_indent}tmpfs:\n"] + [f"{item}- {e}\n" for e in entries]
+        nl = close(stop - 1) if stop else eol(stop)
+        lines[stop:stop] = [f"{k_indent}tmpfs:{nl}"] + [f"{item}- {e}{nl}" for e in entries]
     return "".join(lines)
 
 
@@ -1301,15 +1357,16 @@ def _service_line(lines: list[str], service: str) -> int:
     one), the one that sits shallowest, since a `depends_on` or `links` entry naming the same
     mind sits deeper than the service does."""
     top = next((i for i, l in enumerate(lines)
-                if re.fullmatch(r"""["']?services["']?:\s*(#.*)?""", l.rstrip("\n"))), None)
+                if re.fullmatch(r"""["']?services["']?:\s*(&\S+\s*)?(#.*)?""", l.rstrip("\r\n"))), None)
     if top is None:
-        raise Stop("cannot find a services section written one key per line to edit")
+        raise Stop("cannot find a `services:` line on its own to edit (the services are written "
+                   "another way, such as in braces); add the empty mounts by hand")
     stop = next((i for i in range(top + 1, len(lines))
                  if lines[i].strip() and not lines[i].lstrip().startswith("#")
                  and not lines[i][0].isspace() and not lines[i].startswith("- ")),
                 len(lines))
     found = [(len(l) - len(l.lstrip()), i) for i, l in enumerate(lines)
-             if top < i < stop and re.fullmatch(rf"""\s+["']?{re.escape(service)}["']?:\s*(#.*)?""", l.rstrip("\n"))]
+             if top < i < stop and re.fullmatch(rf"""\s+["']?{re.escape(service)}["']?:\s*(#.*)?""", l.rstrip("\r\n"))]
     if not found:
         raise Stop(f"cannot find the service {service} to edit: its line is not `{service}:` "
                    f"alone under a top-level `services:`; add its empty mount by hand")
@@ -1585,7 +1642,8 @@ def main(argv: list[str] | None = None) -> int:
             report = hide_tools(root, files, Path(args.env_file) if args.env_file else None,
                                 [tuple(m.split("=", 1)) for m in args.map], args.write)
         except Stop as exc:
-            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            print(json.dumps({"error": str(exc), "kind": "Stop",
+                              **getattr(exc, "report", {})}, indent=2))
             return 2
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
