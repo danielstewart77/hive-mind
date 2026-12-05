@@ -1060,7 +1060,7 @@ def test_the_check_names_every_mind_whose_image_may_hold_the_tools_source_and_no
     _built_from(frags["ready"], None)
     _built_from(frags["folder"], str(root))
     _built_from(frags["short"], FROM_GITHUB, tmpfs=[f"{IMAGE_COPY}:size=1k,mode=0"])
-    _built_from(frags["longtmpfs"], FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    _built_from(frags["longtmpfs"], FROM_GITHUB, volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
     _built_from(frags["volumetmpfs"], str(root), volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
 
     code, report = _check(root, "--operators", "id-gh", capsys=capsys)   # the role changes nothing here
@@ -1072,6 +1072,11 @@ def test_the_check_names_every_mind_whose_image_may_hold_the_tools_source_and_no
     for mind in ("ready", "folder"):
         assert "cannot tell" in image[mind] and IMAGE_COPY in image[mind]
     assert "no build" in image["ready"]
+    # Each says only what the check knows of its kind: a folder build's ignore file
+    # leaves the tools out; a ready-made image is unknown; neither claims an old image holds it.
+    assert "leaves `modules/` out" in image["folder"]
+    assert "leaves `modules/` out" not in image["ready"] and "cannot see" in image["ready"]
+    assert not any("still does" in text for text in image.values())
 
 
 def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_it_is_built_and_says_which(
@@ -1081,7 +1086,7 @@ def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_
     _built_from(_fragment(root, "bea", _own(root, "bea"), image_hidden=False), None)
     _built_from(_fragment(root, "cy", _own(root, "cy"), image_hidden=False), str(root))
     dee = _fragment(root, "dee", _own(root, "dee"), image_hidden=False)
-    _built_from(dee, FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    _built_from(dee, FROM_GITHUB, volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
     before = dee.read_text()
 
     mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
@@ -1096,3 +1101,49 @@ def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_
     assert dee.read_text() == before
     code, report = _check(root, "--operators", "nobody", capsys=capsys)
     assert code == 0, report
+
+
+def test_the_check_gives_each_image_finding_the_line_of_that_minds_own_build_not_the_files_first(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    doc = {"services": {}}
+    for name in ("ada", "bea"):
+        doc["services"][name] = {
+            "build": {"context": str(root)},
+            "environment": [f"MIND_NAME={name}", f"MIND_ID=id-{name}", "MIND_KEY_FILE=/run/mind-key/key"],
+            "volumes": _own(root, name)}
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    lines = path.read_text().splitlines()
+
+    code, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
+
+    found = {f["mind"]: f["line"] for f in report["findings"] if f["kind"] == "image"}
+    assert set(found) == {"ada", "bea"}
+    assert found["ada"] < found["bea"]
+    for name, number in found.items():
+        assert lines[number - 1].strip() == "build:"
+        assert any(l.strip() == f"{name}:" for l in lines[:number - 1])
+        assert [l.strip() for l in lines[:number - 1] if l.strip() in ("ada:", "bea:")][-1] == f"{name}:"
+
+
+def test_hide_tools_gives_a_mind_with_neither_a_volumes_nor_a_tmpfs_list_the_empty_mount_and_the_file_still_reads(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    bare = root / "minds" / "ada" / "container" / "compose.yaml"
+    bare.write_text("services:\n  ada:\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    other = _fragment(root, "bea", _own(root, "bea"), image_hidden=False)
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    mask = f"{IMAGE_COPY}:size=1k,mode=0"
+    assert code == 0 and "error" not in out
+    assert {c["mind"]: c["add"] for c in out["changes"]} == {"ada": [mask], "bea": [mask]}
+    doc = yaml.safe_load(bare.read_text())
+    assert doc["services"]["ada"]["tmpfs"] == [mask]
+    assert doc["services"]["ada"]["environment"] == ["MIND_NAME=ada", "MIND_ID=id-ada"]
+    assert mask in yaml.safe_load(other.read_text())["services"]["bea"]["tmpfs"]
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    assert json.loads(capsys.readouterr().out)["changes"] == []

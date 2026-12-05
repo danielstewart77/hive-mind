@@ -459,11 +459,37 @@ def _environment(service: dict) -> list[tuple[str, str, bool]]:
     return out
 
 
-def _line_of(text: str, needle: str) -> int | None:
-    for number, line in enumerate(text.splitlines(), 1):
-        if needle and needle in line:
-            return number
+def _line_of(text: str, needle: str, service: str | None = None,
+             key: str | None = None) -> int | None:
+    """The line of the first one holding `needle`, or with `key` the first
+    `key:` line, looked for inside the service's own lines when `service` is
+    given, so a second mind in a file is not given the first one's line."""
+    lines = text.splitlines()
+    first, last = 0, len(lines)
+    if service is not None:
+        try:
+            first, last = _service_range(
+                [l + "\n" for l in lines], service)
+        except Stop:
+            first, last = 0, len(lines)     # not laid out as one key per line: the whole file
+    for number in range(first, last):
+        line = lines[number]
+        if key is not None:
+            if re.match(rf"\s*{re.escape(key)}\s*:", line):
+                return number + 1
+        elif needle and needle in line:
+            return number + 1
     return None
+
+
+def _image_line(text: str, entry: str, service: str) -> int | None:
+    """The line of the mind's own `build` (or `image`) key, which is what an image
+    finding is about; `entry` is that word, or the git address the build names."""
+    for key in ((entry,) if entry in ("build", "image") else ("build",)):
+        found = _line_of(text, "", service, key)
+        if found:
+            return found
+    return _line_of(text, entry, service)
 
 
 def _mind_services(path: Path, known: set[str] = frozenset()) -> list[tuple[str, dict, str]]:
@@ -785,7 +811,9 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                         if reason not in found["reasons"]:
                             found["reasons"].append(reason)
                         return
-                into.append({"mind": name, "file": str(path), "line": _line_of(raw, entry),
+                into.append({"mind": name, "file": str(path),
+                             "line": _image_line(raw, entry, key) if kind == "image"
+                             else _line_of(raw, entry, key) or _line_of(raw, entry),
                              "entry": entry, "kind": kind, "reasons": [reason]})
 
             volumes = _volumes(service)
@@ -820,8 +848,8 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 else:
                     add(findings, "image", "build" if service.get("build") else "image",
                         f"{unknown or _how_built(service)}; this check cannot tell whether that image "
-                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}, an image built "
-                        f"before the build dropped it still does, and nothing hides it: lay an empty "
+                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}; {_what_is_known(service, bool(unknown))}, "
+                        f"and nothing hides it: lay an empty "
                         f"mount there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
             # The administrator credential is no mind's, the operator role or not.
             for var, text, has_value in _environment(service):
@@ -965,6 +993,16 @@ def _how_built(service: dict) -> str:
     return "its container file names a ready-made image and no build"
 
 
+def _what_is_known(service: dict, unresolved: bool = False) -> str:
+    """The one thing this check can say of an image it cannot read, by how it is made."""
+    if unresolved:
+        return "whether it does depends on where that context points"
+    if service.get("build"):
+        return ("the ignore file of a folder build leaves `modules/` out, so it holds one only "
+                "if that file has been changed or the image was built another way")
+    return "whether it does depends on how that image was built, which this check cannot see"
+
+
 def _image_copy_hidden(service: dict) -> bool:
     """Whether something laid over the image's copy of the tools' source hides it:
     a tmpfs or a file on it or above it, or any mount at a folder above it."""
@@ -1072,9 +1110,23 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
             _, stop, item = block
             lines[stop:stop] = [f"{item}- {e}\n" for e in entries]
             continue
+        # A `tmpfs:` written in any form this editor does not read (`tmpfs: []`, a
+        # single string) would be a second key: say so rather than write a broken file.
+        if any(re.match(r"\s*tmpfs\s*:\s*\S", lines[i]) for i in range(s_at + 1, end)):
+            raise Stop(f"{service} has a tmpfs written in a form this step does not edit; "
+                       f"add `{entries[0]}` to it by hand")
         vols = find("volumes")
         if vols is None:
-            raise Stop(f"{service} has no volumes list to put the tmpfs list after")
+            # Neither list: a new `tmpfs` list after the service's last line.
+            last = max((i for i in range(s_at + 1, end) if lines[i].strip()), default=s_at)
+            if not lines[last].endswith("\n"):
+                lines[last] += "\n"
+            key_indent = next((l[: len(l) - len(l.lstrip())] for l in lines[s_at + 1:end]
+                               if l.strip() and not l.lstrip().startswith("#")),
+                              " " * (s_indent + 2))
+            lines[last + 1:last + 1] = [f"{key_indent}tmpfs:\n"] + [
+                f"{key_indent}  - {e}\n" for e in entries]
+            continue
         v_at, stop, item = vols
         k_indent = " " * (len(lines[v_at]) - len(lines[v_at].lstrip()))
         lines[stop:stop] = [f"{k_indent}tmpfs:\n"] + [f"{item}- {e}\n" for e in entries]
