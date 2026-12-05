@@ -101,9 +101,9 @@ async def test_every_board_table_returns_what_was_written(
         item_id, "epic", "an epic", 7, description="why",
         requirements="one", acceptance_criteria="two", qa_tests="three", owner=TEST_OWNER)
     await board.create_design_session(
-        design_id, "a design", now, now, mind_id=a_mind, repos='["hive"]')
+        design_id, "a design", now, now, mind_id=a_mind, repos='["hive"]', owner=TEST_OWNER)
     queued = await board.queue_notice(
-        design_id, "submitted", "requirements", now, body="have a look")
+        design_id, "submitted", "requirements", now, body="have a look", owner=TEST_OWNER)
     await board.set_capability_endpoint(
         node_id, "http://127.0.0.1:8899", 1_700_000_000)
     await board.set_edge_mind(
@@ -410,7 +410,7 @@ async def test_a_page_written_against_a_stale_revision_changes_nothing(
     so the second write reports zero rows rather than silently winning."""
     now = a_notice_time
     design_id = _id("d")
-    await board.create_design_session(design_id, "a design", now, now)
+    await board.create_design_session(design_id, "a design", now, now, owner=TEST_OWNER)
 
     first = await board.write_page(
         design_id, "requirements", '{"a": 1}', "{}", "{}", 1, now)
@@ -434,7 +434,7 @@ async def test_a_page_name_that_is_not_a_page_is_refused(
     and hoped for."""
     design_id = _id("d")
     await board.create_design_session(
-        design_id, "a design", a_notice_time, a_notice_time)
+        design_id, "a design", a_notice_time, a_notice_time, owner=TEST_OWNER)
     with pytest.raises(ValueRefused):
         await board.write_page(
             design_id, 'title" = $1, "requirements', "{}", "{}", "{}", 1,
@@ -448,7 +448,7 @@ async def test_attaching_keeps_the_surface_it_was_not_told_about(
     now = a_notice_time
     design_id = _id("d")
     await board.create_design_session(
-        design_id, "a design", now, now, surface="console")
+        design_id, "a design", now, now, surface="console", owner=TEST_OWNER)
 
     await board.attach_design_session(design_id, None, now + 1)
     row = await board.design_session(design_id)
@@ -467,8 +467,8 @@ async def test_deleting_a_design_session_takes_its_notices(
     delivered, never cleared."""
     now = a_notice_time
     design_id = _id("d")
-    await board.create_design_session(design_id, "a design", now, now)
-    await board.queue_notice(design_id, "submitted", "tests", now)
+    await board.create_design_session(design_id, "a design", now, now, owner=TEST_OWNER)
+    await board.queue_notice(design_id, "submitted", "tests", now, owner=TEST_OWNER)
 
     gone = await board.delete_design_session(design_id)
     assert gone["rows"] == 1
@@ -485,8 +485,8 @@ async def test_a_notice_is_claimed_once(connected, inspector, a_notice_time):
     handed a second copy."""
     now = a_notice_time
     design_id = _id("d")
-    await board.create_design_session(design_id, "a design", now, now)
-    queued = await board.queue_notice(design_id, "build", "functions", now)
+    await board.create_design_session(design_id, "a design", now, now, owner=TEST_OWNER)
+    queued = await board.queue_notice(design_id, "build", "functions", now, owner=TEST_OWNER)
     notice_id = queued["row"]["id"]
 
     won = await board.claim_notice(notice_id, now + 1)
@@ -506,8 +506,8 @@ async def test_a_released_notice_can_be_claimed_again(
     claimed is a submission nobody hears about again."""
     now = a_notice_time
     design_id = _id("d")
-    await board.create_design_session(design_id, "a design", now, now)
-    queued = await board.queue_notice(design_id, "build", "tests", now)
+    await board.create_design_session(design_id, "a design", now, now, owner=TEST_OWNER)
+    queued = await board.queue_notice(design_id, "build", "tests", now, owner=TEST_OWNER)
     notice_id = queued["row"]["id"]
 
     await board.claim_notice(notice_id, now + 1)
@@ -523,8 +523,8 @@ async def test_a_delivered_notice_is_not_delivered_twice(
     to un-deliver one that landed."""
     now = a_notice_time
     design_id = _id("d")
-    await board.create_design_session(design_id, "a design", now, now)
-    queued = await board.queue_notice(design_id, "build", "tests", now)
+    await board.create_design_session(design_id, "a design", now, now, owner=TEST_OWNER)
+    queued = await board.queue_notice(design_id, "build", "tests", now, owner=TEST_OWNER)
     notice_id = queued["row"]["id"]
 
     assert (await board.mark_delivered(notice_id, now + 1))["rows"] == 1
@@ -543,9 +543,9 @@ async def test_pending_notices_carry_the_conversation_to_reach(
     now = a_notice_time
     design_id = _id("d")
     await board.create_design_session(
-        design_id, "a design", now, now, surface="telegram", mind_id=a_mind)
-    await board.queue_notice(design_id, "submitted", "tests", now + 2)
-    await board.queue_notice(design_id, "submitted", "requirements", now + 1)
+        design_id, "a design", now, now, surface="telegram", mind_id=a_mind, owner=TEST_OWNER)
+    await board.queue_notice(design_id, "submitted", "tests", now + 2, owner=TEST_OWNER)
+    await board.queue_notice(design_id, "submitted", "requirements", now + 1, owner=TEST_OWNER)
 
     pending = await board.pending_notices(design_id)
     assert [row["page"] for row in pending] == ["requirements", "tests"]

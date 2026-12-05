@@ -51,6 +51,11 @@ class StubGateway:
 
 
 
+from . import design_person
+
+_design_sessions_are = design_person.fixture("daniel")
+
+
 @pytest.fixture(autouse=True)
 def _conversations():
     """The conversations these tests point a design session at.
@@ -399,15 +404,20 @@ async def test_a_second_users_design_session_names_them_not_daniel(store, gatewa
                            harness="claude", registered_at=1.0, last_seen=1.0,
                            owner="sloan")
     _Registry([{"id": "arnold-id", "name": "arnold-t", "owner": "sloan"}]).install(monkeypatch)
-    record = await store.create_design_session(
-        "Sloan's design", conversation_id="conv-2", mind_id="arnold-id")
-    published = await store.publish_page(
-        record["id"], "requirements", {"r1": {"order": 1, "text": "A thing"}},
-        revision=record["revision"])
-    await store.submit_page(
-        published["id"], "requirements",
-        items={"r1": {"feedback": "Why this?"}}, revision=published["revision"],
-        submitted_by="sloan")
+    await core.create_session(
+        id="conv-sloan", conversation_id="conv-sloan", surface="console",
+        surface_id="tile", model="a-model", created_at=1.0, last_active=1.0,
+        mind_id="arnold-id")
+    with store.acting_as("sloan"):
+        record = await store.create_design_session(
+            "Sloan's design", conversation_id="conv-sloan", mind_id="arnold-id")
+        published = await store.publish_page(
+            record["id"], "requirements", {"r1": {"order": 1, "text": "A thing"}},
+            revision=record["revision"])
+        await store.submit_page(
+            published["id"], "requirements",
+            items={"r1": {"feedback": "Why this?"}}, revision=published["revision"],
+            submitted_by="sloan")
     notice_id = (await store.pending_notices(record["id"]))[0]["id"]
 
     await design_delivery.deliver_notice(notice_id, "sloan", "key-of-sloan")

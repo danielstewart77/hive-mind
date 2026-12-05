@@ -6,9 +6,9 @@
         <div class="page-header-copy"><p class="page-eyebrow">Hive roster</p><h1 class="page-title">Minds</h1><p class="page-description">Every mind registered with this Hive, whether it runs here or on another machine.</p></div>
         <div class="page-actions"><a class="button button-quiet" href="/edge-minds/new"><i data-lucide="orbit"></i>Add Edge Mind</a><a class="button button-primary" href="/minds/new"><i data-lucide="plus"></i>Add Mind</a></div>
     </header>
-    <div class="filter-bar"><label class="search-field"><i data-lucide="search"></i><input id="mind-search" type="search" placeholder="Search minds" aria-label="Search minds"></label></div>
+    <div class="filter-bar"><label class="search-field"><i data-lucide="search"></i><input id="mind-search" type="search" placeholder="Search minds" aria-label="Search minds"></label>{% if current_user and current_user.is_admin %}<label class="select-field"><span class="muted">Person</span> <select id="mind-owner" aria-label="Show the minds of one person"><option value="">Everyone</option></select></label>{% endif %}</div>
     <section class="surface">
-        <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Mind</th><th>Status</th><th>Model</th><th>Harness</th><th>Location</th><th>Last activity</th></tr></thead><tbody id="minds-table"><tr><td colspan="6" class="loading-state">Loading minds…</td></tr></tbody></table></div>
+        <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Mind</th><th>Owner</th><th>Status</th><th>Model</th><th>Harness</th><th>Location</th><th>Last activity</th></tr></thead><tbody id="minds-table"><tr><td colspan="7" class="loading-state">Loading minds…</td></tr></tbody></table></div>
     </section>
 </main>
 <script>
@@ -16,19 +16,47 @@ window.addEventListener("DOMContentLoaded", async function () {
     const h = window.HiveConsole;
     const tbody = document.getElementById("minds-table");
     let minds = [];
+    const picker = document.getElementById("mind-owner");
+    const NOBODY = "*nobody*";
+    // One person is one choice however their name is capitalised.
+    function ownerKey(mind) { return String(mind.owner || "").trim().toLowerCase(); }
+    function fillPicker() {
+        if (!picker) return;
+        const named = {};
+        let nobody = false;
+        minds.forEach(function (mind) {
+            const key = ownerKey(mind);
+            if (key) { if (!(key in named)) named[key] = String(mind.owner).trim(); } else { nobody = true; }
+        });
+        picker.innerHTML = '<option value="">Everyone</option>'
+            + Object.keys(named).sort().map(function (key) { return '<option value="' + h.escapeHtml(key) + '">' + h.escapeHtml(named[key]) + '</option>'; }).join("")
+            + (nobody ? '<option value="' + NOBODY + '">No owner</option>' : '');
+        picker.value = "";
+    }
     function render() {
         const query = document.getElementById("mind-search").value.trim().toLowerCase();
-        const rows = minds.filter(function (mind) { return !query || JSON.stringify(mind).toLowerCase().includes(query); });
+        const chosen = picker ? picker.value : "";
+        const rows = minds.filter(function (mind) {
+            if (chosen && (chosen === NOBODY ? ownerKey(mind) !== "" : ownerKey(mind) !== chosen)) return false;
+            return !query || JSON.stringify(mind).toLowerCase().includes(query);
+        });
         tbody.innerHTML = rows.length ? rows.map(function (mind) {
             const cfg = mind.local_config && mind.local_config.config || {};
             const remote = !mind.local_config || cfg.remote;
             const href = '/minds/' + encodeURIComponent(mind.id || mind.name);
-            return '<tr data-row-href="' + h.escapeHtml(href) + '"><td><div class="entity-cell">' + h.mindAvatar(mind) + '<span class="entity-copy"><a href="/minds/' + encodeURIComponent(mind.id || mind.name) + '">' + h.escapeHtml(mind.name) + '</a></span></div></td><td>' + h.statusPill(mind.activity_status === "active", "Active session", "Registered") + '</td><td>' + h.escapeHtml(mind.model || cfg.default_model || "Unknown") + '</td><td>' + h.escapeHtml(mind.harness || cfg.harness || "Unknown") + '</td><td>' + (remote ? "Remote" : "Hive host") + '</td><td class="muted">' + h.escapeHtml(h.formatTime(mind.last_activity)) + '</td></tr>';
-        }).join("") : '<tr><td colspan="6"><div class="empty-state"><h3>No matching minds</h3><p>Try a different search or create a new mind.</p></div></td></tr>';
+            return '<tr data-row-href="' + h.escapeHtml(href) + '"><td><div class="entity-cell">' + h.mindAvatar(mind) + '<span class="entity-copy"><a href="/minds/' + encodeURIComponent(mind.id || mind.name) + '">' + h.escapeHtml(mind.name) + '</a></span></div></td><td>' + h.escapeHtml(mind.owner || "None") + '</td><td>' + h.statusPill(mind.activity_status === "active", "Active session", "Registered") + '</td><td>' + h.escapeHtml(mind.model || cfg.default_model || "Unknown") + '</td><td>' + h.escapeHtml(mind.harness || cfg.harness || "Unknown") + '</td><td>' + (remote ? "Remote" : "Hive host") + '</td><td class="muted">' + h.escapeHtml(h.formatTime(mind.last_activity)) + '</td></tr>';
+        }).join("") : '<tr><td colspan="7"><div class="empty-state"><h3>No matching minds</h3><p>Try a different search or create a new mind.</p></div></td></tr>';
     }
-    try { minds = (await h.requestJson("/api/settings/minds")).minds || []; render(); }
-    catch (error) { tbody.innerHTML = '<tr><td colspan="6"><div class="error-state">' + h.escapeHtml(error.message) + '</div></td></tr>'; }
+    try { minds = (await h.requestJson("/api/settings/minds")).minds || []; fillPicker(); render(); }
+    catch (error) { tbody.innerHTML = '<tr><td colspan="7"><div class="error-state">' + h.escapeHtml(error.message) + '</div></td></tr>'; }
     document.getElementById("mind-search").addEventListener("input", render);
+    if (picker) picker.addEventListener("change", render);
+    // Coming back from a mind's own page the browser may restore the picker
+    // without running this script again: the page always opens on everyone,
+    // so the picker and the list are put back together.
+    window.addEventListener("pageshow", function (event) {
+        if (event.persisted && picker) { picker.value = ""; render(); }
+    });
 });
 </script>
 {% endblock %}

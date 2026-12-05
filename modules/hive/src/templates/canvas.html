@@ -253,7 +253,10 @@
   'use strict';
 
   // ── Identity ──────────────────────────────────────────────────────────────
-  const CAN_DRAW = {{ "true" if current_user else "false" }};
+  // An administrator opening another person's canvas looks at it and cannot
+  // draw on it.
+  const VIEWING = {{ (canvas_person or "")|tojson }};
+  const CAN_DRAW = {{ "true" if current_user else "false" }} && !VIEWING;
   const MY_COLOR = CAN_DRAW ? '#c9a84c' : '#2dd4bf';
 
   // ── DOM refs ──────────────────────────────────────────────────────────────
@@ -270,6 +273,7 @@
 
   // ── State ─────────────────────────────────────────────────────────────────
   let tool       = 'pen';
+  let canvasRefused = false;
   let ws         = null;
   let wsReady    = false;
   let elementMap = new Map(); // id → { svgEl, data }
@@ -485,7 +489,8 @@
   // ── WebSocket ─────────────────────────────────────────────────────────────
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/ws/canvas`);
+    ws = new WebSocket(`${proto}//${location.host}/ws/canvas`
+      + (VIEWING ? `?person=${encodeURIComponent(VIEWING)}` : ''));
 
     ws.onopen = () => {
       wsReady = true;
@@ -497,7 +502,7 @@
       wsReady = false;
       connDot.className = 'draw-conn-dot';
       connDot.title = 'disconnected';
-      setTimeout(connectWs, 3000);
+      if (!canvasRefused) setTimeout(connectWs, 3000);
     };
 
     ws.onerror = () => ws.close();
@@ -514,6 +519,13 @@
   // ── Apply server messages ─────────────────────────────────────────────────
   function handleServerMsg(msg) {
     switch (msg.type) {
+      case 'error':
+        // Said where the person will see it; never shown as an empty canvas.
+        connDot.className = 'draw-conn-dot';
+        connDot.title = msg.detail || 'the canvas could not be opened';
+        canvasRefused = true;
+        alert(msg.detail || 'The canvas could not be opened.');
+        break;
       case 'state':
         elGroup.innerHTML = '';
         elementMap.clear();

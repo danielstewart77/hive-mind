@@ -459,19 +459,61 @@ def _environment(service: dict) -> list[tuple[str, str, bool]]:
     return out
 
 
-def _line_of(text: str, needle: str) -> int | None:
-    for number, line in enumerate(text.splitlines(), 1):
-        if needle and needle in line:
-            return number
+def _line_of(text: str, needle: str, service: str | None = None,
+             key: str | None = None) -> int | None:
+    """The line of the first one holding `needle`, or with `key` the first
+    `key:` line, looked for inside the service's own lines when `service` is
+    given, so a second mind in a file is not given the first one's line."""
+    lines = text.splitlines()
+    first, last = 0, len(lines)
+    if service is not None:
+        try:
+            first, last = _service_range(
+                [l + "\n" for l in lines], service)
+        except Stop:
+            return None     # not laid out as one key per line: no line is better than the wrong one
+    for number in range(first, last):
+        line = lines[number]
+        if key is not None:
+            if re.match(rf"\s*{re.escape(key)}\s*:", line):
+                return number + 1
+        elif needle and needle in line:
+            return number + 1
     return None
+
+
+def _image_line(text: str, entry: str, service: str) -> int | None:
+    """The line of the mind's own `build` (or `image`) key, which is what an image
+    finding is about; `entry` is that word, or the git address the build names."""
+    for key in ((entry,) if entry in ("build", "image") else ("build",)):
+        found = _line_of(text, "", service, key)
+        if found:
+            return found
+    return _line_of(text, entry, service)
+
+
+def _yaml_words(exc: yaml.YAMLError) -> str:
+    """One plain line for a parser's complaint: where, and what it found."""
+    mark = getattr(exc, "problem_mark", None)
+    problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+    where = f"line {mark.line + 1}: " if mark is not None else ""
+    if "\\t" in problem or "\t" in problem:
+        return f"{where}a tab is used where YAML needs spaces; replace it with spaces"
+    if "single document" in problem or "single document" in str(exc):
+        return ("it holds more than one document (a line of three dashes in the middle); "
+                "Compose reads one, so join them or split the file")
+    return f"{where}{problem}"
 
 
 def _mind_services(path: Path, known: set[str] = frozenset()) -> list[tuple[str, dict, str]]:
     try:
         raw = path.read_text()
-        doc = yaml.safe_load(raw) or {}
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise Stop(f"cannot read {path}: {exc}") from exc
+    try:
+        doc = yaml.safe_load(raw) or {}
+    except yaml.YAMLError as exc:
+        raise Stop(f"cannot read {path}: {_yaml_words(exc)}") from exc
     if not isinstance(doc, dict):
         raise Stop(f"{path} is not a compose file")
     services = doc.get("services") or {}
@@ -785,7 +827,9 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                         if reason not in found["reasons"]:
                             found["reasons"].append(reason)
                         return
-                into.append({"mind": name, "file": str(path), "line": _line_of(raw, entry),
+                into.append({"mind": name, "file": str(path),
+                             "line": _image_line(raw, entry, key) if kind == "image"
+                             else _line_of(raw, entry, key),
                              "entry": entry, "kind": kind, "reasons": [reason]})
 
             volumes = _volumes(service)
@@ -820,8 +864,8 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                 else:
                     add(findings, "image", "build" if service.get("build") else "image",
                         f"{unknown or _how_built(service)}; this check cannot tell whether that image "
-                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}, an image built "
-                        f"before the build dropped it still does, and nothing hides it: lay an empty "
+                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}; {_what_is_known(service, bool(unknown))}, "
+                        f"and nothing hides it: lay an empty "
                         f"mount there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
             # The administrator credential is no mind's, the operator role or not.
             for var, text, has_value in _environment(service):
@@ -965,6 +1009,16 @@ def _how_built(service: dict) -> str:
     return "its container file names a ready-made image and no build"
 
 
+def _what_is_known(service: dict, unresolved: bool = False) -> str:
+    """The one thing this check can say of an image it cannot read, by how it is made."""
+    if unresolved:
+        return "whether it does depends on where that context points"
+    if service.get("build"):
+        return ("the ignore file of a folder build leaves `modules/` out, so it holds one only "
+                "if that file has been changed or the image was built another way")
+    return "whether it does depends on how that image was built, which this check cannot see"
+
+
 def _image_copy_hidden(service: dict) -> bool:
     """Whether something laid over the image's copy of the tools' source hides it:
     a tmpfs or a file on it or above it, or any mount at a folder above it."""
@@ -993,10 +1047,18 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
     known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
              if minds_dir.is_dir() else set())
     changes: list[dict] = []
+    pending: list[tuple[Path, str]] = []    # written only once every file has read back
+    stops: list[str] = []                   # a file that cannot be edited: told after every file is read
     for path in compose_files:
-        raw = path.read_text()
+        try:
+            with open(path, encoding="utf-8", newline="") as handle:
+                raw = handle.read()
+            found_services = _mind_services(path, known)
+        except (OSError, UnicodeDecodeError, Stop) as exc:
+            stops.append(str(exc) if isinstance(exc, Stop) else f"cannot read {path}: {exc}")
+            continue
         added: dict[str, list[str]] = {}
-        for key, service, _ in _mind_services(path, known):
+        for key, service, _ in found_services:
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
                                        if os.path.normpath(s_) == "/dev/null" and t]
             # No image can be read here, so every mind with nothing over the image's
@@ -1013,8 +1075,9 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                 for tools in secrets.tools:
                     if _within(where, tools):
                         changes.append({"mind": key, "file": str(path), "entry": text,
-                                        "problem": "mounts the tools' source itself or a folder in it: "
-                                                   "remove this mount"})
+                                        "problem": "mounts the tools' source itself or a folder in it, so "
+                                                   "this mind can still see the tools' source until "
+                                                   "this mount is removed: remove this mount"})
                     elif _within(tools, where):
                         seen = os.path.normpath(os.path.join(
                             target, os.path.relpath(tools, where)))
@@ -1024,22 +1087,137 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                         entry = f"{seen}:{MASK}"
                         if entry not in added.setdefault(key, []):
                             added[key].append(entry)
-        if added and write:
-            path.write_text(_add_tmpfs(raw, added))
+        if added:
+            # Dry run or not, the edit is made and read back, so a file this step
+            # cannot edit is reported before anyone runs it with `write`.
+            if "\r" in raw.replace("\r\n", ""):
+                stops.append(f"{path}: it has a line ending of a lone carriage return, which this step "
+                             "does not edit; save the file with plain or Windows line endings, or add "
+                             "the empty mounts by hand: "
+                             + "; ".join(f"{k}: {', '.join(v)}" for k, v in added.items()))
+                continue
+            bom = "\ufeff" if raw.startswith("\ufeff") else ""
+            body = raw[len(bom):]
+            try:
+                text = _add_tmpfs(body, added)
+                _read_back(path, body, text, added)
+            except Stop as exc:
+                stops.append(str(exc) if str(exc).startswith(str(path)) else f"{path}: {exc}")
+                continue
+            pending.append((path, bom + text))
         for key, entries in added.items():
-            changes.append({"mind": key, "file": str(path), "add": entries, "written": write})
+            changes.append({"mind": key, "file": str(path), "add": entries, "written": False})
+    if stops:
+        # Whatever stops the run, every problem found in every file is still told.
+        raise StopWithReport(
+            "; ".join(stops) + ("; nothing was written to any file" if write
+                                else "; nothing was written (a dry run), and a run with the write "
+                                     "option would stop here too"),
+            {"changes": changes})
+    if write:
+        done: list[str] = []
+        for path, text in pending:
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(text)
+            except OSError as exc:
+                for c in changes:
+                    c["written"] = "add" in c and c["file"] in done
+                raise StopWithReport(f"cannot write {path}: {exc}; written before it: "
+                                     f"{', '.join(done) or 'nothing'}", {"changes": changes}) from exc
+            done.append(str(path))
+        for c in changes:
+            c["written"] = "add" in c
     return {"ok": not any("problem" in c for c in changes), "changes": changes}
+
+
+class StopWithReport(Stop):
+    """A stop that still carries what the run found, so a person reads every problem."""
+
+    def __init__(self, message: str, report: dict) -> None:
+        super().__init__(message)
+        self.report = report
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Reads YAML like the safe loader but refuses a mapping that has a key twice,
+    which Compose refuses and the plain loader quietly lets the last one win."""
+
+
+def _construct_without_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode,
+                                  deep: bool = False) -> dict:
+    seen: set = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        key = loader.construct_object(key_node, deep=True)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"the key {key!r} is there twice", key_node.start_mark)
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+
+_StrictLoader.construct_mapping = _construct_without_duplicates
+
+
+def _read_back(path: Path, before: str, after: str, added: dict[str, list[str]]) -> None:
+    """Read the text about to be written as Compose would and stop, writing
+    nothing, unless it parses, has no key twice, still has everything it had, and
+    gives each mind a `tmpfs` list holding what was to be added."""
+    def fail(why: str) -> Stop:
+        return Stop(f"{path}: the change would leave a file that is not right ({why}); "
+                    f"nothing was written, add the empty mounts by hand: "
+                    + "; ".join(f"{k}: {', '.join(v)}" for k, v in added.items()))
+    try:
+        old = yaml.safe_load(before) or {}
+        new = yaml.load(after, Loader=_StrictLoader) or {}
+    except yaml.YAMLError as exc:
+        raise fail(f"it does not read: {_yaml_words(exc)}") from exc
+    if not isinstance(new, dict) or not isinstance(new.get("services"), dict):
+        raise fail("it has no services section")
+    if {k: v for k, v in new.items() if k != "services"} != {
+            k: v for k, v in old.items() if k != "services"}:
+        raise fail("something outside the services changed")
+    for name, was in (old.get("services") or {}).items():
+        now = new["services"].get(name)
+        if name not in added:
+            if now != was:
+                raise fail(f"{name} changed and was not to")
+            continue
+        if not isinstance(now, dict):
+            raise fail(f"{name} is gone")
+        rest = lambda d: {k: v for k, v in d.items() if k != "tmpfs"}
+        if rest(now) != rest(was):
+            raise fail(f"{name} changed beyond its tmpfs list")
+        had = was.get("tmpfs") or []
+        if now.get("tmpfs") != [*had, *added[name]]:
+            raise fail(f"{name} does not hold the tmpfs list that was meant")
+    if set(new["services"]) != set((old.get("services") or {})):
+        raise fail("the set of services changed")
 
 
 def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
     """The file with each entry added to its service's `tmpfs` list, or a new
     `tmpfs` list put after its `volumes` list. Every other line is untouched."""
-    lines = raw.splitlines(keepends=True)
+    lines = re.findall(r"[^\n]*\n|[^\n]+", raw)
+
+    def eol(at: int) -> str:
+        """The line ending of the line at `at`, else of the nearest line above that has one."""
+        for i in range(min(at, len(lines) - 1), -1, -1):
+            if lines[i].endswith("\r\n"):
+                return "\r\n"
+            if lines[i].endswith("\n"):
+                return "\n"
+        return "\r\n" if "\r\n" in raw else "\n"
+
+    def close(at: int) -> str:
+        """Give the line at `at` an ending if it has none (the file's last line); return the ending to use below it."""
+        if not lines[at].endswith("\n"):
+            lines[at] += eol(at - 1)
+        return eol(at)
     for service, entries in added.items():
-        s_at = next((i for i, l in enumerate(lines)
-                     if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
-        if s_at is None:
-            raise Stop(f"cannot find the service {service} to edit")
+        s_at = _service_line(lines, service)
         s_indent = len(lines[s_at]) - len(lines[s_at].lstrip())
         end = len(lines)
         for i in range(s_at + 1, len(lines)):
@@ -1047,10 +1225,16 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
                     and len(lines[i]) - len(lines[i].lstrip()) <= s_indent:
                 end = i
                 break
+        # The service's own keys sit at the indent of its first line; a `tmpfs:` or
+        # `volumes:` deeper down belongs to a volume entry or another block.
+        own = next((len(l) - len(l.lstrip()) for l in lines[s_at + 1:end]
+                    if l.strip() and not l.lstrip().startswith("#")), s_indent + 2)
+
         def find(key: str) -> tuple[int, int, str] | None:
             for i in range(s_at + 1, end):
-                if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")):
-                    k_indent = len(lines[i]) - len(lines[i].lstrip())
+                if re.fullmatch(rf"\s*{key}:\s*(#.*)?", lines[i].rstrip("\r\n")) \
+                        and len(lines[i]) - len(lines[i].lstrip()) == own:
+                    k_indent = own
                     stop, item = i + 1, " " * (k_indent + 2)
                     for j in range(i + 1, end):
                         if not lines[j].strip():
@@ -1070,14 +1254,30 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
         block = find("tmpfs")
         if block:
             _, stop, item = block
-            lines[stop:stop] = [f"{item}- {e}\n" for e in entries]
+            nl = close(stop - 1) if stop else eol(stop)
+            lines[stop:stop] = [f"{item}- {e}{nl}" for e in entries]
             continue
+        # A `tmpfs:` written in any form this editor does not read (`tmpfs: []`, a
+        # single string) would be a second key: say so rather than write a broken file.
+        if any(re.match(r"\s*tmpfs\s*:\s*\S", lines[i]) and
+               len(lines[i]) - len(lines[i].lstrip()) == own for i in range(s_at + 1, end)):
+            raise Stop(f"{service} has a tmpfs written in a form this step does not edit; "
+                       f"add `{entries[0]}` to it by hand")
         vols = find("volumes")
         if vols is None:
-            raise Stop(f"{service} has no volumes list to put the tmpfs list after")
+            # Neither list: a new `tmpfs` list after the service's last line.
+            last = max((i for i in range(s_at + 1, end) if lines[i].strip()), default=s_at)
+            nl = close(last)
+            key_indent = next((l[: len(l) - len(l.lstrip())] for l in lines[s_at + 1:end]
+                               if l.strip() and not l.lstrip().startswith("#")),
+                              " " * (s_indent + 2))
+            lines[last + 1:last + 1] = [f"{key_indent}tmpfs:{nl}"] + [
+                f"{key_indent}  - {e}{nl}" for e in entries]
+            continue
         v_at, stop, item = vols
         k_indent = " " * (len(lines[v_at]) - len(lines[v_at].lstrip()))
-        lines[stop:stop] = [f"{k_indent}tmpfs:\n"] + [f"{item}- {e}\n" for e in entries]
+        nl = close(stop - 1) if stop else eol(stop)
+        lines[stop:stop] = [f"{k_indent}tmpfs:{nl}"] + [f"{item}- {e}{nl}" for e in entries]
     return "".join(lines)
 
 
@@ -1153,11 +1353,30 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
     return {"ok": not any(c.get("problem") for c in changes), "changes": changes}
 
 
+def _service_line(lines: list[str], service: str) -> int:
+    """The line of the service's own key: of the lines in the top-level
+    `services` block that name it (a volume or network of the same name is not
+    one), the one that sits shallowest, since a `depends_on` or `links` entry naming the same
+    mind sits deeper than the service does."""
+    top = next((i for i, l in enumerate(lines)
+                if re.fullmatch(r"""["']?services["']?:\s*(&\S+\s*)?(#.*)?""", l.rstrip("\r\n"))), None)
+    if top is None:
+        raise Stop("cannot find a `services:` line on its own to edit (the services are written "
+                   "another way, such as in braces); add the empty mounts by hand")
+    stop = next((i for i in range(top + 1, len(lines))
+                 if lines[i].strip() and not lines[i].lstrip().startswith("#")
+                 and not lines[i][0].isspace() and not lines[i].startswith("- ")),
+                len(lines))
+    found = [(len(l) - len(l.lstrip()), i) for i, l in enumerate(lines)
+             if top < i < stop and re.fullmatch(rf"""\s+["']?{re.escape(service)}["']?:\s*(#.*)?""", l.rstrip("\r\n"))]
+    if not found:
+        raise Stop(f"cannot find the service {service} to edit: its line is not `{service}:` "
+                   f"alone under a top-level `services:`; add its empty mount by hand")
+    return min(found)[1]
+
+
 def _service_range(lines: list[str], service: str) -> tuple[int, int]:
-    start = next((i for i, l in enumerate(lines)
-                  if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
-    if start is None:
-        raise Stop(f"cannot find the service {service} to edit")
+    start = _service_line(lines, service)
     indent = len(lines[start]) - len(lines[start].lstrip())
     end = len(lines)
     for i in range(start + 1, len(lines)):
@@ -1425,7 +1644,8 @@ def main(argv: list[str] | None = None) -> int:
             report = hide_tools(root, files, Path(args.env_file) if args.env_file else None,
                                 [tuple(m.split("=", 1)) for m in args.map], args.write)
         except Stop as exc:
-            print(json.dumps({"error": str(exc), "kind": "Stop"}))
+            print(json.dumps({"error": str(exc), "kind": "Stop",
+                              **getattr(exc, "report", {})}, indent=2))
             return 2
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1

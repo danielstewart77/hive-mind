@@ -1060,7 +1060,7 @@ def test_the_check_names_every_mind_whose_image_may_hold_the_tools_source_and_no
     _built_from(frags["ready"], None)
     _built_from(frags["folder"], str(root))
     _built_from(frags["short"], FROM_GITHUB, tmpfs=[f"{IMAGE_COPY}:size=1k,mode=0"])
-    _built_from(frags["longtmpfs"], FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    _built_from(frags["longtmpfs"], FROM_GITHUB, volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
     _built_from(frags["volumetmpfs"], str(root), volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
 
     code, report = _check(root, "--operators", "id-gh", capsys=capsys)   # the role changes nothing here
@@ -1072,6 +1072,11 @@ def test_the_check_names_every_mind_whose_image_may_hold_the_tools_source_and_no
     for mind in ("ready", "folder"):
         assert "cannot tell" in image[mind] and IMAGE_COPY in image[mind]
     assert "no build" in image["ready"]
+    # Each says only what the check knows of its kind: a folder build's ignore file
+    # leaves the tools out; a ready-made image is unknown; neither claims an old image holds it.
+    assert "leaves `modules/` out" in image["folder"]
+    assert "leaves `modules/` out" not in image["ready"] and "cannot see" in image["ready"]
+    assert not any("still does" in text for text in image.values())
 
 
 def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_it_is_built_and_says_which(
@@ -1081,7 +1086,7 @@ def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_
     _built_from(_fragment(root, "bea", _own(root, "bea"), image_hidden=False), None)
     _built_from(_fragment(root, "cy", _own(root, "cy"), image_hidden=False), str(root))
     dee = _fragment(root, "dee", _own(root, "dee"), image_hidden=False)
-    _built_from(dee, FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    _built_from(dee, FROM_GITHUB, volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
     before = dee.read_text()
 
     mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
@@ -1096,3 +1101,245 @@ def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_
     assert dee.read_text() == before
     code, report = _check(root, "--operators", "nobody", capsys=capsys)
     assert code == 0, report
+
+
+def test_the_check_gives_each_image_finding_the_line_of_that_minds_own_build_not_the_files_first(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    doc = {"services": {}}
+    for name in ("ada", "bea"):
+        doc["services"][name] = {
+            "build": {"context": str(root)},
+            "environment": [f"MIND_NAME={name}", f"MIND_ID=id-{name}", "MIND_KEY_FILE=/run/mind-key/key"],
+            "volumes": _own(root, name)}
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    lines = path.read_text().splitlines()
+
+    code, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
+
+    found = {f["mind"]: f["line"] for f in report["findings"] if f["kind"] == "image"}
+    assert set(found) == {"ada", "bea"}
+    assert found["ada"] < found["bea"]
+    for name, number in found.items():
+        assert lines[number - 1].strip() == "build:"
+        assert any(l.strip() == f"{name}:" for l in lines[:number - 1])
+        assert [l.strip() for l in lines[:number - 1] if l.strip() in ("ada:", "bea:")][-1] == f"{name}:"
+
+
+def test_hide_tools_gives_a_mind_with_neither_a_volumes_nor_a_tmpfs_list_the_empty_mount_and_the_file_still_reads(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    bare = root / "minds" / "ada" / "container" / "compose.yaml"
+    bare.write_text("services:\n  ada:\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    other = _fragment(root, "bea", _own(root, "bea"), image_hidden=False)
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    mask = f"{IMAGE_COPY}:size=1k,mode=0"
+    assert code == 0 and "error" not in out
+    assert {c["mind"]: c["add"] for c in out["changes"]} == {"ada": [mask], "bea": [mask]}
+    doc = yaml.safe_load(bare.read_text())
+    assert doc["services"]["ada"]["tmpfs"] == [mask]
+    assert doc["services"]["ada"]["environment"] == ["MIND_NAME=ada", "MIND_ID=id-ada"]
+    assert mask in yaml.safe_load(other.read_text())["services"]["bea"]["tmpfs"]
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    assert json.loads(capsys.readouterr().out)["changes"] == []
+
+
+def test_hide_tools_puts_the_empty_mount_in_the_minds_own_service_not_in_another_that_lists_it_under_depends_on(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    env = lambda n: [f"MIND_NAME={n}", f"MIND_ID=id-{n}"]
+    path.write_text(yaml.safe_dump({"services": {
+        "ada": {"environment": env("ada"), "volumes": _own(root, "ada"),
+                "tmpfs": [f"{IMAGE_COPY}:size=1k,mode=0"],
+                "depends_on": {"bea": {"condition": "service_started"}}},
+        "bea": {"environment": env("bea"), "volumes": _own(root, "bea")}}}, sort_keys=False))
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(path), "--write"])
+    capsys.readouterr()
+
+    doc = yaml.safe_load(path.read_text())
+    assert code == 0
+    assert doc["services"]["bea"]["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert doc["services"]["ada"]["depends_on"] == {"bea": {"condition": "service_started"}}
+    _, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
+    assert not [f for f in report["findings"] if f["kind"] == "image"]
+
+
+def _bare_ada(root: Path, extra: str = "", before: str = "") -> Path:
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text(before + "services:\n  ada:\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n" + extra)
+    return path
+
+
+def test_hide_tools_gives_a_mind_with_a_long_form_tmpfs_volume_a_service_level_tmpfs_list_and_a_file_that_reads(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    volumes:\n      - type: tmpfs\n        target: /run\n"
+                           "        tmpfs:\n          size: 100\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    ada = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert code == 0
+    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert ada["volumes"] == [{"type": "tmpfs", "target": "/run", "tmpfs": {"size": 100}}]
+
+
+def test_hide_tools_puts_the_empty_mount_in_the_minds_service_not_in_a_top_level_volume_named_like_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, before="volumes:\n  ada:\nnetworks:\n  ada:\n    driver: bridge\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    doc = yaml.safe_load(path.read_text())
+    assert code == 0
+    assert doc["services"]["ada"]["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert doc["volumes"] == {"ada": None} and doc["networks"] == {"ada": {"driver": "bridge"}}
+
+
+def test_hide_tools_stops_and_leaves_the_file_unchanged_for_a_tmpfs_written_as_an_empty_list_or_a_string(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    for written in ("[]", "/run"):
+        path = _bare_ada(root, f"    tmpfs: {written}\n")
+        before = path.read_text()
+
+        code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+        out = json.loads(capsys.readouterr().out)
+
+        assert code == 2 and out["kind"] == "Stop"
+        assert "ada has a tmpfs written in a form this step does not edit" in out["error"]
+        assert path.read_text() == before
+
+
+def test_hide_tools_writes_nothing_and_says_so_when_the_result_would_drop_a_tmpfs_the_mind_inherits(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("x-base: &base\n  tmpfs:\n    - /run\n"
+                    "services:\n  ada:\n    <<: *base\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop"
+    assert "nothing was written" in out["error"] and f"{IMAGE_COPY}:size=1k,mode=0" in out["error"]
+    assert path.read_text() == before
+
+
+def test_hide_tools_writes_a_mind_that_inherits_through_a_merge_key_and_keeps_what_it_inherits(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("x-base: &base\n  restart: always\n"
+                    "services:\n  ada:\n    <<: *base\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    ada = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert code == 0 and ada["restart"] == "always"
+    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+
+
+def test_hide_tools_keeps_a_files_windows_line_endings_and_adds_to_a_file_with_no_final_newline(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    tmpfs:\n      - /run")
+    path.write_bytes(path.read_text().replace("\n", "\r\n").encode())
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    data = path.read_bytes()
+    assert code == 0 and b"\n" not in data.replace(b"\r\n", b"")
+    assert yaml.safe_load(data)["services"]["ada"]["tmpfs"] == ["/run", f"{IMAGE_COPY}:size=1k,mode=0"]
+
+
+def test_hide_tools_writes_no_file_at_all_when_a_later_file_cannot_be_edited(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    good = _bare_ada(root)
+    bad = root / "minds" / "bea" / "container" / "compose.yaml"
+    bad.write_text("services:\n  bea: {environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
+    before = good.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(good),
+                             "--compose", str(bad), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop" and str(bad) in out["error"]
+    assert "add its empty mount by hand" in out["error"]
+    assert good.read_text() == before
+
+
+def test_hide_tools_without_write_stops_on_a_file_it_could_not_edit_so_a_dry_run_does_not_promise_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("bea",))
+    bad = root / "minds" / "bea" / "container" / "compose.yaml"
+    bad.write_text("services:\n  bea: {environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(bad)])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and "cannot find the service bea to edit" in out["error"]
+
+
+def test_hide_tools_refuses_a_file_that_would_hold_a_key_twice_and_writes_nothing(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    tmpfs: # masks\n      - /run\n    tmpfs:\n      - /tmp\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop"
+    assert path.read_text() == before
+
+
+def test_hide_tools_stops_in_a_sentence_naming_the_file_for_a_service_it_cannot_find_by_its_own_line(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root).parent / "compose.yaml"
+    path.write_text("services:\n  ada: &m\n    image: x\n    environment:\n"
+                    "      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and str(path) in out["error"] and "by hand" in out["error"]
+    assert path.read_text() == before
+
+
+def test_a_run_stopped_by_one_file_still_reports_the_mind_that_mounts_the_tools_source_in_another(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    tools = _with_tools(root)
+    exposed = _fragment(root, "ada", [f"{tools}:/tools:rw", *_own(root, "ada")])
+    broken = root / "minds" / "bea" / "container" / "compose.yaml"
+    broken.write_bytes(b"services:\n  bea:\n    environment: [MIND_NAME=bea]\n\xff\xfe\n")
+    before = exposed.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(exposed),
+                             "--compose", str(broken), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop" and str(broken) in out["error"]
+    problems = [c for c in out["changes"] if "problem" in c]
+    assert [(c["mind"], c["file"]) for c in problems] == [("ada", str(exposed))]
+    assert "can still see the tools' source until this mount is removed" in problems[0]["problem"]
+    assert exposed.read_text() == before
+
