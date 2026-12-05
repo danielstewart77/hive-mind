@@ -48,6 +48,21 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     # a mind on its own machine has it as the project folder it was installed in
     # (HIVE_PROJECT_DIR), whose .env holds its settings. A container is told apart
     # by /.dockerenv, which exists in every Docker container and nowhere else.
+    # A session started by hand, outside the service, is handed none of the mind's
+    # settings, and inside a container the image's folder is not the mind's. The
+    # install can name the mind's folder in a one-line file beside this program
+    # (mind-root): not a line in a settings file, which the gateway reads as a
+    # path that must exist. What the service handed always wins; a named folder
+    # that is not there is a failed save, told to the mind, never a quiet other folder.
+    if [ -z "${MIND_ROOT:-}" ] && [ -f "$HOOK_DIR/mind-root" ]; then
+        _NAMED_ROOT="$(head -n 1 "$HOOK_DIR/mind-root" 2>/dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [ -n "$_NAMED_ROOT" ] && [ -d "$_NAMED_ROOT" ]; then
+            MIND_ROOT="$_NAMED_ROOT"
+        else
+            _BAD_ROOT=1
+            MIND_ROOT="$HOOK_DIR"   # only so the failure below has a place to be logged, beside this program
+        fi
+    fi
     if [ -z "${MIND_ROOT:-}" ]; then
         _OWN_ROOT_VAR="$(printf '%s' "${MIND_NAME:-}" | tr '[:lower:]' '[:upper:]')_PROJECT_ROOT"
         _OWN_ROOT="${HIVE_PROJECT_DIR:-${!_OWN_ROOT_VAR:-}}"
@@ -128,6 +143,14 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     mkdir -p "$RUN_DIR"
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
+
+    if [ -n "${_BAD_ROOT:-}" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"mind-root-unusable"}')"
+        _note "the memory of the last turn" "the folder named in this mind's mind-root file is missing or empty, so nothing could be saved"
+        rm -rf "$RUN_DIR"
+        exit 0
+    fi
 
     # No turn log named, or one that is missing or cannot be opened by this
     # account, is a failed save: a line in the log and a note for the mind's
@@ -210,7 +233,36 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     [ -n "$LAST_ASSISTANT" ] && ASSISTANT_TEXT=$(printf '%s' "$LAST_ASSISTANT" | jq -r '
         [.message.content[]? | select(.type=="text") | .text] | join("\n")' 2>/dev/null)
 
+    # A codex turn log is another shape: response_item entries whose payload is
+    # a message. The first user message carries the soul and recalled memory
+    # the per-message program put in front of what was said; only what follows
+    # the dated line that program ends with is the turn.
     if [ -z "$USER_TEXT" ] && [ -z "$ASSISTANT_TEXT" ]; then
+        CODEX_TEXT() { jq -rs --arg role "$1" '
+            def txt: [.content[]? | select(.type=="input_text" or .type=="output_text" or .type=="text") | .text] | join("\n");
+            [.[] | select(.type=="response_item" and .payload.type=="message" and .payload.role==$role) | .payload
+             | txt | select(length>0)
+             | select($role!="user" or ((ltrimstr("\n") | test("^\\s*<(environment_context|user_instructions|permissions instructions|recommended_plugins)|^\\s*# AGENTS.md instructions")) | not))
+             | if $role=="user" and test("^\\s*<soul>") and contains("\n---\n\n[") then (split("\n---\n\n[") | last | sub("^[^\n]*\n"; ""))  else . end
+            ] | last // ""' "$TRANSCRIPT_PATH" 2>/dev/null; }
+        USER_TEXT=$(CODEX_TEXT user)
+        ASSISTANT_TEXT=$(CODEX_TEXT assistant)
+    fi
+
+    if [ -z "$USER_TEXT" ] && [ -z "$ASSISTANT_TEXT" ]; then
+        # Nothing worth saving is a log that was read and holds no words (a turn
+        # of tool calls only, or an empty file). A log that cannot be read as
+        # either harness's shape is a failed save, told to the mind.
+        KNOWN=$(jq -rs '[.[] | select((.type=="user" or .type=="assistant")
+                  or (.type=="response_item" and (.payload.type=="message" or .payload.type=="function_call" or .payload.type=="function_call_output" or .payload.type=="reasoning" or .payload.type=="custom_tool_call" or .payload.type=="custom_tool_call_output" or .payload.type=="local_shell_call")))] | length' \
+                "$TRANSCRIPT_PATH" 2>/dev/null)
+        if [ -s "$TRANSCRIPT_PATH" ] && { [ -z "$KNOWN" ] || [ "$KNOWN" = "0" ]; }; then
+            _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+                '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+            _note "the memory of the last turn" "the log of the turn could not be read, so nothing of it was saved"
+            rm -rf "$RUN_DIR"
+            exit 0
+        fi
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
             '{ts:$ts, session_id:$sid, status:"skip", reason:"no-content"}')"
         rm -rf "$RUN_DIR"

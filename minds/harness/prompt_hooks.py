@@ -91,6 +91,29 @@ def install_folder(folder: Path) -> list[str]:
     return changed
 
 
+#: The one-line file beside the after-turn program that names the mind's own folder,
+#: for a mind that is run by hand outside the service, or inside a container whose
+#: image holds another folder of the same name. It is the mind's, not tracked: the
+#: installer writes it only when told the folder, and the drift check does not
+#: compare it.
+MIND_ROOT_FILE = "mind-root"
+
+
+def write_mind_root(folder: Path, mind_root: Path, as_seen_inside: bool = False) -> bool:
+    """Name the mind's folder beside the after-turn program. True when it changed.
+    A folder that is not there is refused: a save told to use it would fail. A
+    path as the mind's container sees it cannot be checked from here, and the
+    after-turn program checks it at every save instead."""
+    if not as_seen_inside and not Path(mind_root).is_dir():
+        raise ValueError(f"{mind_root} is not a folder, so it was not written")
+    out = Path(folder) / MIND_ROOT_FILE
+    text = f"{mind_root}\n"
+    if out.is_file() and out.read_text() == text:
+        return False
+    hook_install.write_text_whole(out, text)
+    return True
+
+
 def folder_drift(folder: Path) -> list[str]:
     """The tracked files this hooks folder lacks or holds a different copy of.
     The folder was named, so a file missing from it is as old as one that differs."""
@@ -316,12 +339,16 @@ Settings each Claude mind needs (the operator edits them; this command does not)
 Without these, a mind keeps the older behaviour: every rule on every message."""
 
 
-def _folders(folders: list[Path], *, install: bool, check: bool) -> int:
+def _folders(folders: list[Path], *, install: bool, check: bool,
+             mind_root: Path | None = None, inside: bool = False) -> int:
     """Show or install the tracked files for named hooks folders. A dry run unless
     ``install``; with ``check`` the exit is 1 when any folder differs."""
     differs = 0
     for folder in folders:
         wrong = folder_drift(folder)
+        if mind_root is not None and install and not check:
+            if write_mind_root(folder, mind_root, inside):
+                print(f"{folder}: named {mind_root} as the mind's folder (file {MIND_ROOT_FILE})")
         if not wrong:
             print(f"{folder}: already the tracked copies")
             continue
@@ -353,6 +380,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="one hooks folder to show or install into, for a mind whose "
                          "hooks are not under a minds folder (an edge mind's "
                          "~/.claude/hooks or ~/.codex/hooks); may be given more than once")
+    ap.add_argument("--mind-root", type=Path,
+                    help="with one --hooks-dir: the folder of the mind itself, written beside "
+                         "the after-turn program for a mind run by hand outside the service "
+                         "or inside a container (it is not put in a settings file)")
+    ap.add_argument("--mind-root-inside-container", action="store_true",
+                    help="the --mind-root path is the one the mind's container sees; it is "
+                         "not looked for on this machine")
     ap.add_argument("--install", action="store_true",
                     help="really replace the copies that differ")
     ap.add_argument("--check", action="store_true",
@@ -361,7 +395,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.minds_dir and not args.hooks_dir:
         ap.error("give --minds-dir or at least one --hooks-dir")
     if args.hooks_dir and not args.minds_dir:
-        return _folders(args.hooks_dir, install=args.install, check=args.check)
+        if args.mind_root and len(args.hooks_dir) != 1:
+            ap.error("--mind-root names one mind's folder, so give one --hooks-dir with it")
+        try:
+            return _folders(args.hooks_dir, install=args.install, check=args.check,
+                            mind_root=args.mind_root,
+                            inside=args.mind_root_inside_container)
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            return 1
     changed = 0
     for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
         for kind in LOCATIONS:

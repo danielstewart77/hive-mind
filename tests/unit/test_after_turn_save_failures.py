@@ -113,13 +113,16 @@ def _notes(tmp_path):
     return sorted(p for p in folder.glob("conv1.*.json")) if folder.is_dir() else []
 
 
-def _run_shell(tmp_path, server, wait_for_note=True, **extra):
+def _run_shell(tmp_path, server, wait_for_note=True, transcript=None, hook_files=(), **extra):
     hooks = tmp_path / "hooks"
     hooks.mkdir(exist_ok=True)
     shutil.copy(SHELL, hooks / "auto_remember.sh")
     shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
     env = _env(tmp_path, server, **extra)
-    event = json.dumps({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    for name, text in hook_files:
+        (hooks / name).write_text(text)
+    event = json.dumps({"session_id": "s-1",
+                        "transcript_path": str(transcript or _transcript(tmp_path))})
     subprocess.run(["bash", str(hooks / "auto_remember.sh")], input=event, text=True,
                    env=env, timeout=30, capture_output=True)
     end = time.time() + 15
@@ -584,3 +587,57 @@ def test_the_dsh_program_refuses_a_malformed_person_entry_and_says_so(tmp_path, 
         mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
     notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
     assert any("who the person is" in n["reason"] for n in notes)
+
+
+# --- a codex turn log, and a log that cannot be made sense of ----------------------
+
+def _codex_log(tmp_path: Path) -> Path:
+    """A codex rollout of one turn: what codex injects, then the per-message
+    program's soul and memory block ahead of the words, then the answer."""
+    def msg(role, kind, text):
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text}]}})
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "x"}}),
+        msg("developer", "input_text", "<skills_instructions>harness only</skills_instructions>"),
+        msg("user", "input_text", "<environment_context>\n<cwd>/x</cwd>\n</environment_context>"),
+        msg("user", "input_text", "<soul>\nI am a soul line\n</soul>\n\n<recent-memory>\n- an old memory\n"
+                                  "</recent-memory>\n\n---\n\n[Saturday, December 5, 2026]\n"
+                                  "my codex question about orchids"),
+        msg("assistant", "output_text", "my codex answer about orchids"),
+    ]) + "\n")
+    return path
+
+
+def test_a_turn_of_a_mind_on_the_codex_harness_is_judged_and_saved_not_skipped_as_empty(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "42"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, transcript=_codex_log(tmp_path))
+
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert '"status":"pass"' in runs and "no-content" not in runs
+    assert "/memory/store" in server.seen
+
+
+def test_a_turn_log_that_is_in_no_shape_the_saver_knows_is_a_failed_save_told_to_the_mind(tmp_path):
+    odd = tmp_path / "odd.jsonl"
+    odd.write_text(json.dumps({"event": "something else entirely"}) + "\n")
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, transcript=odd)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "could not be read" in notes[0]["reason"]
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert "unreadable-transcript" in runs and "no-content" not in runs
+
+
+def test_a_named_mind_folder_that_is_missing_is_a_failed_save_told_to_the_mind(tmp_path):
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, MIND_ROOT="",
+                   hook_files=[("mind-root", str(tmp_path / "no-such-folder") + "\n")])
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "mind-root" in notes[0]["reason"]
+    assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
