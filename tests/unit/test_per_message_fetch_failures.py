@@ -73,7 +73,7 @@ WORKING = {
 @pytest.fixture(params=sorted(COPIES))
 def hook(request, tmp_path, monkeypatch):
     path = COPIES[request.param]
-    for var in ("LUCENT_URL", "LUCENT_URL_SELF", "LUCENT_BEARER_TOKEN", "MIND_KEY", "MIND_ID"):
+    for var in ("LUCENT_URL", "LUCENT_URL_SELF", "LUCENT_BEARER_TOKEN", "MIND_KEY", "MIND_KEY_FILE", "MIND_ID"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MIND_ROOT", str(tmp_path))
     monkeypatch.setenv("MIND_ID", "m1")
@@ -150,6 +150,7 @@ def test_a_store_that_cannot_be_reached_is_named_and_the_message_still_composes(
 def test_a_mind_with_no_key_is_told_so_not_left_to_work_without_its_rules(hook, monkeypatch):
     monkeypatch.delenv("LUCENT_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("MIND_KEY", raising=False)
+    monkeypatch.delenv("MIND_KEY_FILE", raising=False)
     monkeypatch.setenv("LUCENT_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("LUCENT_URL_SELF", "http://127.0.0.1:9")
 
@@ -205,7 +206,7 @@ CLAUDE_COPY = COPIES["claude-codex"]
 
 def _run_program(args, stdin, env_extra, tmp_path, timeout=30):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("MIND_KEY", "LUCENT_BEARER_TOKEN", "MIND_ID", "SESSION")}
+           if k not in ("MIND_KEY", "MIND_KEY_FILE", "LUCENT_BEARER_TOKEN", "MIND_ID", "SESSION")}
     env.update({"MIND_ROOT": str(tmp_path), "MIND_ID": "m1",
                 "LUCENT_BEARER_TOKEN": KEY,
                 "STANDING_STATE_DIR": str(tmp_path / "state")})

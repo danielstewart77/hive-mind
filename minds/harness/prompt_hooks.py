@@ -75,6 +75,33 @@ def install(mind_dir: Path, kind: str) -> Path:
     return out
 
 
+def install_folder(folder: Path) -> list[str]:
+    """Write the tracked files into one hooks folder, wherever it is, and name
+    the files that changed.
+
+    For a mind whose hooks folder is not ``minds/<name>/.claude/hooks`` or
+    ``.codex/hooks``: an edge mind keeps Claude's at the machine's own
+    ``~/.claude/hooks`` and codex's at ``~/.codex/hooks``. What a file replaces is
+    kept beside it exactly as ``install`` keeps it.
+    """
+    changed = []
+    for name, source in FILES.items():
+        out = Path(folder) / name
+        if out.is_file() and _digest(out) == _digest(source):
+            continue
+        _place(source, out)
+        changed.append(name)
+    return changed
+
+
+def folder_drift(folder: Path) -> list[str]:
+    """The tracked files this hooks folder lacks or holds a different copy of.
+    The folder was named, so a file missing from it is as old as one that differs."""
+    return [name for name, source in FILES.items()
+            if not (Path(folder) / name).is_file()
+            or _digest(Path(folder) / name) != _digest(source)]
+
+
 def drifted(minds_dir: Path) -> list[str]:
     """Every mind whose installed copies are not the tracked ones, as
     ``<mind>/<kind>``. A mind with none of the files is not listed: it has
@@ -292,6 +319,26 @@ Settings each Claude mind needs (the operator edits them; this command does not)
 Without these, a mind keeps the older behaviour: every rule on every message."""
 
 
+def _folders(folders: list[Path], *, install: bool, check: bool) -> int:
+    """Show or install the tracked files for named hooks folders. A dry run unless
+    ``install``; with ``check`` the exit is 1 when any folder differs."""
+    differs = 0
+    for folder in folders:
+        wrong = folder_drift(folder)
+        if not wrong:
+            print(f"{folder}: already the tracked copies")
+            continue
+        differs += 1
+        if install and not check:
+            install_folder(folder)
+            print(f"{folder}: installed {', '.join(wrong)} (any old copy kept as "
+                  f"<name>.before-install)")
+        else:
+            print(f"{folder}: {', '.join(wrong)} differ or are missing"
+                  + ("" if check else "; run again with --install"))
+    return 1 if (check and differs) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """The command the operator runs. A dry run unless ``--install`` is given."""
     import argparse
@@ -303,11 +350,21 @@ def main(argv: list[str] | None = None) -> int:
                     "existing copy; the replaced file is kept beside it as "
                     "contextual_retrieval.py.before-install. It never starts, "
                     "stops or restarts anything.")
-    ap.add_argument("--minds-dir", type=Path, required=True,
+    ap.add_argument("--minds-dir", type=Path,
                     help="the folder holding one folder per mind")
+    ap.add_argument("--hooks-dir", type=Path, action="append", default=[],
+                    help="one hooks folder to show or install into, for a mind whose "
+                         "hooks are not under a minds folder (an edge mind's "
+                         "~/.claude/hooks or ~/.codex/hooks); may be given more than once")
     ap.add_argument("--install", action="store_true",
                     help="really replace the copies that differ")
+    ap.add_argument("--check", action="store_true",
+                    help="change nothing and exit 1 when any copy differs")
     args = ap.parse_args(argv)
+    if not args.minds_dir and not args.hooks_dir:
+        ap.error("give --minds-dir or at least one --hooks-dir")
+    if args.hooks_dir and not args.minds_dir:
+        return _folders(args.hooks_dir, install=args.install, check=args.check)
     changed = 0
     for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
         for kind in LOCATIONS:
@@ -320,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{mind.name} {kind}: already the tracked copy")
                 continue
             changed += 1
-            if args.install:
+            if args.install and not args.check:
                 install(mind, kind)
                 print(f"{mind.name} {kind}: installed (any old copy kept as "
                       f"<name>.before-install)")
@@ -333,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         for kind, settings in SETTINGS.items():
             if not (mind / settings).is_file():
                 continue
-            if args.install:
+            if args.install and not args.check:
                 try:
                     if set_memory_timeout(mind, kind):
                         print(f"{mind.name} {kind}: memory entry timeout set to "
@@ -349,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     warning = _session_start_warning(args.minds_dir)
     if warning:
         print(warning)
+    if args.check:
+        return 1 if (changed or broken) else 0
     if not args.install:
         print(SETTINGS_NOTES)
         print(f"Dry run: nothing changed. {changed} to do. Installing replaces "

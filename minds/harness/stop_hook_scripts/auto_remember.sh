@@ -12,9 +12,12 @@
 
 set -uo pipefail
 
-# A run the machinery starts for itself neither saves nor leaves notes.
+# A run the machinery starts for itself neither saves nor leaves notes. The
+# rotation check marks the runs it starts (a review of the mind's README) with
+# either name, by harness.
 [ -n "${HIVEMIND_SCHEDULED_TASK:-}" ] && exit 0
 [ -n "${ROTATION_SPAWN:-}" ] && exit 0
+[ -n "${HIVEMIND_GROUP_SESSION:-}" ] && exit 0
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -34,15 +37,51 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
 [ ! -r "$TRANSCRIPT_PATH" ] && exit 0
 
 (
-    MIND_ROOT="${MIND_ROOT:-/usr/src/app/minds/${MIND_NAME:-}}"
+    # Where the mind's own folder is. A container sees it at /usr/src/app/minds/<name>;
+    # a mind on its own machine has it as the project folder it was installed in
+    # (HIVE_PROJECT_DIR), whose .env holds its settings. A container is told apart
+    # by /.dockerenv, which exists in every Docker container and nowhere else.
+    if [ -z "${MIND_ROOT:-}" ]; then
+        _OWN_ROOT_VAR="$(printf '%s' "${MIND_NAME:-}" | tr '[:lower:]' '[:upper:]')_PROJECT_ROOT"
+        _OWN_ROOT="${HIVE_PROJECT_DIR:-${!_OWN_ROOT_VAR:-}}"
+        if [ -e /.dockerenv ] || [ -z "$_OWN_ROOT" ]; then
+            MIND_ROOT="/usr/src/app/minds/${MIND_NAME:-}"
+        else
+            MIND_ROOT="$_OWN_ROOT"
+        fi
+    fi
     if [ -r "$MIND_ROOT/.env" ]; then
         set -a; . "$MIND_ROOT/.env"; set +a
     fi
 
-    LUCENT_URL="${LUCENT_URL:-http://hive-lucent:8424}"
-    LUCENT_AUTH="Authorization: Bearer ${LUCENT_BEARER_TOKEN:-}"
-    HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://hive-tools:9421}"
-    HIVE_TOOLS_TOKEN="${HIVE_TOOLS_TOKEN:-}"
+    # The addresses. What the mind was handed wins. Otherwise a container names
+    # the hive's services as the hive's own network does, and a mind on its own
+    # machine asks the ports its services listen on there.
+    if [ -e /.dockerenv ]; then
+        LUCENT_URL="${LUCENT_URL:-${LUCENT_URL_SELF:-http://hive-lucent:8424}}"
+        HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://hive-tools:9421}"
+    else
+        LUCENT_URL="${LUCENT_URL:-${LUCENT_URL_SELF:-http://127.0.0.1:8425}}"
+        HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://127.0.0.1:9421}"
+    fi
+
+    # The mind's one key. The file MIND_KEY_FILE names is read at every run, so a
+    # key replaced on this machine is the mind's key at its next save with no
+    # restart; a file that cannot be read or holds no key is named in the log
+    # (never the key) and the key the mind was started with is used instead.
+    _KEY="${MIND_KEY:-}"
+    if [ -n "${MIND_KEY_FILE:-}" ]; then
+        _FILE_KEY="$(head -n 1 "$MIND_KEY_FILE" 2>/dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if printf '%s' "$_FILE_KEY" | grep -Eq '^[A-Za-z0-9._~+/=-]{8,4096}$'; then
+            _KEY="$_FILE_KEY"
+        else
+            mkdir -p "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}" 2>/dev/null
+            printf '%s\n' "$(date -u +%FT%TZ) the key file could not be used (unreadable or not a key); using MIND_KEY from the environment" \
+                >> "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}/hooks.log" 2>/dev/null
+        fi
+    fi
+    LUCENT_AUTH="Authorization: Bearer ${_KEY:-${LUCENT_BEARER_TOKEN:-}}"
+    HIVE_TOOLS_TOKEN="${_KEY:-${HIVE_TOOLS_TOKEN:-}}"
     SPECS_DIR="${SPECS_DIR:-$MIND_ROOT/specs/data-classes}"
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
     if [ -z "${MIND_NAME:-}" ] || [ -z "${MIND_ID:-}" ]; then
