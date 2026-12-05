@@ -176,11 +176,12 @@ async def test_an_action_that_is_neither_approve_nor_deny_is_refused(
     ).fetchone()["status"] == "pending"
 
 
-async def test_approving_a_request_from_another_persons_mind_denies_it(
+async def test_a_yes_for_a_mind_that_has_changed_hands_is_not_used_and_is_not_a_no(
         db_conn: RawSQL) -> None:
     """DECIDED 2026-11-15 (Daniel): his integrations are his minds' only. A
     request raised before that was enforced, or before the mind changed
-    hands, is denied at the decision and never replayed."""
+    hands, runs nothing. The person's yes stays a yes (the mind is not told
+    they said no) and the person is told it will not be used."""
     from hive_data import core
 
     now = time.time()
@@ -195,5 +196,6 @@ async def test_approving_a_request_from_another_persons_mind_denies_it(
 
     answer = await respond_to_hitl("from-arnold", "approve")
 
-    assert answer["status"] == "denied"
+    assert answer["status"] == "approved"
+    assert "nothing will run" in answer["note"]
     assert not answer.get("replay")

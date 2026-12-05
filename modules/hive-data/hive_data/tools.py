@@ -41,6 +41,11 @@ REQUESTS = "tools.hitl_requests"
 GRANTS = "tools.sudo_grants"
 SETTINGS = "tools.tool_hitl_settings"
 USERS = "tools.users"
+CONNECTIONS = "tools.connections"
+
+#: The accounts a person can connect (step 27). Connecting Google writes the
+#: first two from one consent.
+SERVICES = ("gmail", "calendar", "linkedin")
 
 #: The one status a request can be decided from. Written here rather than at
 #: each call site because it is the guard in `decide_request`'s statement as
@@ -56,14 +61,21 @@ async def create_request(request_id: str, tool_name: str, caller_mind: str,
                          tool_method: str | None = None,
                          tool_path: str | None = None,
                          tool_body: str | None = None,
+                         owner: str | None = None,
+                         connection_id: int | None = None,
                          unit: Unit | None = None) -> Row:
-    """Record a call waiting on a person."""
+    """Record a call waiting on a person.
+
+    `owner` and `connection_id` are whose mind asked and which connected
+    account the call would use, as they were when it asked: a yes is only for
+    that person's account, never for one that replaced it."""
     sql, args = _sql.insert(REQUESTS, {
         "id": request_id, "tool_name": tool_name, "caller_mind": caller_mind,
         "params_json": params_json, "status": status,
         "created_at": created_at, "expires_at": expires_at,
         "tool_method": tool_method, "tool_path": tool_path,
-        "tool_body": tool_body,
+        "tool_body": tool_body, "owner": owner,
+        "connection_id": connection_id,
     })
     return await _execute(unit, sql, *args)
 
@@ -178,7 +190,8 @@ async def decide_request(request_id: str, status: str, decided_at: int,
         REQUESTS, values, {"id": request_id},
         extra_where=f'{clause} AND "expires_at" >= ${len(values) + 3}',
         returning=("id", "tool_name", "caller_mind", "params_json",
-                   "tool_method", "tool_path", "tool_body"))
+                   "tool_method", "tool_path", "tool_body", "owner",
+                   "connection_id"))
     return await _execute_returning(unit, sql, *args, *extra_args, now)
 
 
@@ -215,30 +228,151 @@ async def extend_request(request_id: str, expires_at: int, *,
     return await _execute(unit, sql, *args, *extra_args)
 
 
+# ------------------------------------------------------------ announcements
+#
+# An approval request is announced on chat to the person who owns the mind that
+# asked, by that mind's own bot. The tools write the notice here; the gateway
+# hands it to the mind's bot, which sends it and says whether it went. These
+# are the four states a notice moves through, kept on the request itself.
+
+ANNOUNCE_QUEUED = "queued"
+ANNOUNCE_SENDING = "sending"
+ANNOUNCE_DELIVERED = "delivered"
+ANNOUNCE_FAILED = "failed"
+#: A notice the bot took and never reported on. Not known to have been sent
+#: and not known to have been missed: a report that was lost looks the same.
+#: A late report from the bot still settles it either way.
+ANNOUNCE_UNCONFIRMED = "unconfirmed"
+
+#: How long a notice may stay "sending" before it is recorded as unconfirmed.
+#: The bot's own sending takes at most three tries a few seconds apart, and
+#: its report one request of ten seconds, so a minute is well past honest
+#: slowness and still inside the 110 seconds a call is held for.
+ANNOUNCE_UNCONFIRMED_AFTER_SECONDS = 60
+
+#: How many waiting notices one collection hands over. A bot polls every few
+#: seconds, so a larger backlog drains over a few polls rather than in one
+#: unbounded read.
+ANNOUNCE_BATCH = 20
+
+
+async def announce_request(request_id: str, text: str, *,
+                           cannot: str | None = None,
+                           unit: Unit | None = None) -> Row:
+    """Put a request's notice up for sending, to whichever bot belongs to the
+    mind that asked. With `cannot`, the notice has nowhere to go and that
+    sentence is recorded as why, so the request says so from the start. A
+    request already decided or run out is left alone: there is nothing left
+    to announce."""
+    state = ANNOUNCE_FAILED if cannot else ANNOUNCE_QUEUED
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $2, '
+        '"announce_text" = $3, "announce_detail" = $4 '
+        'WHERE "id" = $1 AND "status" = $5',
+        request_id, state, text, cannot or None, PENDING)
+
+
+async def claim_announcements(caller_mind: str, now: int, *,
+                              limit: int = ANNOUNCE_BATCH,
+                              unit: Unit | None = None) -> list[Row]:
+    """Take the notices waiting for one mind's bot, once each.
+
+    Only that mind's own requests, still waiting on a person at `now`. What is
+    taken moves from queued to sending in the same statement, so two polls of
+    the same bot never hand one notice to both, and a notice is not sent
+    twice. Oldest first.
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueRefused(
+            f"a collection limit of {limit!r} is not a cap. Pass a positive "
+            f"count, or leave it out for {ANNOUNCE_BATCH}.")
+    return await _fetch(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $3, "announce_at" = $2 '
+        'WHERE "id" IN (SELECT "id" FROM ' + qualified(REQUESTS) + ' '
+        'WHERE lower("caller_mind") = lower($1) AND "announce_state" = $4 '
+        'AND "status" = $5 AND "expires_at" >= $2 '
+        'ORDER BY "created_at", "id" LIMIT $6 FOR UPDATE SKIP LOCKED) '
+        'RETURNING "id", "tool_name", "caller_mind", "announce_text"',
+        caller_mind, now, ANNOUNCE_SENDING, ANNOUNCE_QUEUED, PENDING, limit)
+
+
+async def settle_announcement(request_id: str, delivered: bool,
+                              detail: str | None = None, *,
+                              caller_mind: str | None = None,
+                              unit: Unit | None = None) -> Row:
+    """Record how a notice went: delivered, or failed and why.
+
+    Settled once: a notice already delivered or failed is not rewritten, so a
+    late second report cannot turn a failure into a success or back. One only
+    recorded as unconfirmed is still open to the bot's late word. With
+    `caller_mind`, only that mind's own request is touched.
+    """
+    state = ANNOUNCE_DELIVERED if delivered else ANNOUNCE_FAILED
+    sql = (f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $2, '
+           '"announce_detail" = $3 WHERE "id" = $1 '
+           'AND "announce_state" IN ($4, $5, $6)')
+    args: list[Any] = [request_id, state, None if delivered else detail,
+                       ANNOUNCE_QUEUED, ANNOUNCE_SENDING,
+                       ANNOUNCE_UNCONFIRMED]
+    if caller_mind is not None:
+        sql += ' AND lower("caller_mind") = lower($7)'
+        args.append(caller_mind)
+    return await _execute(unit, sql, *args)
+
+
+async def unconfirm_stuck_announcements(now: int, *,
+                                        after: int = ANNOUNCE_UNCONFIRMED_AFTER_SECONDS,
+                                        unit: Unit | None = None) -> list[Row]:
+    """Record every notice the bot took more than `after` seconds before
+    `now` and never reported on, with the reason, so none stays "sending"
+    forever. Returns the `id` and `caller_mind` of each one changed."""
+    reason = (f"the mind's chat bot took the notice but did not say within "
+              f"{after} seconds whether Telegram sent it, so it is not known "
+              "whether the owner was told.")
+    return await _fetch(
+        unit,
+        f'UPDATE {qualified(REQUESTS)} SET "announce_state" = $1, '
+        '"announce_detail" = $2 WHERE "announce_state" = $3 '
+        'AND "announce_at" <= $4 RETURNING "id", "caller_mind"',
+        ANNOUNCE_UNCONFIRMED, reason, ANNOUNCE_SENDING, now - after)
+
+
 # ------------------------------------------------------------------- grants
 
 async def grant_sudo(tool_name: str, caller_mind: str, granted_at: int,
-                     expires_at: int, *, unit: Unit | None = None) -> Row:
-    """Record that a mind may call a tool without asking, until a time."""
+                     expires_at: int, *, owner: str | None = None,
+                     connection_id: int | None = None,
+                     unit: Unit | None = None) -> Row:
+    """Record that a mind may call a tool without asking, until a time, for
+    the person who owned it and the account it would use at that moment."""
     sql, args = _sql.insert(GRANTS, {
         "tool_name": tool_name, "caller_mind": caller_mind,
         "granted_at": granted_at, "expires_at": expires_at,
+        "owner": owner, "connection_id": connection_id,
     }, returning=("id",))
     return await _execute_returning(unit, sql, *args)
 
 
 async def active_grant(tool_name: str, caller_mind: str, now: int, *,
+                       owner: str | None = None,
+                       connection_id: int | None = None,
                        unit: Unit | None = None) -> Row | None:
-    """A grant still live at `now`, or None.
+    """A grant still live at `now` for this owner and this account, or None.
 
     Strictly after `now`, which is what hive-tools asks today: a grant whose
-    expiry is this instant has run out.
+    expiry is this instant has run out. A grant made for another owner, for
+    an account since replaced or disconnected, or before grants recorded
+    either, is not this one: it does not match and the call asks again.
     """
     return await _fetch_one(
         unit,
         f"SELECT {select_list(GRANTS)} FROM {qualified(GRANTS)} "
-        "WHERE tool_name = $1 AND caller_mind = $2 AND expires_at > $3",
-        tool_name, caller_mind, now)
+        "WHERE tool_name = $1 AND caller_mind = $2 AND expires_at > $3 "
+        'AND "owner" IS NOT DISTINCT FROM $4 '
+        'AND "connection_id" IS NOT DISTINCT FROM $5',
+        tool_name, caller_mind, now, owner, connection_id)
 
 
 # ----------------------------------------------------------------- settings
@@ -523,3 +657,96 @@ async def disable_user(username: str, at: int, *,
     sql, args = _sql.update(USERS, {"disabled_at": at},
                             {"username": username})
     return await _execute(unit, sql, *args)
+
+
+# -------------------------------------------------------------- connections
+#
+# A person's own Google and LinkedIn (step 27). One row for each person and
+# each account; a row goes with its person.
+
+def _checked_service(service: str) -> str:
+    if service not in SERVICES:
+        raise ValueRefused(
+            f"{service!r} is not an account a person can connect. The "
+            f"accounts are {', '.join(SERVICES)}.")
+    return service
+
+
+async def connection(person_id: int, service: str, *,
+                     unit: Unit | None = None) -> Row | None:
+    """One person's connection to one account, sign-in included, or None.
+
+    The one read that names the private column: the tools use it to act as
+    the person at Google or LinkedIn, and nothing that lists connections
+    does.
+    """
+    _checked_service(service)
+    columns = ("id", "person_id", "service", "token", "account",
+               "connected_at", "refreshed_at", "broken_at", "broken_reason")
+    return await _fetch_one(
+        unit,
+        f"SELECT {select_list(CONNECTIONS, columns)} "
+        f"FROM {qualified(CONNECTIONS)} "
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)
+
+
+async def connections_of(person_id: int, *,
+                         unit: Unit | None = None) -> list[Row]:
+    """What a person has connected, without any sign-in: the page's listing."""
+    return await _fetch(
+        unit,
+        f"SELECT {select_list(CONNECTIONS)} FROM {qualified(CONNECTIONS)} "
+        'WHERE "person_id" = $1 ORDER BY "service"', person_id)
+
+
+async def save_connection(person_id: int, service: str, token: str,
+                          account: str | None, now: int, *,
+                          unit: Unit | None = None) -> Row:
+    """Connect an account, or connect it again: the person's one row for it
+    takes the new sign-in and is no longer marked as stopped. A new id is
+    issued when the account is replaced, so anything made under the old
+    connection (a yes, a standing permission) no longer matches it."""
+    _checked_service(service)
+    if unit is None:
+        from .unit import transaction
+        async with transaction() as own:
+            return await save_connection(person_id, service, token, account,
+                                         now, unit=own)
+    await unit.execute(
+        f'DELETE FROM {qualified(CONNECTIONS)} '
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)
+    sql, args = _sql.insert(CONNECTIONS, {
+        "person_id": person_id, "service": service, "token": token,
+        "account": account, "connected_at": now,
+    }, returning=("id",))
+    return await unit.execute_returning(sql, *args)
+
+
+async def refresh_connection(connection_id: int, token: str, now: int, *,
+                             unit: Unit | None = None) -> Row:
+    """Keep the sign-in the account handed back when it was renewed."""
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(CONNECTIONS)} SET "token" = $2, '
+        '"refreshed_at" = $3 WHERE "id" = $1', connection_id, token, now)
+
+
+async def break_connection(connection_id: int, now: int, reason: str, *,
+                           unit: Unit | None = None) -> Row:
+    """Record that a connection stopped working, and why, so the person's
+    minds are told and the page says so until they connect again."""
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(CONNECTIONS)} SET "broken_at" = $2, '
+        '"broken_reason" = $3 WHERE "id" = $1 AND "broken_at" IS NULL',
+        connection_id, now, reason)
+
+
+async def remove_connection(person_id: int, service: str, *,
+                            unit: Unit | None = None) -> Row:
+    """Disconnect one account; reports how many rows went."""
+    _checked_service(service)
+    return await _execute(
+        unit,
+        f'DELETE FROM {qualified(CONNECTIONS)} '
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)

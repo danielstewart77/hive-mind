@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.scratch import generate_token
+from tests.scratch import a_minds_key
 from tests.scratch import db, run
 
 
@@ -34,7 +34,7 @@ def client(app: FastAPI) -> Generator[TestClient, None, None]:
 
 @pytest.fixture()
 def auth_header(client: TestClient) -> dict[str, str]:
-    raw = run(generate_token("ada"))
+    raw = run(a_minds_key("ada", "daniel", admin=True))
     return {"Authorization": f"Bearer {raw}"}
 
 
