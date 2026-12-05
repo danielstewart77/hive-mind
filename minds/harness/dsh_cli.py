@@ -47,6 +47,7 @@ import os
 import re
 import signal
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -139,12 +140,16 @@ DEFAULT_TURN_TIMEOUT_SECONDS = 1800.0
 
 
 def turn_timeout(runtime: dict) -> float | None:
-    """How long one turn may run, or None for no bound at all.
+    """How long one turn may be silent, or None for no bound at all.
 
-    Zero is a deliberate choice and not a missing value: a mind whose work is
-    one dispatch lasting hours would rather risk a hung request than be killed
-    mid-build. It is reported as `None` because that is what `asyncio.timeout`
-    takes for "do not arm one", so the caller has no branch to forget.
+    Silent, not long (Daniel, 2026-12-05: "If nothing went wrong, we should
+    not stop a good run"). The number used to bound the whole turn, which
+    cannot tell a busy turn from a dead one: on 4 and 5 December the chief of
+    staff was stopped six times at 900 seconds, one of them sixty-two commands
+    into healthy work. `TurnProgress` is what the number is measured against.
+
+    Zero is a deliberate choice and not a missing value: a mind would rather
+    risk a hung request than be stopped at all. It is reported as `None`.
 
     The bound is the only automatic recovery from a model request that hangs
     rather than fails. Without it such a turn holds the conversation open,
@@ -159,7 +164,161 @@ def turn_timeout(runtime: dict) -> float | None:
         seconds = float(raw)
     except (TypeError, ValueError):
         return DEFAULT_TURN_TIMEOUT_SECONDS
+    if seconds != seconds or seconds == float("inf"):
+        # Not a number a silence can be measured against. Bounded, as a typo is.
+        return DEFAULT_TURN_TIMEOUT_SECONDS
     return None if seconds <= 0 else seconds
+
+
+#: The longest a command's own limit is believed. The shell caps a command at
+#: ten minutes; a line claiming more than an hour is a line not to hold a
+#: stall check open on.
+CALL_LIMIT_CEILING_SECONDS = 3600.0
+#: How many finished commands a stop message names.
+FINISHED_NAMED = 3
+_CAPTION_NOISE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _span(seconds: float) -> str:
+    """A length of time in the words a person would use for it."""
+    whole = max(int(round(seconds)), 0)
+    if whole < 120:
+        return f"{whole} second" + ("" if whole == 1 else "s")
+    minutes = int(round(whole / 60))
+    if minutes < 120:
+        return f"{minutes} minutes"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} hours" + (f" {rest} minutes" if rest else "")
+
+
+class TurnProgress:
+    """What one turn has done, and whether it has stalled.
+
+    A turn is stalled when nothing has come from the harness for the mind's
+    limit: no output, no command starting and none finishing. A command that
+    is still inside its own time limit holds that clock, so a ten-minute test
+    run is not read as ten minutes of nothing. How long the turn has run is
+    never the question.
+
+    Made fresh for each turn and owned by it. A resident process outlives its
+    turns, and a record kept on the process would have one turn's unfinished
+    command answering for the next turn's silence.
+
+    `reports_done` is whether this process says when a command ends. An older
+    runner announces a call starting and nothing after, so its calls are
+    counted as signs of life and never as something outstanding: waiting on a
+    line that is never written would hold the clock for good.
+    """
+
+    def __init__(self, limit: float | None, *, reports_done: bool,
+                 clock=time.monotonic) -> None:
+        self.limit = limit
+        self.reports_done = reports_done
+        self._clock = clock
+        self._last = clock()
+        #: Calls announced and not yet ended: id -> (label, started, own limit).
+        self._open: dict[str, tuple[str, float, float | None]] = {}
+        self._finished: list[str] = []
+        self._finished_count = 0
+        self._started_count = 0
+        self._last_started: str | None = None
+        self._ended_at: float | None = None
+
+    @staticmethod
+    def _label(name: str, caption: Any) -> str:
+        text = _CAPTION_NOISE.sub(" ", caption).strip() if isinstance(caption, str) else ""
+        # A caption cut mid-character arrives as half of one, which the first
+        # strict encoder downstream refuses - on the path reporting a failure.
+        text = text.encode("utf-8", "ignore").decode("utf-8")
+        return f'{name} ("{text[:160]}")' if text else name
+
+    def output(self) -> None:
+        """Anything the harness wrote that is not a command starting or ending."""
+        self._last = self._clock()
+
+    def call(self, call: dict) -> None:
+        """A command started."""
+        now = self._clock()
+        self._last = now
+        label = self._label(str(call.get("name") or "a command"), call.get("description"))
+        self._started_count += 1
+        self._last_started = label
+        call_id = call.get("id")
+        if not self.reports_done or not isinstance(call_id, str):
+            return
+        raw = call.get("limitMs")
+        own: float | None = None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 < raw < float("inf"):
+            own = min(raw / 1000.0, CALL_LIMIT_CEILING_SECONDS)
+        self._open[call_id] = (label, now, own)
+
+    def done(self, call_id: Any) -> None:
+        """A command ended. One this turn never saw start is only a sign of life."""
+        self._last = self._clock()
+        seen = self._open.pop(call_id, None) if isinstance(call_id, str) else None
+        if seen is None:
+            return
+        self._finished_count += 1
+        self._finished = (self._finished + [seen[0]])[-FINISHED_NAMED:]
+
+    def _quiet_since(self) -> float:
+        held = [started + own for _, started, own in self._open.values() if own is not None]
+        return max([self._last, *held])
+
+    def remaining(self) -> float | None:
+        """Seconds until this turn would count as stalled; None with no limit."""
+        if self.limit is None:
+            return None
+        return self._quiet_since() + self.limit - self._clock()
+
+    def stalled(self) -> bool:
+        left = self.remaining()
+        return left is not None and left <= 0
+
+    def ended(self) -> None:
+        """The harness closed its output. What is left is its process exiting."""
+        self._ended_at = self._clock()
+
+    def describe(self) -> str:
+        """Why the turn was stopped: what it waited on, how long, what was done."""
+        now = self._clock()
+        if self._ended_at is not None:
+            return ("The turn was stopped because the harness finished writing and its"
+                    f" process then did not exit for {_span(now - self._ended_at)}."
+                    " It left no report of the turn.")
+        if self._open:
+            label, started, own = min(self._open.values(), key=lambda entry: entry[1])
+            waited = f"the command {label} was started {_span(now - started)} ago and never returned"
+            if own is not None:
+                waited += f", though its own limit is {_span(own)}"
+        elif self.reports_done and self._started_count:
+            # Every command it started is known to have ended, so the silence
+            # is the model's.
+            waited = (f"the model produced no output for {_span(now - self._last)}"
+                      " after its last command finished")
+        else:
+            waited = f"nothing came from the harness for {_span(now - self._last)}"
+            if self._last_started:
+                waited += f"; the last thing it reported was starting the command {self._last_started}"
+        if not self.reports_done and self._started_count:
+            done = (f"It had started {self._started_count} command"
+                    + ("" if self._started_count == 1 else "s")
+                    + "; this harness build does not say which of them finished.")
+        elif self._finished_count:
+            done = (f"Before that it had finished {self._finished_count} command"
+                    + ("" if self._finished_count == 1 else "s") + ", most recently "
+                    + ", ".join(reversed(self._finished)) + ".")
+        else:
+            done = "It had finished no commands."
+        return f"The turn was stopped because it stalled: {waited}. {done}"
+
+
+def _wait_for_progress(progress: TurnProgress) -> float:
+    """How long to wait for the next line before looking at the turn again."""
+    left = progress.remaining()
+    if left is None:
+        return HEARTBEAT_SECONDS
+    return min(HEARTBEAT_SECONDS, max(left, 0.01))
 
 
 def live_runtime() -> dict:
@@ -1021,6 +1180,35 @@ def _tool_frame(line: str) -> dict | None:
                                      "name": name, "input": {}}]}}
 
 
+def _tool_call(line: str) -> dict | None:
+    """What a tool-call line says about its call, or None.
+
+    The frame `_tool_frame` makes carries no more than the name, because that
+    is all a surface needs. The turn's own record wants the rest: the caption
+    the model wrote for the call and the time limit the shell holds it to,
+    which are what a stop message names.
+    """
+    if _tool_frame(line) is None:
+        return None
+    return json.loads(line.strip())["tool"]
+
+
+def _tool_done(line: str) -> str | None:
+    """The id of the call a `tool_done` line ends, or None for any other line."""
+    text = line.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    ended = parsed.get("tool_done") if isinstance(parsed, dict) else None
+    if not isinstance(ended, dict):
+        return None
+    call_id = ended.get("id")
+    return call_id if isinstance(call_id, str) and call_id else None
+
+
 def _message_frame(line: str) -> dict | None:
     """A completed assistant message as a whole assistant frame, or None.
 
@@ -1267,6 +1455,10 @@ class _Resident:
         #: process that was told, so the comparison decides a respawn.
         self.env = env
         self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        #: Whether this process says when a command ends. Read from its own
+        #: ready line: runners differ by host, and one that never writes the
+        #: line must not be waited on for it.
+        self.reports_done = False
         #: The turn each id is waiting on. A dict rather than a single slot
         #: because the report is matched by the id that asked for it, and a
         #: report arriving for a turn that has already given up must not be
@@ -1297,7 +1489,7 @@ def _resident_dispatch(line: str) -> dict | None:
     """What one line from a resident process is, or None for anything else.
 
     Pulled out of the reader so the routing can be read and tested without a
-    process: every line the runner writes is one of seven things, and which one
+    process: every line the runner writes is one of eight things, and which one
     decides whether it reaches the turn that is waiting, the turn that asked
     for it by id, or Daniel directly because nobody asked at all.
     """
@@ -1332,7 +1524,10 @@ def _resident_dispatch(line: str) -> dict | None:
         return {"kind": "frame", "id": parsed.get("id"), "frame": message}
     call = _tool_frame(text)
     if call is not None:
-        return {"kind": "frame", "id": None, "frame": call}
+        return {"kind": "frame", "id": None, "frame": call, "call": _tool_call(text)}
+    ended = _tool_done(text)
+    if ended is not None:
+        return {"kind": "tool_done", "id": None, "call_id": ended}
     progress = _progress_frame(text)
     if progress is not None:
         return {"kind": "frame", "id": None, "frame": progress}
@@ -1399,6 +1594,8 @@ async def _resident_reader(resident: _Resident, state: dict) -> None:
         kind = routed["kind"]
         if kind == "ready":
             if not resident.ready.done():
+                reports = routed["ready"].get("reports")
+                resident.reports_done = isinstance(reports, list) and "tool_done" in reports
                 resident.ready.set_result(routed["ready"])
             continue
         if kind == "report":
@@ -1577,10 +1774,12 @@ async def _run_resident_turn(sid: str, state: dict, content: str, env: dict[str,
 
     report: dict | None = None
     timed_out = False
+    stopped_because = ""
     # Resolved now rather than at import: the console writes this value into
     # the file while this process is serving, and a bound read at boot would
     # mean every edit waited on a container restart.
-    deadline = turn_timeout(live_runtime())
+    progress = TurnProgress(turn_timeout(live_runtime()),
+                            reports_done=resident.reports_done)
     try:
         stdin = resident.proc.stdin
         if stdin is None:
@@ -1588,41 +1787,51 @@ async def _run_resident_turn(sid: str, state: dict, content: str, env: dict[str,
         stdin.write((json.dumps({"id": turn_id, "turn": task}) + "\n").encode())
         await stdin.drain()
         resident.needs_prompt = False
-        async with asyncio.timeout(deadline):
-            while True:
-                try:
-                    routed = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
-                except (TimeoutError, asyncio.TimeoutError):
-                    # Nothing has crossed the socket for a heartbeat. comms
-                    # caps the response on time since the last byte, and a
-                    # turn that thinks for longer than that is otherwise read
-                    # as a mind that stopped answering.
-                    yield {"type": "turn_heartbeat", "_observer_only": True,
-                           "session_id": conversation_id}
+        beat = time.monotonic()
+        while True:
+            try:
+                routed = await asyncio.wait_for(queue.get(), _wait_for_progress(progress))
+            except (TimeoutError, asyncio.TimeoutError):
+                if progress.stalled():
+                    timed_out = True
+                    stopped_because = progress.describe()
+                    log.error("%s session %s: %s", NAME, sid, stopped_because)
+                    break
+                if time.monotonic() - beat < HEARTBEAT_SECONDS:
+                    # Woken early to look at the silence, not for a beat.
                     continue
-                kind = routed["kind"]
-                if kind == "frame":
-                    yield routed["frame"]
-                    continue
-                if kind == "refused":
-                    # The runner could not read the line this adapter wrote,
-                    # which is this adapter's fault and not the model's.
-                    log.error("%s session %s: resident refused the turn request: %s",
-                              NAME, sid, routed["detail"])
-                    break
-                if kind == "closed":
-                    # The process ended without reporting this turn. Waiting
-                    # longer cannot tell that from a model with nothing to say.
-                    break
-                if kind == "report":
-                    report = routed["report"]
-                    break
-    except TimeoutError:
-        # Ahead of the OSError clause deliberately: `TimeoutError` is a
-        # subclass of `OSError`, so a deadline caught as a broken pipe would
-        # report a turn that ran out of time as a harness that fell over.
-        timed_out = True
-        log.error("%s session %s: dsh turn exceeded %ss, killing it", NAME, sid, deadline)
+                beat = time.monotonic()
+                # Nothing has crossed the socket for a heartbeat. comms
+                # caps the response on time since the last byte, and a
+                # turn that thinks for longer than that is otherwise read
+                # as a mind that stopped answering.
+                yield {"type": "turn_heartbeat", "_observer_only": True,
+                       "session_id": conversation_id}
+                continue
+            kind = routed["kind"]
+            if kind == "frame":
+                if routed.get("call") is not None:
+                    progress.call(routed["call"])
+                else:
+                    progress.output()
+                yield routed["frame"]
+                continue
+            if kind == "tool_done":
+                progress.done(routed["call_id"])
+                continue
+            if kind == "refused":
+                # The runner could not read the line this adapter wrote,
+                # which is this adapter's fault and not the model's.
+                log.error("%s session %s: resident refused the turn request: %s",
+                          NAME, sid, routed["detail"])
+                break
+            if kind == "closed":
+                # The process ended without reporting this turn. Waiting
+                # longer cannot tell that from a model with nothing to say.
+                break
+            if kind == "report":
+                report = routed["report"]
+                break
     except (BrokenPipeError, ConnectionResetError, OSError) as exc:
         log.error("%s session %s: could not write the turn to resident dsh: %s",
                   NAME, sid, exc)
@@ -1639,11 +1848,8 @@ async def _run_resident_turn(sid: str, state: dict, content: str, env: dict[str,
         await _check_failed_turn(state, conversation_id, env, "TURN_TIMEOUT")
         yield {
             "type": "assistant",
-            "message": {"role": "assistant", "content": [{
-                "type": "text",
-                "text": f"The turn was still running after {int(deadline or 0)}"
-                        " seconds and was stopped.",
-            }]},
+            "message": {"role": "assistant",
+                        "content": [{"type": "text", "text": stopped_because}]},
         }
         yield {"type": "result", "session_id": conversation_id,
                "stop_reason": "timeout", "is_error": True,
@@ -1707,6 +1913,9 @@ async def _run_one_shot_turn(sid: str, state: dict, content: str,
     handle, task_path = tempfile.mkstemp(prefix="dsh-turn-", suffix=".txt")
     objective_path: str | None = None
     returncode: int | None = None
+    #: The read in flight on the process's stdout, kept where the `finally`
+    #: below can see it whichever way this turn ends.
+    reading: asyncio.Task[bytes] | None = None
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             fh.write(task)
@@ -1772,58 +1981,86 @@ async def _run_one_shot_turn(sid: str, state: dict, content: str,
         lines: list[str] = []
         stderr = b""
         timed_out = False
+        stopped_because = ""
         # Resolved now rather than at import: the console writes this value
         # into the file while this process is serving, and a bound read at
-        # boot would mean every edit waited on a container restart.
-        deadline = turn_timeout(live_runtime())
+        # boot would mean every edit waited on a container restart. A
+        # one-shot process has no ready line, and needs none: the runner that
+        # first wrote a command's start in this mode is the one that first
+        # wrote its end, so a start seen here is one whose end will follow.
+        progress = TurnProgress(turn_timeout(live_runtime()), reports_done=True)
+        beat = time.monotonic()
         try:
-            async with asyncio.timeout(deadline):
-                if proc.stdout is not None:
-                    # Read with a heartbeat rather than a plain async-for. This
-                    # harness writes nothing until a turn or a goal round ends,
-                    # and comms caps the response socket on time since the last
-                    # byte — so a turn that thinks for longer than that is read
-                    # as a mind that stopped answering, and aborting the response
-                    # kills this process group with the work still going. The
-                    # read task is awaited rather than cancelled on each tick,
-                    # because cancelling a readline mid-line loses the line.
-                    reading: asyncio.Task[bytes] | None = None
-                    while True:
-                        if reading is None:
-                            reading = asyncio.ensure_future(proc.stdout.readline())
-                        done, _ = await asyncio.wait({reading}, timeout=HEARTBEAT_SECONDS)
-                        if not done:
-                            yield {"type": "turn_heartbeat", "_observer_only": True,
-                                   "session_id": conversation_id}
+            if proc.stdout is not None:
+                # Read with a heartbeat rather than a plain async-for. This
+                # harness writes nothing until a turn or a goal round ends,
+                # and comms caps the response socket on time since the last
+                # byte — so a turn that thinks for longer than that is read
+                # as a mind that stopped answering, and aborting the response
+                # kills this process group with the work still going. The
+                # read task is awaited rather than cancelled on each tick,
+                # because cancelling a readline mid-line loses the line.
+                while True:
+                    if reading is None:
+                        reading = asyncio.ensure_future(proc.stdout.readline())
+                    done, _ = await asyncio.wait(
+                        {reading}, timeout=_wait_for_progress(progress))
+                    if not done:
+                        if progress.stalled():
+                            raise TimeoutError
+                        if time.monotonic() - beat < HEARTBEAT_SECONDS:
                             continue
-                        raw_line = reading.result()
-                        reading = None
-                        if not raw_line:
-                            break
-                        decoded = raw_line.decode(errors="replace")
-                        lines.append(decoded)
-                        delta = _delta_frame(decoded)
-                        if delta is not None:
-                            yield delta
-                            continue
-                        message_frame = _message_frame(decoded)
-                        if message_frame is not None:
-                            yield message_frame
-                            continue
-                        call_frame = _tool_frame(decoded)
-                        if call_frame is not None:
-                            yield call_frame
-                            continue
-                        frame = _progress_frame(decoded)
-                        if frame is not None:
-                            yield frame
+                        beat = time.monotonic()
+                        yield {"type": "turn_heartbeat", "_observer_only": True,
+                               "session_id": conversation_id}
+                        continue
+                    raw_line = reading.result()
+                    reading = None
+                    if not raw_line:
+                        break
+                    decoded = raw_line.decode(errors="replace")
+                    lines.append(decoded)
+                    delta = _delta_frame(decoded)
+                    if delta is not None:
+                        progress.output()
+                        yield delta
+                        continue
+                    message_frame = _message_frame(decoded)
+                    if message_frame is not None:
+                        progress.output()
+                        yield message_frame
+                        continue
+                    call_frame = _tool_frame(decoded)
+                    if call_frame is not None:
+                        progress.call(_tool_call(decoded) or {})
+                        yield call_frame
+                        continue
+                    ended = _tool_done(decoded)
+                    if ended is not None:
+                        progress.done(ended)
+                        continue
+                    frame = _progress_frame(decoded)
+                    if frame is not None:
+                        progress.output()
+                        yield frame
+            # The output has ended, so what is left is the process
+            # letting go. One that never does is silent in the same sense.
+            progress.ended()
+            async with asyncio.timeout(progress.limit):
                 if proc.stderr is not None:
                     stderr = await proc.stderr.read()
                 returncode = await proc.wait()
         except TimeoutError:
-            timed_out = True
-            log.error("%s session %s: dsh turn exceeded %ss, killing it",
-                      NAME, sid, deadline)
+            if _parse_report(lines) is not None:
+                # The turn was reported and only the process lingered: a
+                # child holding the pipe open, say. The report is the answer,
+                # and discarding it would call a finished turn a stalled one.
+                log.warning("%s session %s: dsh reported its turn and then did not exit;"
+                            " the report stands and the process is killed", NAME, sid)
+            else:
+                timed_out = True
+                stopped_because = progress.describe()
+                log.error("%s session %s: %s", NAME, sid, stopped_because)
         except ValueError as exc:
             # A single stdout line past the stream limit. Raised after the SSE
             # headers are already out, so an unhandled one ends the response
@@ -1844,6 +2081,10 @@ async def _run_one_shot_turn(sid: str, state: dict, content: str,
             except (ProcessLookupError, PermissionError):
                 pass
     finally:
+        if reading is not None and not reading.done():
+            # A turn abandoned mid-read - stalled, or its reader gone - leaves
+            # this task holding the pipe with nobody to take its result.
+            reading.cancel()
         for path in (task_path, objective_path):
             if path is None:
                 continue
@@ -1856,11 +2097,8 @@ async def _run_one_shot_turn(sid: str, state: dict, content: str,
         await _check_failed_turn(state, conversation_id, env, "TURN_TIMEOUT")
         yield {
             "type": "assistant",
-            "message": {"role": "assistant", "content": [{
-                "type": "text",
-                "text": f"The turn was still running after {int(deadline or 0)}"
-                        " seconds and was stopped.",
-            }]},
+            "message": {"role": "assistant",
+                        "content": [{"type": "text", "text": stopped_because}]},
         }
         yield {"type": "result", "session_id": conversation_id,
                "stop_reason": "timeout", "is_error": True,

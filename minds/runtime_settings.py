@@ -98,22 +98,24 @@ SETTINGS: tuple[Setting, ...] = (
     ),
     Setting(
         key="turn_timeout_seconds",
-        label="Turn timeout",
+        label="Stalled turn timeout",
         kind=NUMBER,
         minimum=0,
         maximum=86_400,
         harnesses=("dsh_cli",),
         help=(
-            "How long one dispatch may run before it is killed, in seconds."
-            " Zero means no bound at all — the only automatic recovery from a"
-            " genuinely hung model request goes with it."
+            "How long a turn may go with nothing happening before it is"
+            " stopped as stalled, in seconds. A turn that keeps working is"
+            " never stopped for its length. Zero means no bound at all — the"
+            " only automatic recovery from a genuinely hung model request"
+            " goes with it."
         ),
         comment=(
-            "# How long one dispatch may run, in seconds. Zero means no bound"
-            " at all.",
-            "# A goal-driven dispatch is many model turns in one process, so"
-            " this is",
-            "# sized for the job rather than for a single reply.",
+            "# How long a turn may be silent before it is stopped as stalled,"
+            " in seconds.",
+            "# A turn that keeps working is never stopped for its length. Zero"
+            " means no",
+            "# bound at all.",
         ),
     ),
     Setting(
