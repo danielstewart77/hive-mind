@@ -32,7 +32,11 @@ def real_tools(scratch_database, monkeypatch):
     port = free_port()
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+        # The guard folder comes first: its sitecustomize refuses any
+        # connection that is not to this machine, in the tools process itself.
+        "PYTHONPATH": os.pathsep.join(
+            [str(Path(__file__).parent / "no_network"),
+             os.environ.get("PYTHONPATH", "")]),
         "HIVE_DATABASE_URL": scratch_database.dsn,
         "HIVE_SITE_PUBLIC_URL": "https://site.test",
         "COMMS_URL": "http://127.0.0.1:9",

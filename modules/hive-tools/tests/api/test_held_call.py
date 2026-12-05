@@ -320,3 +320,37 @@ async def test_a_mind_of_a_person_who_is_not_an_administrator_is_refused_before_
     waiting = (await client.get("/hitl/waiting",
                                 headers=bearer(keys["daniel"]))).json()["waiting"]
     assert waiting == []
+
+
+async def test_a_yes_for_a_closed_tool_after_the_mind_changed_hands_runs_nothing_and_is_not_read_as_a_no(
+        db_conn: RawSQL, held_for_five_minutes: None) -> None:
+    """ada, daniel's mind, asks to use the browser and waits. She then changes
+    hands to sam, who is no administrator, and daniel says yes. The browser
+    does not run. ada is told the yes was not used and why, not that daniel
+    refused; daniel is told his yes was recorded and will not be used."""
+    from hive_data import core
+
+    keys = await _mind_and_people(db_conn)
+    _, client = await an_app()
+    await store.set_setting("browser_navigate", "on", 5)
+    call = asyncio.create_task(client.post(
+        "/browser/navigate", json={"url": "https://example.invalid/"},
+        headers=bearer(keys["ada"])))
+    request_id = await the_waiting_request(5.0)
+    now = time.time()
+    await core.upsert_mind(mind_id="m-ada", name="ada", gateway_url="http://x",
+                           model="m", harness="h", registered_at=now,
+                           last_seen=now, owner="sam")
+
+    decided = await client.post(
+        f"/hitl/{request_id}/respond", json={"action": "approve"},
+        headers=bearer(keys["daniel"]))
+    reply = await asyncio.wait_for(call, 5)
+
+    assert reply.status_code == 403
+    assert "A person approved this request, but it was not used" in reply.json()["detail"]
+    assert "ada belongs to sam, who is not an administrator" in reply.json()["detail"]
+    assert "denied" not in reply.json()["detail"]
+    assert decided.json()["status"] == "approved"
+    assert "nothing will run" in decided.json()["note"]
+    assert (await store.request(request_id))["status"] == "approved"

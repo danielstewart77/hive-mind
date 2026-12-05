@@ -216,3 +216,77 @@ async def test_a_yes_given_after_the_account_was_connected_again_runs_nothing_an
     assert reply.status_code == 403
     assert "connection changed while this request waited" in reply.json()["detail"]
     assert built == []
+
+
+async def test_a_renewal_whose_new_token_could_not_be_saved_stops_the_connection_in_words(
+        db_conn: RawSQL) -> None:
+    """LinkedIn hands back a new renewal token and spends the old one. If the
+    hive cannot save the new one, the connection is marked stopped with that
+    reason, so the person's page and the mind say so instead of "try again"."""
+    import json
+
+
+    ids = await connect_accounts("erin", ("linkedin",))
+    pid = await _person_id("erin")
+
+    async def renew(row):
+        info = json.loads(row["token"])
+        return json.dumps({**info, "refresh_token": "the-new-one"})
+
+    async def cannot_save(*_a, **_k):
+        raise OSError("database went away")
+
+    with patch.object(tools, "refresh_connection", cannot_save):
+        with pytest.raises(store.ConnectionStopped) as stopped:
+            await store.renewed_connection(
+                pid, "linkedin", lambda row: False, renew)
+
+    row = await tools.connection(pid, "linkedin")
+    assert "could not save the new sign-in" in str(stopped.value)
+    assert row["broken_at"] is not None
+    assert "could not save the new sign-in" in row["broken_reason"]
+    assert ids["linkedin"] == row["id"]
+
+
+async def test_a_renewal_that_finds_the_account_disconnected_does_not_let_the_call_run(
+        db_conn: RawSQL) -> None:
+    """erin disconnects while a renewal of her sign-in is under way. The renewal
+    keeps nothing, and the call that waited on it is not given a sign-in."""
+    await connect_accounts("erin", ("gmail",))
+    pid = await _person_id("erin")
+
+    async def renew_while_disconnecting(row):
+        await tools.remove_connection(pid, "gmail")
+        return row["token"]
+
+    got = await store.renewed_connection(
+        pid, "gmail", lambda row: False, renew_while_disconnecting)
+
+    assert got is None
+    assert await tools.connection(pid, "gmail") is None
+
+
+async def _person_id(username: str) -> int:
+    return int((await core.get_user(username))["id"])
+
+
+def test_a_google_renewal_gives_up_on_google_after_the_time_allowed() -> None:
+    """A Google that hangs must not hold the renewal's lock and database
+    connection for google-auth's two minutes: the transport used for a renewal
+    carries the tools' own limit."""
+    import connections
+
+    seen: dict = {}
+
+    class Session:
+        def close(self): ...
+
+        def request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            raise OSError("stopped here: nothing leaves this machine")
+
+    transport = connections.timed_request(Session())
+    with pytest.raises(Exception):
+        transport("https://token.invalid/", method="POST", body=b"")
+
+    assert seen["timeout"] == connections.RENEW_SECONDS

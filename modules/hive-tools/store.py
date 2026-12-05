@@ -255,14 +255,39 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
             if row is None or row["broken_at"] is not None or fresh(row):
                 return row
             new = await renew(row)
-            await tools.refresh_connection(row["id"], new, int(time.time()),
-                                           unit=_live())
+            try:
+                kept = await tools.refresh_connection(
+                    row["id"], new, int(time.time()), unit=_live())
+            except Exception as exc:  # noqa: BLE001 - said in words below
+                if _renewal_token(new) != _renewal_token(row["token"]):
+                    # The account handed back a new renewal token and the old
+                    # one no longer works; the new one was not kept. Trying
+                    # again would only be refused, so the connection is
+                    # stopped now, with the reason, and the person and the
+                    # mind are told it rather than "try again".
+                    raise ConnectionStopped(
+                        "the account renewed it but the hive could not save "
+                        "the new sign-in, so the old one no longer works") from exc
+                raise
+            if int(kept["rows"]) != 1:
+                # Disconnected (or made again) while this renewal ran: the
+                # call that waited on it does not go on.
+                return None
             return {**row, "token": new}
     except ConnectionStopped as exc:
         stopped = exc
     assert row is not None
     await break_connection(int(row["id"]), str(stopped))
     raise stopped
+
+
+def _renewal_token(sign_in: Any) -> Any:
+    """The renewal token inside a stored sign-in, or None when unreadable."""
+    import json
+    try:
+        return json.loads(str(sign_in)).get("refresh_token")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ------------------------------------------------------------------- tokens

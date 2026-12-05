@@ -231,6 +231,15 @@ async def _gate(
                     owner=account.owner, name=_NAMES[service],
                     holder=caller_mind))
             use_account(now_account)
+        else:
+            # A closed tool: the yes was given while the mind was an
+            # administrator's. If it has changed hands since, nothing runs.
+            from auth_api import owner_refusal
+            refused = await owner_refusal(caller_mind)
+            if refused:
+                raise HTTPException(status_code=403, detail=(
+                    f"A person approved this request, but it was not used: "
+                    f"{refused}"))
         return caller_mind
     await _unconfirm_stuck()
     # A person who denied it plainly knew of it, so a notice the bot had not
@@ -520,23 +529,23 @@ async def respond_to_hitl(
             "spelling of approve denied the request and answered 200.") \
             from None
     now = _now()
+    earns_no_grant = False
 
     if new_status == "approved":
-        # Asked again at the decision, not only when the call was made: a
-        # request raised before a mind's owner changed, or before the account
-        # it would use was disconnected or connected again, must not run one
-        # person's account for another's mind. Such a request is denied,
-        # never run.
+        # Asked again at the decision: a request on one of the closed tools
+        # made before the mind's owner changed must not run for a mind of
+        # someone who is not an administrator. The person's yes is still
+        # recorded as a yes; it is not turned into a no. The held call looks
+        # again when the yes arrives, runs nothing and tells the mind in words
+        # that say so, and no standing permission is made from it.
         from auth_api import owner_refusal
 
         pending = await store.request(request_id)
         if (pending is not None and pending.get("owner") is None
                 and await owner_refusal(str(pending.get("caller_mind") or ""))):
-            new_status = "denied"
-        # A request made on a person's own account is not turned into a
-        # denial here: the held call looks again when the yes arrives and
-        # refuses in words that say the account changed, so the mind is not
-        # told the person said no when they said yes.
+            earns_no_grant = True
+        # A request made on a person's own account is likewise left a yes:
+        # the held call looks again and says the account changed.
     async with store.transaction():
         row = await store.decide_request(request_id, new_status, now, now,
                                          decided_by)
@@ -553,7 +562,7 @@ async def respond_to_hitl(
                         "current_status": existing["status"]}
             return {"error": "already_resolved", "current_status": "expired"}
 
-        if new_status == "approved":
+        if new_status == "approved" and not earns_no_grant:
             setting = await store.setting(row["tool_name"])
             if setting and setting["mode"] == "sudo":
                 timeout_minutes = int(setting["sudo_timeout_minutes"])
@@ -570,6 +579,11 @@ async def respond_to_hitl(
         "decided_at": now,
         "decided_by": decided_by,
     }
+    if earns_no_grant:
+        result["note"] = (
+            "Your yes is recorded, but the mind that asked now belongs to "
+            "someone who is not an administrator, so this tool is closed to "
+            "it: nothing will run, and the mind is told so.")
     # The call that asked is held open on this request: wake it to read the
     # decision. Only after the decision has committed.
     wake = _WAKE.get(request_id)

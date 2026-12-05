@@ -5687,6 +5687,8 @@ async def approval_decision(request: Request, request_id: str, action: str = For
         "POST", f"/hitl/{urllib.parse.quote(request_id, safe='')}/respond",
         {"action": action})
     notice = ""
+    if response.status_code == 200 and response.json().get("note"):
+        notice = str(response.json()["note"])
     if response.status_code == 409:
         notice = "This request was already decided or has expired; nothing was changed."
     elif response.status_code >= 400 and response.status_code not in (403, 404):
@@ -5701,7 +5703,16 @@ async def approval_decision(request: Request, request_id: str, action: str = For
 
 _CONNECT_NOTICES = {
     "connected": "Connected.",
-    "disconnected": "Disconnected. Your minds are refused from their next request.",
+    "disconnected-google": (
+        "Disconnected. Your minds are refused from their next request, and the "
+        "hive has deleted its copy of your Google sign-in. Google has not been "
+        "told: the hive still shows as having access in your Google account "
+        "under third-party access, until you remove it there yourself."),
+    "disconnected-linkedin": (
+        "Disconnected. Your minds are refused from their next request, and the "
+        "hive has deleted its copy of your LinkedIn sign-in. LinkedIn has not "
+        "been told: the hive still shows as having access in your LinkedIn "
+        "settings under permitted services, until you remove it there yourself."),
 }
 
 
@@ -5855,7 +5866,7 @@ async def connections_disconnect(request: Request, name: str):
             error="Could not disconnect just now, so it is still connected. "
                   "Try again.")
     log_event(log, "connections.disconnected", **_actor_fields(user), provider=key)
-    return RedirectResponse(url="/connections?notice=disconnected", status_code=303)
+    return RedirectResponse(url=f"/connections?notice=disconnected-{key}", status_code=303)
 
 
 # Curate and export walk the whole corpus; on a corpus of ~9k turns curation

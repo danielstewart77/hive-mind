@@ -21,6 +21,9 @@ from store import ConnectionStopped
 
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 
+#: How long Google, or LinkedIn, is given to answer a renewal.
+RENEW_SECONDS = 15
+
 #: How long before it runs out a LinkedIn sign-in is renewed.
 LINKEDIN_RENEW_BEFORE_SECONDS = 60
 
@@ -58,6 +61,21 @@ def google_is_fresh(row: dict[str, Any]) -> bool:
         and not creds.expired
 
 
+def timed_request(session: Any = None) -> Any:
+    """Google's transport for a renewal, giving up on Google after
+    RENEW_SECONDS. The renewal runs under the database's lock inside a
+    transaction, so a Google that hangs would otherwise hold both for
+    google-auth's two minutes."""
+    from google.auth.transport.requests import Request
+
+    class _Timed(Request):
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            kwargs["timeout"] = RENEW_SECONDS
+            return super().__call__(*args, **kwargs)
+
+    return _Timed(session=session)
+
+
 async def renew_google(row: dict[str, Any]) -> str:
     """The renewed Google sign-in, as text. Google answering that the
     renewal token is no good (withdrawn, or expired) stops the connection;
@@ -65,7 +83,6 @@ async def renew_google(row: dict[str, Any]) -> str:
     import asyncio
 
     from google.auth.exceptions import RefreshError, TransportError
-    from google.auth.transport.requests import Request
 
     try:
         creds = google_credentials(str(row["token"]), [])
@@ -75,7 +92,7 @@ async def renew_google(row: dict[str, Any]) -> str:
     if not creds.refresh_token:
         raise ConnectionStopped("Google gave no way to renew it")
     try:
-        await asyncio.to_thread(creds.refresh, Request())
+        await asyncio.to_thread(creds.refresh, timed_request())
     except RefreshError as exc:
         # Only Google saying the grant itself is no good stops a connection.
         # A busy or failing Google is not the person's doing and is retried.
@@ -120,7 +137,7 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
         raise ConnectionStopped(
             "its access has run out and LinkedIn gave no way to renew it")
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=RENEW_SECONDS) as client:
             resp = await client.post(
                 LINKEDIN_TOKEN_URL,
                 data={"grant_type": "refresh_token", "refresh_token": refresh,
