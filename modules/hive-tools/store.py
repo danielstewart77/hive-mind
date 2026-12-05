@@ -15,6 +15,7 @@ once, on top of these operations.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import os
 from typing import Any
@@ -278,8 +279,12 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
             return {**row, "token": new}
     except ConnectionStopped as exc:
         stopped = exc
-    except Exception as exc:  # noqa: BLE001 - the commit itself failed
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
+        # The commit itself failed, or the call was cancelled mid-renewal.
         if not rotated:
+            raise
+        if isinstance(exc, asyncio.CancelledError):
+            await asyncio.shield(_break_in_words(row))
             raise
         # The account renewed and handed back a new renewal token, and the
         # write did not commit: the old one is spent and the new one is gone.
@@ -288,8 +293,25 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
             "sign-in, so the old one no longer works")
         stopped.__cause__ = exc
     assert row is not None
-    await break_connection(int(row["id"]), str(stopped))
+    try:
+        await break_connection(int(row["id"]), str(stopped))
+    except Exception:  # noqa: BLE001 - said in the log; the mind is told below
+        import logging
+        logging.getLogger(__name__).error(
+            "could not mark connection %s stopped (%s)", row["id"], stopped,
+            exc_info=True)
     raise stopped
+
+
+async def _break_in_words(row: Row) -> None:
+    try:
+        await break_connection(int(row["id"]), (
+            "the account renewed it but the hive could not save the new "
+            "sign-in, so the old one no longer works"))
+    except Exception:  # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).error(
+            "could not mark connection %s stopped", row["id"], exc_info=True)
 
 
 def _renewal_token(sign_in: Any) -> Any:

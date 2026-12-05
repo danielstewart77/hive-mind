@@ -152,19 +152,24 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
             "access was withdrawn or has expired")
     if resp.status_code != 200:
         raise Unreachable(f"LinkedIn answered {resp.status_code} to the renewal")
+    data = _safe_json(resp)
+    access = data.get("access_token") if isinstance(data, dict) else None
     try:
-        data = resp.json()
-        now = int(time.time())
-        access = data["access_token"]
-        expires_at = now + int(data.get("expires_in", 5184000))
-    except (ValueError, KeyError, TypeError) as exc:
-        if isinstance(data := _safe_json(resp), dict) and data.get("refresh_token"):
+        expires_in = int(data.get("expires_in", 5184000)) if isinstance(data, dict) else 0
+    except (TypeError, ValueError):
+        expires_in = 0
+    if not (isinstance(access, str) and access.strip()) or expires_in <= 0:
+        newer = data.get("refresh_token") if isinstance(data, dict) else None
+        if newer and newer != refresh:
+            # LinkedIn spent the old renewal token and handed back a new one
+            # in an answer that cannot be used: nothing can renew it now.
             raise ConnectionStopped(
                 "LinkedIn renewed it but its answer could not be read, so "
-                "the old sign-in no longer works") from exc
-        raise Unreachable("LinkedIn's answer to the renewal could not be read") from exc
+                "the old sign-in no longer works")
+        raise Unreachable("LinkedIn's answer to the renewal could not be read")
+    now = int(time.time())
     info["access_token"] = access
-    info["expires_at"] = expires_at
+    info["expires_at"] = now + expires_in
     if data.get("refresh_token"):
         info["refresh_token"] = data["refresh_token"]
     return json.dumps(info)

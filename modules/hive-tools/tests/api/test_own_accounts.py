@@ -318,3 +318,82 @@ async def test_a_renewal_whose_commit_fails_after_the_token_rotated_stops_the_co
 
     assert "could not save the new sign-in" in str(stopped.value)
     assert (await tools.connection(pid, "linkedin"))["broken_at"] is not None
+
+
+def _linkedin_answers(status: int, body):
+    """LinkedIn's end of the wire: the one place the process stops being ours."""
+    import httpx
+
+    real = httpx.AsyncClient
+
+    def handler(request):
+        if isinstance(body, (dict, list)):
+            return httpx.Response(status, json=body)
+        return httpx.Response(status, content=body)
+
+    def make(*a, **k):
+        return real(*a, transport=httpx.MockTransport(handler), **k)
+
+    return patch("httpx.AsyncClient", make)
+
+
+async def _renew_linkedin_with(status: int, body) -> str:
+    import json
+
+    import connections
+
+    row = {"token": json.dumps({
+        "access_token": "old", "refresh_token": "R1", "client_id": "c",
+        "client_secret": "s", "expires_at": 0})}
+    with _linkedin_answers(status, body):
+        return await connections.renew_linkedin(row)
+
+
+async def test_a_linkedin_answer_that_spent_the_old_token_but_cannot_be_used_stops_the_connection() -> None:
+    import connections
+
+    with pytest.raises(store.ConnectionStopped) as stopped:
+        await _renew_linkedin_with(200, {"access_token": None, "refresh_token": "R2"})
+    assert "could not be read" in str(stopped.value)
+
+
+async def test_a_linkedin_answer_that_cannot_be_used_and_kept_the_old_token_is_only_unreachable() -> None:
+    import connections
+
+    for body in ({"access_token": "n", "refresh_token": "R1", "expires_in": "x"},
+                 b"not json at all"):
+        with pytest.raises(connections.Unreachable):
+            await _renew_linkedin_with(200, body)
+
+
+async def test_a_linkedin_answer_with_a_usable_sign_in_is_kept_with_its_new_renewal_token() -> None:
+    import json
+
+    kept = json.loads(await _renew_linkedin_with(
+        200, {"access_token": "new", "refresh_token": "R2", "expires_in": 3600}))
+    assert (kept["access_token"], kept["refresh_token"]) == ("new", "R2")
+
+
+async def test_a_commit_that_fails_on_a_renewal_that_kept_the_same_token_is_not_a_stop(
+        db_conn: RawSQL) -> None:
+    """Nothing was lost, so the failure goes on as it was and the connection
+    is not marked stopped."""
+    await connect_accounts("erin", ("gmail",))
+    pid = await _person_id("erin")
+
+    async def renew(row):
+        return row["token"]
+
+    real = store.transaction
+
+    class FailingCommit(real):
+        async def __aexit__(self, et, ev, tb):
+            await super().__aexit__(et, ev, tb)
+            if et is None:
+                raise OSError("commit failed")
+
+    with patch.object(store, "transaction", FailingCommit):
+        with pytest.raises(OSError):
+            await store.renewed_connection(pid, "gmail", lambda row: False, renew)
+
+    assert (await tools.connection(pid, "gmail"))["broken_at"] is None
