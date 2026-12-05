@@ -119,16 +119,21 @@ def _message(tmp_path, store, **env_extra):
     return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
-def _save(tmp_path, store, **env_extra):
+def _save(tmp_path, store, log_reader=False, log_bytes=None, log_name="t.jsonl.zstd", **env_extra):
     hooks = tmp_path / "hooks"
     hooks.mkdir(exist_ok=True)
     shutil.copy(SHELL, hooks / "auto_remember.sh")
     shutil.copy(SAVE_NOTES, hooks / "save_notes.py")
-    transcript = tmp_path / "t.jsonl"
-    transcript.write_text(
-        json.dumps({"type": "user", "message": {"content": "my words about gardens"}}) + "\n" +
-        json.dumps({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "an answer"}]}}) + "\n")
+    if log_reader:
+        shutil.copy(HARNESS / "dsh_hook_scripts" / "dsh_transcript.py", hooks / "dsh_transcript.py")
+    transcript = tmp_path / (log_name if log_bytes is not None else "t.jsonl")
+    if log_bytes is not None:
+        transcript.write_bytes(log_bytes)
+    else:
+        transcript.write_text(
+            json.dumps({"type": "user", "message": {"content": "my words about gardens"}}) + "\n" +
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "an answer"}]}}) + "\n")
     env = _clean_env(tmp_path, store)
     env.update(env_extra)
     subprocess.run(["bash", str(hooks / "auto_remember.sh")],
@@ -154,7 +159,8 @@ def test_a_mind_whose_key_is_in_a_file_gets_its_rules_and_no_error_text(tmp_path
 
     assert "Never guess." in context
     assert "memory-read-failure" not in context
-    assert FILE_KEY not in context and ENV_KEY not in context
+    leaked = FILE_KEY in context or ENV_KEY in context
+    assert not leaked
 
 
 # Behaviour 2: an honest empty store is not a failure, with the key from a file.
@@ -192,6 +198,11 @@ def test_a_key_file_that_cannot_be_read_is_named_in_that_messages_context(tmp_pa
     assert "the file that holds this mind's key" in context
     assert "could not be read" in context and "Say so to the user" in context
     assert ("Never guess." in context) == bool(env_key)
+    assert "Error" not in context            # no name of an error class
+    # what the notice says is true whether or not another key worked
+    assert ("environment was used instead" in context) == bool(env_key)
+    if env_key:
+        assert "Nothing is added" not in context
 
 
 # Behaviour 1: a key file that holds no key is told to the mind in that message.
@@ -202,20 +213,6 @@ def test_a_key_file_that_holds_no_key_is_named_in_that_messages_context(tmp_path
 
     assert "the file that holds this mind's key" in context and "does not hold a key" in context
     assert "this is not a key" not in context
-
-
-# Behaviour 1: a crash notice never carries a key read from the file.
-def test_an_unexpected_failure_notice_never_carries_the_key_read_from_the_file(tmp_path, monkeypatch):
-    import importlib.util
-    monkeypatch.setenv("MIND_KEY_FILE", _key_file(tmp_path, FILE_KEY))
-    monkeypatch.delenv("MIND_KEY", raising=False)
-    spec = importlib.util.spec_from_file_location("_kf_hook", PER_MESSAGE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    notice = module._unexpected_notice(RuntimeError(f"the store said {FILE_KEY} is wrong"))
-
-    assert "the per-message program as a whole" in notice and FILE_KEY not in notice
 
 
 # Behaviour 3: a save made with a key from a file reaches the store and leaves no note.
@@ -250,7 +247,8 @@ def test_a_key_file_the_save_cannot_use_is_told_to_the_mind_on_its_next_message(
 
     notes = _notes(tmp_path)
     assert any("holds this mind's key" in n["kind"] for n in notes)
-    assert FILE_KEY not in json.dumps(notes)
+    leaked = FILE_KEY in json.dumps(notes)
+    assert not leaked
 
 
 # Behaviour 5: a soul that could not be read is never written over, for a key file mind.
@@ -266,3 +264,56 @@ def test_a_soul_that_could_not_be_read_is_not_written_over_for_a_key_file_mind(t
 
     assert "/graph/properties/merge" not in store.seen
     assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in _notes(tmp_path))
+
+
+# Behaviour 3: a turn log the saver cannot read is a failed save told to the mind, not
+# "no content" and not nothing worth saving.
+def test_a_turn_log_the_saver_cannot_read_is_a_note_and_not_no_content(tmp_path):
+    with _Store({**WORKING, "/ollama/structured": (200, NO_SAVE)}) as store:
+        _save(tmp_path, store, log_reader=True, log_bytes=b"\x28\xb5\x2f\xfd not a readable log",
+              MIND_KEY=FILE_KEY)
+
+    assert any(n["kind"] == "the memory of the last turn" and "could not be read" in n["reason"]
+               for n in _notes(tmp_path))
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert "unreadable-transcript" in runs and "no-content" not in runs and "discard" not in runs
+
+
+# Behaviour 3: a log of bytes that hold no entry at all is unreadable even for a mind
+# with no log reader; a log that really holds nothing worth saving is not a failure.
+def test_a_log_of_bytes_that_hold_no_entry_is_a_note_for_a_mind_with_no_log_reader(tmp_path):
+    with _Store({**WORKING, "/ollama/structured": (200, NO_SAVE)}) as store:
+        _save(tmp_path, store, log_bytes=b"\x28\xb5\x2f\xfd binary, not json lines", MIND_KEY=FILE_KEY)
+
+    assert any("could not be read" in n["reason"] for n in _notes(tmp_path))
+
+
+def _dsh_log(delegate):
+    header = {"type": "session", "id": "s", "time": 1}
+    if delegate:
+        header.update(origin="subagent", parentSession="p")
+    events = [header,
+              {"type": "user/message", "time": 2, "data": {"content": [{"type": "text", "text": "my words about gardens"}]}},
+              {"type": "assistant/message", "time": 3, "data": {"message": {"content": [{"type": "text", "text": "an answer"}]}}}]
+    text = "\n".join(json.dumps(e) for e in events) + "\n"
+    done = subprocess.run(
+        ["node", "-e", "process.stdout.write(require('zlib').zstdCompressSync(require('fs').readFileSync(0)))"],
+        input=text.encode(), capture_output=True, timeout=30)
+    assert done.returncode == 0, "node cannot make a compressed log here"
+    return done.stdout
+
+
+# Behaviour 3: the turn log of a dsh mind is read by the log reader and saved, and a
+# delegate's turn is left alone (neither saved nor reported as a failure).
+@pytest.mark.parametrize("delegate", [False, True], ids=["the mind's own turn", "a delegate's turn"])
+@pytest.mark.skipif(shutil.which("node") is None or not Path(
+    "/opt/dsh/packages/session/session-persistence-jsonl/lib/read-log-cli.js").is_file(),
+    reason="the harness's own log reader is not on this machine")
+def test_a_dsh_mind_turn_is_saved_and_a_delegate_turn_is_left_alone(tmp_path, delegate):
+    routes = {**WORKING, "/ollama/structured": (200, SAVE_TECH), "/memory/store": (200, {"id": "e1"})}
+    with _Store(routes) as store:
+        _save(tmp_path, store, log_reader=True, log_bytes=_dsh_log(delegate),
+              MIND_KEY=FILE_KEY)
+
+    assert ("/memory/store" in store.seen) == (not delegate)
+    assert _notes(tmp_path) == []

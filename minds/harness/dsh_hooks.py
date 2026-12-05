@@ -311,7 +311,7 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
         replaced.append(name)
     encoded = json.dumps(_with_memory_timeout(config), indent=2) + "\n"
     if encoded != original:
-        config_path.write_text(encoded)
+        hook_install.write_text_whole(config_path, encoded)
     return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original,
             "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir)}
 
@@ -340,8 +340,9 @@ def write_hooks(mind: str, minds_dir: Path,
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for script in SCRIPTS:
         target = hooks_dir / script
-        shutil.copyfile(SCRIPTS_DIR / script, target)
-        target.chmod(0o755)
+        if target.is_file() and _digest(target) != _digest(SCRIPTS_DIR / script):
+            hook_install.keep(target)
+        hook_install.replace_whole(SCRIPTS_DIR / script, target)
     in_container = (container_hooks_dir or
                     (str(dsh_home) if home is not None else
                      f"{container_minds_dir.rstrip('/')}/{mind}/.dsh/hooks"))
@@ -364,7 +365,7 @@ def write_hooks(mind: str, minds_dir: Path,
         encoded = json.dumps(generated, indent=2) + "\n"
         written = True
     if written:
-        config_path.write_text(encoded)
+        hook_install.write_text_whole(config_path, encoded)
     missing = missing_hook_paths(json.loads(encoded), Path(minds_dir)) if home is None else []
     return {
         "missing_paths": missing,

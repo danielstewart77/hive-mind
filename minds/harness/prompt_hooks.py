@@ -233,10 +233,10 @@ def set_memory_timeout(mind_dir: Path, kind: str) -> bool:
                     lines.insert(i + 1, f"timeout = {MEMORY_TIMEOUT_SECONDS}")
             i += 1
         new = "\n".join(lines)
-    path.write_text(new)
+    hook_install.write_text_whole(path, new)
     again, problem = _memory_timeouts(path, kind)
     if problem or any(t != MEMORY_TIMEOUT_SECONDS for t in again):
-        path.write_text(text)
+        hook_install.write_text_whole(path, text, keep_old=False)
         raise ValueError(f"{path}: the timeout could not be set (the file was left as it was)")
     return True
 

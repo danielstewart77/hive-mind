@@ -165,7 +165,9 @@ def test_a_refused_memory_save_leaves_a_note_naming_what_and_why_not_the_turns_w
     assert len(notes) == 1
     assert "about the system" in notes[0]["kind"] and "refused" in notes[0]["reason"]
     assert notes[0]["at"].endswith("Z")
-    assert "gardens" not in json.dumps(notes) and KEY not in json.dumps(notes)
+    shown = json.dumps(notes)
+    leaked = KEY in shown
+    assert "gardens" not in shown and not leaked
 
 
 def test_a_judging_model_that_errors_is_a_failure_note_never_nothing_worth_saving(tmp_path):
@@ -370,7 +372,8 @@ def test_a_key_in_a_reason_never_reaches_a_note(tmp_path, monkeypatch):
 
     path = save_notes.write_note(folder, "conv1", "a memory", f"it failed with {KEY} inside")
 
-    assert KEY not in path.read_text()
+    leaked = KEY in path.read_text()
+    assert not leaked
 
 
 def test_the_install_command_puts_the_save_program_and_its_notes_beside_the_per_message_one(tmp_path):

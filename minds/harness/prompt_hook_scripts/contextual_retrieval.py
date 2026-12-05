@@ -233,14 +233,20 @@ def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
         raise Failed(_reason(exc, bearer), _kind(exc)) from exc
 
 
-def failure_notice(failures: dict[str, str]) -> str:
-    """The short plain-words notice that goes first in the message's context."""
+def failure_notice(failures: dict[str, str], *, nothing_added: bool = True) -> str:
+    """The short plain-words notice that goes first in the message's context.
+
+    ``nothing_added`` is true when each thing named is something the message is
+    missing; a notice about a fault that may not have cost the message anything
+    does not say so."""
     lines = ["<memory-read-failure>",
              "On this message the hive could not fetch part of what it adds to "
-             "your context:"]
+             "your context:" if nothing_added else
+             "On this message the hive found a fault in how it reaches its memory:"]
     lines += [f"- {what}: {why}" for what, why in failures.items()]
-    lines.append("Nothing is added for those. This is a fault, not how things are "
-                 "meant to be. Say so to the user in your reply so it can be fixed.")
+    lines.append(("Nothing is added for those. " if nothing_added else "") +
+                 "This is a fault, not how things are meant to be. Say so to the "
+                 "user in your reply so it can be fixed.")
     lines.append("</memory-read-failure>")
     return "\n".join(lines)
 
@@ -376,7 +382,7 @@ def _key_file_state() -> tuple[str, str]:
         with open(path, encoding="utf-8") as stream:
             value = stream.readline().strip()
     except (OSError, UnicodeDecodeError) as exc:
-        return "", f"it could not be read ({type(exc).__name__})"
+        return "", "it could not be read"
     if re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,4096}", value):
         return value, ""
     return "", "it does not hold a key"
@@ -397,11 +403,11 @@ def _key_file_notice() -> str:
     _key, problem = _key_file_state()
     if not problem:
         return ""
-    fallback = ("the key from this mind's environment was used instead"
-                if os.environ.get("MIND_KEY", "").strip()
-                else "this mind has no other key, so nothing could be fetched")
-    return failure_notice({"the file that holds this mind's key":
-                           f"{problem}, so {fallback}"})
+    if os.environ.get("MIND_KEY", "").strip():
+        why = f"{problem}; the key from this mind's environment was used instead"
+    else:
+        why = f"{problem}, and this mind has no other key, so nothing could be fetched"
+    return failure_notice({"the file that holds this mind's key": why}, nothing_added=False)
 
 
 def _load_env() -> None:

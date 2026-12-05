@@ -94,7 +94,12 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     # printf is a shell builtin, so no process is started with the key in it.
     _lucent_header() { printf 'Authorization: Bearer %s\n' "$LUCENT_TOKEN"; }
     _tools_header()  { printf 'Authorization: Bearer %s\n' "$HIVE_TOOLS_TOKEN"; }
-    SPECS_DIR="${SPECS_DIR:-$MIND_ROOT/specs/data-classes}"
+    # The data-class specs: named, else the mind's own folder, else the hive's
+    # (a container mind's folder sits two levels under the hive's).
+    if [ -z "${SPECS_DIR:-}" ]; then
+        if [ -d "$MIND_ROOT/specs/data-classes" ]; then SPECS_DIR="$MIND_ROOT/specs/data-classes"
+        else SPECS_DIR="$MIND_ROOT/../../specs/data-classes"; fi
+    fi
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
     if [ -z "${MIND_NAME:-}" ] || [ -z "${MIND_ID:-}" ]; then
         # Never a silent exit: the next message says this mind has no identity set.
@@ -116,6 +121,57 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     mkdir -p "$RUN_DIR"
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
+
+    # The turn log in the shape the reader below expects. A dsh mind's log is a
+    # compressed container that jq reads as binary, and a delegate's turns are
+    # logged beside the mind's own; the log reader that comes with the mind's
+    # hooks (dsh_transcript.py, in this folder or in its .dsh/hooks folder)
+    # answers both. A mind with no such reader has a plain log, read as it is.
+    # A log that cannot be read is a failed save, told to the mind on its next
+    # message, never recorded as "no content".
+    ORIGINAL_TRANSCRIPT="$TRANSCRIPT_PATH"
+    trap '[ "$TRANSCRIPT_PATH" != "$ORIGINAL_TRANSCRIPT" ] && rm -f "$TRANSCRIPT_PATH"' EXIT
+    LOG_READER=""
+    for _d in "$HOOK_DIR" "$MIND_ROOT/.dsh/hooks"; do
+        # the copy that can say whose turn a log is (an older copy cannot)
+        grep -q "def log_origin" "$_d/dsh_transcript.py" 2>/dev/null && { LOG_READER="$_d"; break; }
+    done
+    if [ -n "$LOG_READER" ]; then
+        ORIGIN=$(printf '%s' "$EVENT" | python3 -c "
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import dsh_transcript
+print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
+" "$LOG_READER" 2>/dev/null)
+        case "$ORIGIN" in
+            delegate) rm -rf "$RUN_DIR"; exit 0 ;;   # a delegate's turn is not the mind's own words
+            mind) ;;
+            *)
+                _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+                    '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+                _note "the memory of the last turn" "the record of the turn could not be read"
+                rm -rf "$RUN_DIR"
+                exit 0 ;;
+        esac
+        RESOLVED=$(printf '%s' "$EVENT" | python3 "$LOG_READER/dsh_transcript.py" 2>/dev/null)
+        if [ -z "$RESOLVED" ] || [ ! -r "$RESOLVED" ]; then
+            _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+                '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+            _note "the memory of the last turn" "the record of the turn could not be read"
+            rm -rf "$RUN_DIR"
+            exit 0
+        fi
+        TRANSCRIPT_PATH="$RESOLVED"
+    fi
+    # Whatever the reader was, a log that holds bytes and no readable entry is
+    # unreadable, not empty.
+    if [ -s "$TRANSCRIPT_PATH" ] && [ -z "$(jq -c 'select(type == "object")' "$TRANSCRIPT_PATH" 2>/dev/null | head -n 1)" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+        _note "the memory of the last turn" "the record of the turn could not be read"
+        rm -rf "$RUN_DIR"
+        exit 0
+    fi
 
     # PARSE — last real user + last assistant text content
     LAST_USER=$(jq -c 'select(.type == "user"
@@ -324,7 +380,10 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     # The "fits KG schema?" gate is the only drop signal beyond presence —
     # if the chunk would be a typed node/edge, structured writes are the
     # job of an explicit in-turn skill, not the autonomous sweep.
-    FEEDBACK_SPEC=$(cat "$SPECS_DIR/feedback.md")
+    FEEDBACK_SPEC=$(cat "$SPECS_DIR/feedback.md" 2>/dev/null)
+    if [ -z "$FEEDBACK_SPEC" ]; then
+        _note "the memory of the last turn" "the description of what is worth saving could not be read, so this turn was judged without it"
+    fi
 
     # --- Fetch KG schema and format as a compact <kg-schema> block ---
     KG_SCHEMA_RESP=$(curl -sS -f -m 5 -G -H @<(_lucent_header) "$LUCENT_URL/graph/schema" 2>/dev/null)

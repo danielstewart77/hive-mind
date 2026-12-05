@@ -102,7 +102,8 @@ def test_a_refused_rules_fetch_names_the_missing_rules_and_why_in_that_message(h
     assert "your behaviour rules" in context
     assert "refused this mind's key" in context and "Invalid token" in context
     assert "Say so to the user" in context
-    assert KEY not in context
+    leaked = KEY in context   # a failure prints this flag, never the text that might hold a key
+    assert not leaked
     # The fetches that worked still arrive.
     assert "likes tea" in context
 
@@ -145,7 +146,8 @@ def test_a_store_that_cannot_be_reached_is_named_and_the_message_still_composes(
     context = hook.format_injection("hello there")
 
     assert "could not be reached" in context and "your behaviour rules" in context
-    assert KEY not in context
+    leaked = KEY in context   # a failure prints this flag, never the text that might hold a key
+    assert not leaked
 
 
 def test_a_mind_with_no_key_is_told_so_not_left_to_work_without_its_rules(hook, monkeypatch):
@@ -207,7 +209,8 @@ CLAUDE_COPY = COPIES["claude-codex"]
 
 def _run_program(args, stdin, env_extra, tmp_path, timeout=30):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("MIND_KEY", "MIND_KEY_FILE", "LUCENT_BEARER_TOKEN", "MIND_ID", "SESSION")}
+           if k not in ("MIND_KEY", "MIND_KEY_FILE", "LUCENT_BEARER_TOKEN", "COMMS_BEARER_TOKEN",
+                        "HIVE_TOOLS_TOKEN", "MIND_PROXY_KEY", "DSH_API_KEY", "MIND_ID", "SESSION")}
     env.update({"MIND_ROOT": str(tmp_path), "MIND_ID": "m1",
                 "LUCENT_BEARER_TOKEN": KEY,
                 "STANDING_STATE_DIR": str(tmp_path / "state")})
@@ -518,7 +521,8 @@ def test_a_key_inside_an_unexpected_errors_text_never_reaches_the_notice(tmp_pat
 
     notice = mod._unexpected_notice(RuntimeError(f"it broke with {KEY} inside"))
 
-    assert "it broke with" in notice and KEY not in notice
+    leaked = KEY in notice
+    assert "it broke with" in notice and not leaked
 
 
 def _three_pieces(tmp_path, store, session="s1"):

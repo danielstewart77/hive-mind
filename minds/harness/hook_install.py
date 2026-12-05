@@ -50,3 +50,21 @@ def replace_whole(source: Path, out: Path, mode: int = 0o755) -> None:
     finally:
         if temp.exists():
             temp.unlink()
+
+
+def write_text_whole(path: Path, text: str, *, keep_old: bool = True) -> None:
+    """Put ``text`` at ``path`` in one step; what it replaces, when it differs, is
+    kept first under a dated name unless ``keep_old`` is false (a put-back of a
+    copy that was just kept)."""
+    if keep_old and path.is_file() and path.read_text() != text:
+        keep(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.install-tmp")
+    try:
+        temp.write_text(text)
+        if path.exists():
+            os.chmod(temp, path.stat().st_mode & 0o7777)
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
