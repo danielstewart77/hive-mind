@@ -619,7 +619,9 @@ def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] |
 
 class SaveResultUnreadable(ValueError):
     """The file as this save would write it cannot be read (it does not parse, or
-    parses into a shape the editor cannot read), though the file on the host can. The fault is in the save, not in anything on the host."""
+    parses into a shape the editor cannot read), though the file on the host can.
+
+    The fault is in the save, not in anything on the host."""
 
 
 class WritableRefused(ValueError):
