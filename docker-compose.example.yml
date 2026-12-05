@@ -175,6 +175,12 @@ services:
       - /usr/src/app/.git/modules:ro
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      # The checkout is mounted whole, so its two .env files (database
+      # password, the gateway's and every service's credentials) are masked
+      # with an empty file: this service gets what it needs from the
+      # environment block below, never from them.
+      - /dev/null:/usr/src/app/.env:ro
+      - /dev/null:/usr/src/app/nervous-system/.env:ro
       - whisper-cache:/home/hivemind/.cache
     environment:
       - WHISPER_MODEL=medium
@@ -222,6 +228,12 @@ services:
       - /usr/src/app/.git/modules:ro
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      # The checkout is mounted whole, so its two .env files (database
+      # password, the gateway's and every service's credentials) are masked
+      # with an empty file: this service gets what it needs from the
+      # environment block below, never from them.
+      - /dev/null:/usr/src/app/.env:ro
+      - /dev/null:/usr/src/app/nervous-system/.env:ro
       - kokoro-cache:/home/hivemind/.cache
     environment:
       - WHISPER_MODEL=medium
@@ -262,6 +274,12 @@ services:
     working_dir: /usr/src/app
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      # The checkout is mounted whole, so its two .env files (database
+      # password, the gateway's and every service's credentials) are masked
+      # with an empty file: this service gets what it needs from the
+      # environment block below, never from them.
+      - /dev/null:/usr/src/app/.env:ro
+      - /dev/null:/usr/src/app/nervous-system/.env:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped
     depends_on:
@@ -288,6 +306,8 @@ services:
       # 127.0.0.1:8426, which inside a container is nothing at all.
       - COMMS_URL=http://hive-comms:8424
       - COMMS_BEARER_TOKEN=${COMMS_BEARER_TOKEN}
+      # Read from the host's .env by compose, since the bot no longer sees the file.
+      - ALWAYS_VOICE=${ALWAYS_VOICE:-1}
       - VOICE_SERVER_URL=http://voice-server:8422
       # Both engines, so a mind whose record names one is spoken by it. The
       # line above stays as the fallback for a mind that names neither.
@@ -372,6 +392,12 @@ services:
     working_dir: /usr/src/app
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      # The checkout is mounted whole, so its two .env files (database
+      # password, the gateway's and every service's credentials) are masked
+      # with an empty file: this service gets what it needs from the
+      # environment block below, never from them.
+      - /dev/null:/usr/src/app/.env:ro
+      - /dev/null:/usr/src/app/nervous-system/.env:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped
     depends_on:

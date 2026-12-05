@@ -114,6 +114,23 @@ async def update_mind(mind_id: str, /, *, unit: Unit | None = None,
     return await _execute(unit, sql, *args)
 
 
+async def rehome_mind_credential(holder: str, username: str, *,
+                                 unit: Unit | None = None) -> Row:
+    """Make a mind's key answer to its new owner.
+
+    A key row names the person its holder answers to, and the gateway lets a
+    mind brief another mind of that same person. An owner moved on the mind's
+    row alone left the key answering to the old owner, so the mind went on
+    reaching the old owner's minds. Only a row typed `mind` moves; a person's
+    own key and a service's are not a mind's.
+    """
+    return await _execute(
+        unit,
+        'UPDATE core."credentials" SET "username" = $2 '
+        'WHERE "holder" = $1 AND "role" = \'mind\'',
+        holder, username)
+
+
 async def count_mind_sessions(mind_id: str, *,
                               unit: Unit | None = None) -> int:
     """How many sessions — conversations — a mind has.

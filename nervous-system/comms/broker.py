@@ -747,9 +747,17 @@ async def set_mind_owner(mind_id: str, owner: str) -> dict | None:
     normalized = normalize_owner(owner)
     if normalized is None:
         raise ValueError("owner must name a user")
-    changed = await broker_ops.update_mind(mind_id, owner=normalized)
-    if changed["rows"] == 0:
-        return None
+    async with hive_data.transaction() as unit:
+        changed = await broker_ops.update_mind(mind_id, unit=unit, owner=normalized)
+        if changed["rows"] == 0:
+            return None
+        # The mind's key answers to the owner too: moved together or not at
+        # all, so a mind never reaches its old owner's minds on its new key.
+        moved = await core.get_mind(mind_id, unit=unit)
+        if moved is not None:
+            for holder in {str(moved["mind_id"] or "").lower(),
+                           str(moved["name"] or "").lower()} - {""}:
+                await broker_ops.rehome_mind_credential(holder, normalized, unit=unit)
     log_event(log, "mind.owner_set", mind_id=mind_id, owner=normalized)
     return await get_mind_by_id(mind_id)
 

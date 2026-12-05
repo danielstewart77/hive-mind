@@ -1,0 +1,94 @@
+"""A mind's key reaches another mind of the same owner only as a briefing.
+
+Feature 834, requirement 2: a mind using its key cannot reach another mind's
+conversations. Feature 818, Daniel on 22 November 2026: any mind may brief
+another mind of the same user with its own credential, which is open, message,
+read the answer, watch and delete. Everything else on a session of a sibling
+(stop its turn, suspend it, move it, change its model, open its terminal) is
+the sibling's own business. Driven through the real gateway routes on a
+scratch database; only the session manager's own actions are replaced, where
+the process stops being ours.
+"""
+from __future__ import annotations
+
+import importlib
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from comms_broker_pg import admin_person_key, mind_key  # noqa: F401
+from comms_pg_fixture import (  # noqa: F401 - fixtures
+    comms_db, register_mind, scratch_dsn, seed_session,
+)
+
+ALPHA, BETA, OTHER = "alpha", "beta", "other"
+ALPHA_KEY = "alpha-mind-key-for-sibling-tests"  # secret-guard: allow
+BETA_KEY = "beta-mind-key-for-sibling-tests"  # secret-guard: allow
+
+
+@pytest.fixture()
+def gateway(monkeypatch, comms_db):  # noqa: F811
+    admin_person_key("admin-key-for-sibling-tests")
+    mind_key(ALPHA_KEY, holder=ALPHA, username="daniel")
+    mind_key(BETA_KEY, holder=BETA, username="daniel")
+    from comms import server
+
+    importlib.reload(server)
+    with TestClient(server.app) as http:
+        async def seed() -> None:
+            await register_mind(ALPHA, owner="daniel")
+            await register_mind(BETA, owner="daniel")
+            await seed_session("beta-session", surface="web", surface_id="u1",
+                               mind_id=BETA)
+        http.portal.call(seed)
+        yield http, server
+
+
+#: What a started remote control answers with: the route's own response shape.
+_ANSWER = {"spawn_rc_process": {"url": "u", "session_id": "beta-session", "rc_pid": 1}}
+
+
+def _as(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"}
+
+
+@pytest.mark.parametrize("method, path, body, action", [
+    ("post", "/sessions/beta-session/interrupt", None, "interrupt_session"),
+    ("post", "/sessions/beta-session/suspend", None, "suspend_session"),
+    ("post", "/sessions/beta-session/resume",
+     {"client_type": "web", "client_ref": "x"}, "resume_session"),
+    ("post", "/sessions/beta-session/activate",
+     {"client_type": "web", "client_ref": "x"}, "activate_session"),
+    ("post", "/sessions/beta-session/model", {"model": "opus"}, "switch_model"),
+    ("post", "/sessions/beta-session/remote-control", None, "spawn_rc_process"),
+    ("delete", "/sessions/beta-session/remote-control", None, "kill_rc_process"),
+])
+def test_a_mind_key_cannot_act_on_a_siblings_session_beyond_briefing(
+        gateway, method, path, body, action):
+    http, server = gateway
+    with patch.object(server.session_mgr, action, new=AsyncMock(return_value=_ANSWER.get(action, {}))) as acted:
+        sibling = http.request(method.upper(), path, json=body, headers=_as(ALPHA_KEY))
+        own = http.request(method.upper(), path, json=body, headers=_as(BETA_KEY))
+    assert sibling.status_code == 404
+    assert own.status_code == 200
+    assert acted.await_count == 1  # the owner's mind only
+
+
+def test_a_mind_key_cannot_open_a_siblings_terminal(gateway):
+    http, _ = gateway
+    with pytest.raises(WebSocketDisconnect):
+        with http.websocket_connect(
+                "/sessions/beta-session/attach", headers=_as(ALPHA_KEY)) as ws:
+            ws.receive_bytes()
+
+
+def test_a_mind_key_still_reads_a_siblings_answer_to_a_briefing(gateway):
+    http, server = gateway
+    answer = {"state": "idle", "answer": "done"}
+    with patch.object(server.session_mgr, "latest_answer",
+                      new=AsyncMock(return_value=answer)):
+        response = http.get("/sessions/beta-session/answer", headers=_as(ALPHA_KEY))
+    assert response.status_code == 200
+    assert response.json() == answer
