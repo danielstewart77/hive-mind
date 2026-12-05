@@ -26,19 +26,24 @@ cached routes to the new gateway URL; the old network name is then free. User
 skill, soul and transcript contents are not searched/replaced.
 
 A mind's key folder is held by the console, never by the tools. Before the tools
-start the renamed mind, the console copies the key into a folder under the new
-name, and removes the old folder only after the rename is committed; an undo
+start the renamed mind, the console records that it is copying and copies the
+key (and the inference key, if the mind has one) into a folder under the new
+name. Once the rename is committed the console removes the old folder; if the
+site stopped before that, the next recovery or the page removes it, and if it
+cannot be removed the record names the folder and the page shows that. An undo
 removes the copy. An empty folder left under the new name by an earlier failed
 try is removed before the next rename is accepted; one with anything in it
 refuses the rename and says so.
 
-Before a rename moves anything, the tools keep a copy of the files a start of
-the mind writes (its hook file and its Claude and Codex settings). An undo puts
-them back, removes ones the start created, and then checks that no file the mind
-reads at start still names the new folder; if one does, the record says which.
-When a renamed container is undone, its state and log are kept first in the
-operation's folder under updates/mind-renames, and the reason is written in the
-record the mind's page shows.
+Before a rename moves anything, the tools keep a copy of the mind's hook file
+and its Claude and Codex settings (links are followed) and note which files
+under .dsh, .claude and .codex exist. An undo puts the three back, removes any
+file the start under the new name made there, rewrites the new folder's name
+back in any file the start changed, and then checks that nothing under those
+folders still names the new folder; if one does, the record says which. The
+copies are removed when the rename ends, done or undone. Of a failed renamed
+container only Docker's state (status, exit code, its error, times) is noted in
+the record. Its log is not kept: a mind's output could carry a key.
 
 If recovery is pending, use Retry recovery on the Mind's page. Do not delete
 either journal or either container manually: the interrupted phase and exact

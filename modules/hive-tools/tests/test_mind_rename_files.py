@@ -259,15 +259,17 @@ def test_a_rename_that_fails_after_the_renamed_mind_started_leaves_nothing_of_th
         project, monkeypatch):
     """Story 892, 10:22 on 5 December: the renamed mind's start wrote its new
     folder into the mind's hook file, the undo left those lines, and the mind
-    restarted over and over under its old name."""
+    restarted over and over under its old name. The hook file here is a link,
+    and the start also writes a file in a folder nobody listed."""
     from tools import mind_rename
-    hooks = project / 'minds' / 'original' / '.dsh' / 'hooks.json'
-    hooks.parent.mkdir()
+    mind = project / 'minds' / 'original'
+    (mind / '.dsh' / 'shared').mkdir(parents=True)
+    real = mind / '.dsh' / 'shared' / 'hooks.json'
     original = json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command',
         'command': 'python3 /usr/src/app/minds/original/.dsh/hooks/rotation_check.py'}]}]}}, indent=2) + '\n'
-    hooks.write_text(original)
-    claude = project / 'minds' / 'original' / '.claude'   # a file the first start under the new name creates
-    claude.mkdir()
+    real.write_text(original)
+    (mind / '.dsh' / 'hooks.json').symlink_to('shared/hooks.json')
+    (mind / '.claude').mkdir()   # the first start under the new name creates its settings
 
     def start_under_the_new_name():
         folder = project / 'minds' / 'renamed'
@@ -276,15 +278,20 @@ def test_a_rename_that_fails_after_the_renamed_mind_started_leaves_nothing_of_th
             text.replace('"Stop": [', '"Stop": [{"hooks": [{"type": "command", "command": '
                          '"python3 /usr/src/app/minds/renamed/.dsh/hooks/rotation_check.py"}]},'))
         (folder / '.claude' / 'settings.json').write_text('{"hooks": "/usr/src/app/minds/renamed/.claude"}')
+        (folder / '.dsh' / 'role-hooks' / 'deep').mkdir(parents=True)
+        (folder / '.dsh' / 'role-hooks' / 'deep' / 'hook.sh').write_text('. /usr/src/app/minds/renamed/.dsh/x\n')
     state = _engine(project, monkeypatch, up_fails=True, start_writes=start_under_the_new_name)
     operation = _authorized(project)
 
     with pytest.raises(ValueError):
         mind_rename.transition(project, operation)
 
-    folder = project / 'minds' / 'original'
-    assert hooks.read_text() == original
-    assert not (folder / '.claude' / 'settings.json').exists()
-    assert not any(b'/minds/renamed/' in p.read_bytes() for p in folder.rglob('*') if p.is_file())
+    assert (mind / '.dsh' / 'hooks.json').is_symlink()
+    assert real.read_text() == original
+    assert not (mind / '.claude' / 'settings.json').exists()
+    assert not (mind / '.dsh' / 'role-hooks' / 'deep' / 'hook.sh').exists()
+    assert not any(b'/minds/renamed/' in p.read_bytes() for p in mind.rglob('*') if p.is_file())
     assert state['original_running'] is True
     assert mind_rename.load(project, 'op-b')['stage'] == 'rolled_back'
+    # The copies kept for the undo are gone once it has ended.
+    assert not (project / 'updates' / 'mind-renames' / 'op-b' / 'start-files').exists()

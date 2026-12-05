@@ -167,32 +167,71 @@ def _write_compose(root, name, content):
 
 KEY_MOUNT = '/run/mind-key'
 
-#: Every file a start of the mind can write that names the mind (the hook file
-#: the start-up command merges its own entries into, and the Claude and Codex
-#: settings the start refreshes). They are kept before the rename moves
-#: anything and put back by the undo, or removed again when the start made them.
+#: The files a start of the mind merges its own entries into (the hook file
+#: and the Claude and Codex settings). Their contents are kept before the
+#: rename moves anything and put back by the undo, or the file is removed
+#: again when the start made it. A link is followed, as the role code does:
+#: what is kept and put back is the file the link leads to.
 START_FILES = ('.dsh/hooks.json', '.claude/settings.json', '.codex/config.toml')
-#: Where the undo looks, after putting those back, for any other file the
-#: mind reads at start that still names the new folder.
-START_FOLDERS = ('.dsh', '.dsh/hooks', '.dsh/role-hooks', '.claude', '.codex')
+#: Where the undo looks, after putting those back, for any other file a start
+#: wrote that still names the new folder: everything under these, at any depth,
+#: except the places that hold only conversations.
+START_FOLDERS = ('.dsh', '.claude', '.codex')
+_NOT_SCANNED = ('sessions', 'attachments', 'terminal-context')
+_BIG = 2_000_000
+
+
+def _start_tree(source):
+    """Every file under START_FOLDERS (links followed), by its path under the
+    mind's folder."""
+    found = []
+    for folder in START_FOLDERS:
+        base = source / folder
+        if not base.is_dir():
+            continue
+        for current, directories, names in os.walk(base, followlinks=True):
+            directories[:] = [d for d in directories if d not in _NOT_SCANNED]
+            for name in names:
+                path = Path(current) / name
+                try:
+                    if path.is_file():
+                        found.append(path)
+                except OSError:
+                    continue
+    return sorted(found)
+
+
+def _digest(path):
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _keep_start_files(source, directory, operation):
-    """Copy, before the rename, each of START_FILES that exists. The key folder
-    is not here: the console holds the key root and moves it."""
+    """Before the rename: copy each of START_FILES that is a file (or a link to
+    one), and note which files of the start folders are there, by digest, so
+    the undo can tell a file the start made from one that was always there.
+    The copies are removed when the rename ends."""
     present, absent = [], []
     for relative in START_FILES:
         original = source / relative
         backup = directory / 'start-files' / relative
-        if original.is_file() and not original.is_symlink():
+        if original.is_file():
             if not backup.exists():
                 backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copy2(original, backup)
+                shutil.copyfile(original, backup)
                 os.chmod(backup, 0o600)
             present.append(relative)
-        else:
+        elif not os.path.lexists(original):
             absent.append(relative)
-    operation['start_files'] = {'present': present, 'absent': absent}
+        # a link that leads nowhere is left as it is: nothing to keep or remove
+    seen = {}
+    for path in _start_tree(source):
+        try:
+            if path.stat().st_size < _BIG:
+                seen[str(path.relative_to(source))] = _digest(path)
+        except (OSError, ValueError):
+            continue
+    operation['start_files'] = {'present': present, 'absent': absent, 'seen': seen}
 
 
 def _put_back_start_files(source, directory, operation):
@@ -204,7 +243,8 @@ def _put_back_start_files(source, directory, operation):
         target = source / relative
         wanted = backup.read_bytes()
         if not target.is_file() or target.read_bytes() != wanted:
-            # Write in place so ownership and mode stay the mind's.
+            # Written through a link and in place, so the file's own ownership
+            # and mode stay the mind's.
             target.write_bytes(wanted)
     for relative in kept['absent']:
         target = source / relative
@@ -212,23 +252,59 @@ def _put_back_start_files(source, directory, operation):
             target.unlink()
 
 
+def _names_the_new_folder(path, needle):
+    try:
+        return path.stat().st_size < _BIG and needle in path.read_bytes()
+    except OSError:
+        return None
+
+
+def _remove_what_the_start_made(source, new, operation):
+    """The files a start under the new name wrote under the start folders.
+    A file that was not there before and names the new folder was made by that
+    start: removed. A file that was there and now names the new folder was
+    rewritten by it: the new folder's name in it is put back to the old one,
+    which is what a start under the old name writes."""
+    kept = operation.get('start_files') or {}
+    seen = kept.get('seen')
+    if seen is None:
+        return
+    old = operation['old']
+    needle, wanted = f'/minds/{new}/'.encode(), f'/minds/{old}/'.encode()
+    for path in _start_tree(source):
+        relative = str(path.relative_to(source))
+        if not _names_the_new_folder(path, needle):
+            continue
+        if relative not in seen:
+            path.unlink()
+        else:
+            path.write_bytes(path.read_bytes().replace(needle, wanted))
+
+
 def _still_names(source, new):
     """The files a start reads that still carry the new name's folder."""
     needle = f'/minds/{new}/'.encode()
     found = []
-    for folder in START_FOLDERS:
-        try:
-            names = sorted((source / folder).iterdir())
-        except OSError:
-            continue
-        for path in names:
-            try:
-                if path.is_file() and not path.is_symlink() and path.stat().st_size < 2_000_000 \
-                        and needle in path.read_bytes():
-                    found.append(str(path.relative_to(source)))
-            except OSError:
-                found.append(str(path.relative_to(source)) + ' (could not be read)')
+    for path in _start_tree(source):
+        named = _names_the_new_folder(path, needle)
+        if named is None:
+            found.append(str(path.relative_to(source)) + ' (could not be read)')
+        elif named:
+            found.append(str(path.relative_to(source)))
     return found
+
+
+def _drop_start_file_copies(root, operation):
+    """The copies of the start files are only for the undo. Removed when the
+    rename has ended, done or undone; said in the record when they cannot be."""
+    directory = _directory(root, operation['operation_id']) / 'start-files'
+    if not directory.exists():
+        return
+    try:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        operation['leftover'] = f'The copies of the start files could not be removed from {directory}: {_why(exc)}'
+        save(root, operation)
 
 
 def rename_files(root, operation):
@@ -341,6 +417,7 @@ def rollback_files(root, operation):
     for relative, backup in (('runtime.yaml', 'runtime.backup'), ('container/compose.yaml', 'compose.backup')):
         attempt(relative, lambda r=relative, b=backup: restore_file(r, b))
     attempt('the files a start under the new name writes', lambda: _put_back_start_files(source, directory, operation))
+    attempt('the files the start made', lambda: _remove_what_the_start_made(source, new, operation))
     attempt('the install\'s settings file', lambda: _patch_environment(root, new, old))
     attempt('the stack file', lambda: _patch_stack(root, new, old))
 
@@ -407,29 +484,21 @@ def _why(exc):
 
 
 def _keep_evidence(root, operation):
-    """Before the renamed container is removed, keep what it can say about why
-    it did not come up: its state, and its log, in this operation's own folder
-    (mode 600, which only this service reads). Nothing of this is relayed in an
-    answer. When the evidence cannot be kept, that is said in the record."""
+    """Before the renamed container is removed, note what Docker records of why
+    it did not come up (status, exit code, Docker's own error, times), in the
+    operation's record, which already exists. Its log is not kept anywhere: a
+    mind's output is not under this service's control and could carry a key.
+    When the state cannot be read, that is said in the record."""
     name = 'hive-mind-' + operation['new']
-    directory = _directory(root, operation['operation_id']) / 'evidence'
     inspected = subprocess.run(['docker', 'inspect', name], cwd=root, capture_output=True, text=True, timeout=120)
     if inspected.returncode:
         return None   # there is no renamed container: nothing to keep
     note = {}
     try:
-        container = json.loads(inspected.stdout)[0]
-        state = container.get('State', {})
+        state = json.loads(inspected.stdout)[0].get('State', {})
         note['state'] = {key: state.get(key) for key in ('Status', 'ExitCode', 'OOMKilled', 'Error', 'StartedAt', 'FinishedAt')}
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        logs = subprocess.run(['docker', 'logs', '--tail', '500', name], cwd=root, capture_output=True, text=True, timeout=120)
-        log = directory / 'renamed-container.log'
-        log.write_text(logs.stdout + logs.stderr)
-        os.chmod(log, 0o600)
-        note['log'] = str(log)
-        (directory / 'renamed-container-state.json').write_text(json.dumps(note['state']))
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
-        note['problem'] = f'the renamed container\'s log could not be kept: {_why(exc)}'
+    except (ValueError, IndexError, AttributeError) as exc:
+        note['problem'] = f'the renamed container\'s state could not be read: {_why(exc)}'
     return note
 
 
@@ -530,6 +599,7 @@ def rollback(root, operation):
     operation.pop('problems', None)
     operation['stage'] = 'rolled_back'
     save(root, operation)
+    _drop_start_file_copies(root, operation)
     return operation
 
 
@@ -604,6 +674,7 @@ async def action_route(operation_id: str, action: str, path: str = Query(...), c
             if action == 'confirm' and operation['stage'] in ('running', 'committed'):
                 operation['stage'] = 'committed'
                 save(root, operation)
+                _drop_start_file_copies(root, operation)
                 subprocess.run(['docker', 'rm', 'hive-mind-' + operation['old']], cwd=root, capture_output=True, timeout=120)
                 return operation
             raise ValueError('Invalid rename transition')

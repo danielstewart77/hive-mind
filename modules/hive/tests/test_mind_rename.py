@@ -228,3 +228,78 @@ def test_a_mind_made_in_the_console_is_renamed_with_its_key_under_the_new_name_a
     assert seen['key_at_start'] == 'the-minds-key-0123456789'
     assert mind_key_files.read('renamed') == 'the-minds-key-0123456789'
     assert not mind_key_files.folder('original').exists()
+
+
+def test_a_rename_committed_while_the_site_was_down_still_removes_the_old_key_folder_when_recovery_sees_it(
+        rename_setup, monkeypatch):
+    import mind_key_files
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    mind_key_files.write('original', 'the-minds-key-0123456789')
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    operation = mind_rename.load(response.json()['operation_id'])
+    mind_key_files.write('renamed', 'the-minds-key-0123456789')
+    # the site stopped after the tools confirmed, before it removed the old folder
+    testing.run(core.rename_mind(ident, 'original', 'renamed'))
+    state['stage'] = 'committed'
+    operation.update(status='recovering', key_folder='copied')
+    mind_rename.save(operation)
+
+    result = testing.run(mind_rename.advance(operation['operation_id'], 'a-sign-in-key'))
+
+    assert result['status'] == 'success'
+    assert not mind_key_files.folder('original').exists()
+    assert mind_key_files.read('renamed') == 'the-minds-key-0123456789'
+
+
+def test_an_old_key_folder_that_cannot_be_removed_is_said_on_the_renamed_minds_page_record(
+        rename_setup, monkeypatch):
+    import mind_key_files
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    mind_key_files.write('original', 'the-minds-key-0123456789')
+    real = mind_key_files.remove
+
+    def stuck(name):
+        if name == 'original':
+            raise PermissionError('Permission denied')
+        return real(name)
+    monkeypatch.setattr(mind_key_files, 'remove', stuck)
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+
+    result = testing.run(mind_rename.advance(response.json()['operation_id'], 'a-sign-in-key'))
+
+    assert result['status'] == 'success'
+    assert 'could not be removed' in result['key_folder_note'] and 'Permission denied' in result['key_folder_note']
+    assert result['key_folder_note'] in result['detail']
+    assert admin.get(f'/api/minds/{ident}/rename').json()['detail'] == result['detail']
+
+
+def test_a_rename_is_shown_by_the_mind_id_to_its_owner_and_never_by_a_name_another_mind_now_holds(
+        rename_setup, monkeypatch):
+    import mind_rename
+    admin, ident, root, transport, state, console = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    assert response.status_code == 202, response.text
+    # another person's mind later holds the name the first one had
+    other_id = str(uuid.uuid4())
+    testing.run(core.upsert_mind(mind_id=other_id, name='someone-else', gateway_url='http://x:8420',
+                                 model='m', harness='dsh', registered_at=1, last_seen=1, owner='other-user'))
+    stranger = console.settled_user(admin, 'other-user', 'test-password-123')
+    state['listing']['owner'] = 'other-user'
+
+    seen = testing.run(mind_rename.lookup(other_id, {'username': 'other-user'}))
+    assert seen is None
+    # The registry has nothing under the old name (mid-change); the record is
+    # shown to the person it belongs to and to an administrator, not to another person.
+    testing.run(core.rename_mind(ident, 'original', 'renamed'))
+    mine = testing.run(mind_rename.lookup('original', {'username': 'daniel'}))
+    assert mine is not None and mine['mind_id'] == ident
+    assert testing.run(mind_rename.lookup('original', {'username': 'other-user'})) is None
+    assert testing.run(mind_rename.lookup('original', {'username': 'x', 'is_admin': True}))['mind_id'] == ident

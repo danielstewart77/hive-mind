@@ -58,7 +58,8 @@ window.addEventListener("DOMContentLoaded", async function () {
         document.getElementById("mind-rename-cancel").hidden = !["reserving", "waiting_approval", "waiting_idle"].includes(result.status);
         document.getElementById("mind-rename-approval").hidden = result.status !== "waiting_approval";
         if (result.status === "success" && renameWasPending) {
-            window.location.replace("/minds/" + encodeURIComponent(renameMindId));
+            // The reloaded page asks again and paints the same record, note included.
+            window.location.replace("/minds/" + encodeURIComponent(result.mind_id || renameMindId));
             return;
         }
         if (pending && result.status !== "recovery_required") renameTimer = window.setTimeout(pollRename, 3000);
@@ -973,11 +974,11 @@ window.addEventListener("DOMContentLoaded", async function () {
     // The rename's own state is asked for first and by whatever the address
     // names, so what is happening (or what happened, and why) is on the page
     // even when the Mind itself cannot be loaded while it is being moved.
-    pollRename();
+    await pollRename();
     try {
         const minds = (await h.requestJson("/api/settings/minds")).minds || [];
         const mind = minds.find(function (item) { return item.id === requested || item.name === requested || (item.id || "").startsWith(requested); });
-        if (mind) renameMindId = mind.id;
+        if (mind && mind.id !== renameMindId) { renameMindId = mind.id; await pollRename(); }
         if (!mind) throw new Error("Mind not found" + (renameStatus.textContent ? ". Its rename: " + renameStatus.textContent : ""));
         const cfg = mind.local_config && mind.local_config.config || {};
         const proxySection = document.getElementById("mind-proxy-key");
