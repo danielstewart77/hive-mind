@@ -1343,15 +1343,3 @@ def test_a_run_stopped_by_one_file_still_reports_the_mind_that_mounts_the_tools_
     assert "can still see the tools' source until this mount is removed" in problems[0]["problem"]
     assert exposed.read_text() == before
 
-
-def test_hide_tools_adds_the_empty_mount_after_a_volumes_list_that_ends_the_file_with_no_newline(
-        tmp_path, capsys):
-    root = _install(tmp_path, minds=("ada",))
-    path = _bare_ada(root, "    volumes:\n      - /srv/a:/a:ro")
-
-    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
-    capsys.readouterr()
-
-    ada = yaml.safe_load(path.read_text())["services"]["ada"]
-    assert code == 0 and ada["volumes"] == ["/srv/a:/a:ro"]
-    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]

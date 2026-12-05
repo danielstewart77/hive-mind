@@ -1121,8 +1121,10 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                 with open(path, "w", encoding="utf-8", newline="") as handle:
                     handle.write(text)
             except OSError as exc:
-                raise Stop(f"cannot write {path}: {exc}; written before it: "
-                           f"{', '.join(done) or 'nothing'}") from exc
+                for c in changes:
+                    c["written"] = "add" in c and c["file"] in done
+                raise StopWithReport(f"cannot write {path}: {exc}; written before it: "
+                                     f"{', '.join(done) or 'nothing'}", {"changes": changes}) from exc
             done.append(str(path))
         for c in changes:
             c["written"] = "add" in c
