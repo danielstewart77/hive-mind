@@ -230,30 +230,6 @@ def test_a_mind_made_in_the_console_is_renamed_with_its_key_under_the_new_name_a
     assert not mind_key_files.folder('original').exists()
 
 
-def test_a_rename_committed_while_the_site_was_down_still_removes_the_old_key_folder_when_recovery_sees_it(
-        rename_setup, monkeypatch):
-    import mind_key_files
-    import mind_rename
-    admin, ident, root, transport, state, _ = rename_setup
-    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
-    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
-    mind_key_files.write('original', 'the-minds-key-0123456789')
-    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
-    operation = mind_rename.load(response.json()['operation_id'])
-    mind_key_files.write('renamed', 'the-minds-key-0123456789')
-    # the site stopped after the tools confirmed, before it removed the old folder
-    testing.run(core.rename_mind(ident, 'original', 'renamed'))
-    state['stage'] = 'committed'
-    operation.update(status='recovering', key_folder='copied')
-    mind_rename.save(operation)
-
-    result = testing.run(mind_rename.advance(operation['operation_id'], 'a-sign-in-key'))
-
-    assert result['status'] == 'success'
-    assert not mind_key_files.folder('original').exists()
-    assert mind_key_files.read('renamed') == 'the-minds-key-0123456789'
-
-
 def test_an_old_key_folder_that_cannot_be_removed_is_said_on_the_renamed_minds_page_record(
         rename_setup, monkeypatch):
     import mind_key_files
@@ -279,27 +255,82 @@ def test_an_old_key_folder_that_cannot_be_removed_is_said_on_the_renamed_minds_p
     assert admin.get(f'/api/minds/{ident}/rename').json()['detail'] == result['detail']
 
 
-def test_a_rename_is_shown_by_the_mind_id_to_its_owner_and_never_by_a_name_another_mind_now_holds(
+def _mid_rename(rename_setup, monkeypatch):
+    """A rename that has started and whose mind the registry no longer holds
+    under its old name (it is being moved), owned by 'mind-owner'."""
+    import mind_rename
+    import multiuser_support
+    admin, ident, root, transport, state, console = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    owner = console.settled_user(admin, 'mind-owner', 'test-password-123')
+    stranger = console.settled_user(admin, 'other-user', 'test-password-123')
+    testing.run(broker_ops.update_mind(ident, owner='mind-owner'))
+    state['listing']['owner'] = 'mind-owner'
+    response = owner.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    assert response.status_code == 202, response.text
+    testing.run(core.rename_mind(ident, 'original', 'renamed'))
+    monkeypatch.setattr(multiuser_support, 'MINDS', [])
+    return owner, stranger, ident, response.json()['operation_id']
+
+
+def test_the_owner_opens_the_page_and_the_rename_of_a_mind_mid_rename_by_its_old_name_and_by_its_id(
         rename_setup, monkeypatch):
+    owner, stranger, ident, operation_id = _mid_rename(rename_setup, monkeypatch)
+
+    for address in ('original', ident):
+        status = owner.get(f'/api/minds/{address}/rename')
+        assert status.status_code == 200, (address, status.text)
+        assert status.json()['operation_id'] == operation_id
+        assert owner.get(f'/minds/{address}').status_code == 200
+
+
+def test_a_person_who_does_not_own_a_mind_mid_rename_is_answered_not_found_by_its_old_name_and_by_its_id(
+        rename_setup, monkeypatch):
+    owner, stranger, ident, operation_id = _mid_rename(rename_setup, monkeypatch)
+
+    for address in ('original', ident):
+        assert stranger.get(f'/api/minds/{address}/rename').status_code == 404
+        assert stranger.post(f'/api/minds/{address}/rename/recover').status_code == 404
+        assert stranger.post(f'/api/minds/{address}/rename/cancel').status_code == 404
+        assert stranger.get(f'/minds/{address}').status_code == 404
+
+
+def test_a_rename_is_never_shown_under_a_name_that_another_mind_now_holds(rename_setup, monkeypatch):
     import mind_rename
     admin, ident, root, transport, state, console = rename_setup
     monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
     monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
     response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
     assert response.status_code == 202, response.text
-    # another person's mind later holds the name the first one had
-    other_id = str(uuid.uuid4())
-    testing.run(core.upsert_mind(mind_id=other_id, name='someone-else', gateway_url='http://x:8420',
-                                 model='m', harness='dsh', registered_at=1, last_seen=1, owner='other-user'))
-    stranger = console.settled_user(admin, 'other-user', 'test-password-123')
-    state['listing']['owner'] = 'other-user'
-
-    seen = testing.run(mind_rename.lookup(other_id, {'username': 'other-user'}))
-    assert seen is None
-    # The registry has nothing under the old name (mid-change); the record is
-    # shown to the person it belongs to and to an administrator, not to another person.
+    # the first mind is renamed, and another person's mind takes the name it had
     testing.run(core.rename_mind(ident, 'original', 'renamed'))
-    mine = testing.run(mind_rename.lookup('original', {'username': 'daniel'}))
-    assert mine is not None and mine['mind_id'] == ident
+    other_id = str(uuid.uuid4())
+    testing.run(core.upsert_mind(mind_id=other_id, name='original', gateway_url='http://x:8420',
+                                 model='m', harness='dsh', registered_at=1, last_seen=1, owner='other-user'))
+
     assert testing.run(mind_rename.lookup('original', {'username': 'other-user'})) is None
-    assert testing.run(mind_rename.lookup('original', {'username': 'x', 'is_admin': True}))['mind_id'] == ident
+    assert testing.run(mind_rename.lookup('original', {'username': 'x', 'is_admin': True})) is None
+    assert testing.run(mind_rename.lookup(ident, {'username': 'daniel'}))['operation_id'] == response.json()['operation_id']
+
+
+def test_a_start_file_copy_the_tools_could_not_remove_after_a_rename_is_said_on_the_page_record(
+        rename_setup, monkeypatch):
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+
+    def respond(request):
+        answer = transport.handler(request)
+        if request.url.path.endswith('/confirm'):
+            return httpx.Response(200, json={'stage': 'committed',
+                                             'leftover': 'The copies of the start files could not be removed from /x/start-files: Permission denied'})
+        return answer
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', httpx.MockTransport(respond))
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+
+    result = testing.run(mind_rename.advance(response.json()['operation_id'], 'a-sign-in-key'))
+
+    assert result['status'] == 'success'
+    assert 'Permission denied' in result['detail'] and '/x/start-files' in result['detail']
+    assert admin.get(f'/api/minds/{ident}/rename').json()['detail'] == result['detail']

@@ -96,6 +96,19 @@ async def lookup(key, user):
     return max(records, key=lambda r: r['created_at']) if records else None
 
 
+def owner_of_pending(key):
+    """Who owns the mind whose rename is under way and is addressed by `key` (its
+    id, its old name or its new name), or None when no unfinished rename names
+    it. The gate asks this only when the registry has nothing under the address,
+    which is how a mind looks while it is being moved; it answers with the owner
+    and the gate still compares that owner with the person asking."""
+    for path in RENAME_DIR.glob('*.json'):
+        row = json.loads(path.read_text())
+        if row['status'] not in FINAL and key in (row['mind_id'], row.get('old'), row.get('new')):
+            return str(row.get('owner') or '').strip().lower() or None
+    return None
+
+
 def reserved(name):
     return any(row['status'] not in FINAL and name in (row['old'], row['new'])
                for row in (json.loads(path.read_text()) for path in RENAME_DIR.glob('*.json')))
@@ -201,8 +214,16 @@ def finish_key_folder(operation):
 
 
 def _renamed_detail(operation):
-    note = operation.get('key_folder_note')
-    return 'Renamed. Everything else was preserved' + (f'. {note}' if note else '')
+    notes = [operation.get(name) for name in ('key_folder_note', 'start_copies_note') if operation.get(name)]
+    return 'Renamed. Everything else was preserved' + ''.join(f'. {note}' for note in notes)
+
+
+def _note_start_copies(operation, tools):
+    """The tools could not remove the copies of the start files they kept for
+    the undo (hook and settings files, no key): said on the page of a rename
+    that succeeded, where a person sees it."""
+    if tools.get('leftover'):
+        operation['start_copies_note'] = str(tools['leftover']) + '; remove them on the host'
 
 
 async def _request(method, url, headers, body=None, params=None, timeout=15):
@@ -339,6 +360,9 @@ def _reason(tools):
         parts.append(str(tools['failure']))
     if tools.get('leftover'):
         parts.append(str(tools['leftover']))
+    if tools.get('left_alone'):
+        parts.append('Left as they were, because they lead outside the mind\'s own folder: '
+                     + ', '.join(str(p) for p in tools['left_alone']) + '.')
     if tools.get('problems'):
         parts.append('Undoing it: ' + '; '.join(str(p) for p in tools['problems']))
     return ' '.join(parts)
@@ -371,6 +395,7 @@ async def _recover(operation, detail, key, why=''):
                 raise ValueError('The confirmed host rename disagrees with the registry')
             await _broker(operation, 'release', key)
             await asyncio.to_thread(finish_key_folder, operation)
+            _note_start_copies(operation, tools)
             operation.update(status='success', detail=_renamed_detail(operation))
         else:
             row = await core.get_mind(operation['mind_id'])
@@ -468,7 +493,7 @@ async def advance(operation_id, key):
                     await core.rename_mind(operation['mind_id'], operation['old'], operation['new'])
                 operation.update(status='confirming', detail='Verifying the completed rename')
                 save(operation)
-                await _tools(operation, 'POST', key, '/confirm')
+                _note_start_copies(operation, await _tools(operation, 'POST', key, '/confirm'))
                 stage = 'committed'
             if stage == 'committed':
                 row = await core.get_mind(operation['mind_id'])

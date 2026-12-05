@@ -234,6 +234,22 @@ def _keep_start_files(source, directory, operation):
     operation['start_files'] = {'present': present, 'absent': absent, 'seen': seen}
 
 
+def _inside(source, path, operation):
+    """Whether this file is the mind's own: a link that leads out of the mind's
+    folder reaches something shared, which the undo does not change. Said in
+    the record, once, when it is met."""
+    try:
+        path.resolve().relative_to(source.resolve())
+        return True
+    except ValueError:
+        pass
+    named = str(path.relative_to(source)) if path.is_relative_to(source) else str(path)
+    left = operation.setdefault('left_alone', [])
+    if named not in left:
+        left.append(named)
+    return False
+
+
 def _put_back_start_files(source, directory, operation):
     kept = operation.get('start_files')
     if not kept:
@@ -241,6 +257,8 @@ def _put_back_start_files(source, directory, operation):
     for relative in kept['present']:
         backup = directory / 'start-files' / relative
         target = source / relative
+        if not _inside(source, target, operation):
+            continue
         wanted = backup.read_bytes()
         if not target.is_file() or target.read_bytes() != wanted:
             # Written through a link and in place, so the file's own ownership
@@ -275,17 +293,21 @@ def _remove_what_the_start_made(source, new, operation):
         relative = str(path.relative_to(source))
         if not _names_the_new_folder(path, needle):
             continue
+        if not _inside(source, path, operation):
+            continue
         if relative not in seen:
             path.unlink()
         else:
             path.write_bytes(path.read_bytes().replace(needle, wanted))
 
 
-def _still_names(source, new):
+def _still_names(source, new, operation):
     """The files a start reads that still carry the new name's folder."""
     needle = f'/minds/{new}/'.encode()
     found = []
     for path in _start_tree(source):
+        if not _inside(source, path, operation):
+            continue
         named = _names_the_new_folder(path, needle)
         if named is None:
             found.append(str(path.relative_to(source)) + ' (could not be read)')
@@ -422,7 +444,7 @@ def rollback_files(root, operation):
     attempt('the stack file', lambda: _patch_stack(root, new, old))
 
     def nothing_of_the_new_name_left():
-        left = _still_names(source, new)
+        left = _still_names(source, new, operation)
         if left:
             raise ValueError('still name the new folder: ' + ', '.join(left))
     attempt('the files the mind reads at start', nothing_of_the_new_name_left)

@@ -295,3 +295,28 @@ def test_a_rename_that_fails_after_the_renamed_mind_started_leaves_nothing_of_th
     assert mind_rename.load(project, 'op-b')['stage'] == 'rolled_back'
     # The copies kept for the undo are gone once it has ended.
     assert not (project / 'updates' / 'mind-renames' / 'op-b' / 'start-files').exists()
+
+
+def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_says_so(project, monkeypatch):
+    """A link in the start folders that leads out of the mind's folder reaches
+    something shared; the undo must not rewrite or delete it."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    (mind / '.dsh').mkdir()
+    shared = project / 'shared-hooks.json'
+    outside = '{"hook": "/usr/src/app/minds/renamed/.dsh/x"}'
+    shared.write_text(outside)
+    (mind / '.dsh' / 'hooks.json').symlink_to(shared)
+
+    def start_under_the_new_name():
+        (project / 'minds' / 'renamed' / '.dsh' / 'inside.json').write_text('/usr/src/app/minds/renamed/.dsh/')
+    state = _engine(project, monkeypatch, up_fails=True, start_writes=start_under_the_new_name)
+    operation = _authorized(project)
+
+    with pytest.raises(ValueError):
+        mind_rename.transition(project, operation)
+
+    assert shared.read_text() == outside
+    assert not (mind / '.dsh' / 'inside.json').exists()
+    assert state['original_running'] is True
+    assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
