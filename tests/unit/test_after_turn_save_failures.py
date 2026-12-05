@@ -41,14 +41,15 @@ class _Server:
     """Routes answer ``(status, body)``; every path asked is recorded."""
 
     def __init__(self, routes):
-        self.routes, self.seen = routes, []
+        self.routes, self.seen, self.bodies = routes, [], {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
             def _go(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 path = self.path.split("?")[0]
                 outer.seen.append(path)
+                outer.bodies.setdefault(path, []).append(raw.decode("utf-8", "replace"))
                 status, body = outer.routes.get(path, (200, {}))
                 data = json.dumps(body).encode()
                 self.send_response(status)
@@ -113,13 +114,16 @@ def _notes(tmp_path):
     return sorted(p for p in folder.glob("conv1.*.json")) if folder.is_dir() else []
 
 
-def _run_shell(tmp_path, server, wait_for_note=True, **extra):
+def _run_shell(tmp_path, server, wait_for_note=True, transcript=None, hook_files=(), **extra):
     hooks = tmp_path / "hooks"
     hooks.mkdir(exist_ok=True)
     shutil.copy(SHELL, hooks / "auto_remember.sh")
     shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
     env = _env(tmp_path, server, **extra)
-    event = json.dumps({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    for name, text in hook_files:
+        (hooks / name).write_text(text)
+    event = json.dumps({"session_id": "s-1",
+                        "transcript_path": str(transcript or _transcript(tmp_path))})
     subprocess.run(["bash", str(hooks / "auto_remember.sh")], input=event, text=True,
                    env=env, timeout=30, capture_output=True)
     end = time.time() + 15
@@ -584,3 +588,158 @@ def test_the_dsh_program_refuses_a_malformed_person_entry_and_says_so(tmp_path, 
         mod.capture({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
     notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
     assert any("who the person is" in n["reason"] for n in notes)
+
+
+# --- a codex turn log, and a log that cannot be made sense of ----------------------
+
+def _codex_log(tmp_path: Path) -> Path:
+    """A codex rollout of one turn: what codex injects, then the per-message
+    program's soul and memory block ahead of the words, then the answer."""
+    def msg(role, kind, text):
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text}]}})
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "x"}}),
+        msg("developer", "input_text", "<skills_instructions>harness only</skills_instructions>"),
+        msg("user", "input_text", "<environment_context>\n<cwd>/x</cwd>\n</environment_context>"),
+        msg("user", "input_text", "<soul>\nI am a soul line\n</soul>\n\n<recent-memory>\n- an old memory\n"
+                                  "</recent-memory>\n\n---\n\n[Saturday, December 5, 2026]\n"
+                                  "my codex question about orchids"),
+        msg("assistant", "output_text", "my codex answer about orchids"),
+    ]) + "\n")
+    return path
+
+
+def test_a_turn_of_a_mind_on_the_codex_harness_is_judged_and_saved_not_skipped_as_empty(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "42"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, transcript=_codex_log(tmp_path))
+
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert '"status":"pass"' in runs and "no-content" not in runs
+    assert "/memory/store" in server.seen
+
+
+def test_a_turn_log_that_is_in_no_shape_the_saver_knows_is_a_failed_save_told_to_the_mind(tmp_path):
+    odd = tmp_path / "odd.jsonl"
+    odd.write_text(json.dumps({"event": "something else entirely"}) + "\n")
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, transcript=odd)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "could not be read" in notes[0]["reason"]
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert "unreadable-transcript" in runs and "no-content" not in runs
+
+
+def test_a_named_mind_folder_that_is_missing_is_a_failed_save_told_to_the_mind(tmp_path):
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, MIND_ROOT="",
+                   hook_files=[("mind-root", str(tmp_path / "no-such-folder") + "\n")])
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "mind-root" in notes[0]["reason"]
+    assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+# --- what the judging model is handed from a codex turn ----------------------------
+
+DATED = "[Saturday, December 5, 2026 at 4:31 PM CST]"
+SOUL = "<soul>\nI am a soul line\n</soul>"
+MEMORY = "<recent-memory>\n- an old memory about kestrel\n</recent-memory>"
+HANDOVER = "the earlier conversation said: handed-on-record-text"
+
+
+def _codex_log_with_first_message(tmp_path: Path, first: str) -> Path:
+    def msg(role, kind, text):
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text}]}})
+    path = tmp_path / "rollout-case.jsonl"
+    path.write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "x"}}),
+        msg("user", "input_text", "<environment_context>\n<cwd>/x</cwd>\n</environment_context>"),
+        msg("user", "input_text", first),
+        msg("assistant", "output_text", "my codex answer about orchids"),
+    ]) + "\n")
+    return path
+
+
+def _what_the_judge_was_handed(tmp_path: Path, first: str) -> str:
+    routes = {**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_codex_log_with_first_message(tmp_path, first))
+        sent = server.bodies.get("/ollama/structured", [])
+    assert sent, "the judging model was never asked"
+    return sent[-1]
+
+
+@pytest.mark.parametrize("first", [
+    f"{SOUL}\n\n{MEMORY}\n\n---\n\n{DATED}\nmy codex question about orchids",
+    f"{MEMORY}\n\n---\n\n{DATED}\nmy codex question about orchids",
+    f"{HANDOVER}\n\n---\n\n{DATED}\nmy codex question about orchids",
+    f"{SOUL}\n\n{HANDOVER}\n\n---\n\n{DATED}\nmy codex question about orchids",
+    f"<context from memory>\n- seeded kestrel fact\n</context from memory>\n\n{DATED}\nmy codex question about orchids",
+], ids=["soul-and-memory", "no-soul-read", "resumed-with-handover", "fresh-with-handover", "seeded-memory"])
+def test_the_judging_model_is_handed_only_the_persons_words_and_the_answer_from_a_codex_turn(tmp_path, first):
+    handed = _what_the_judge_was_handed(tmp_path, first)
+
+    assert "my codex question about orchids" in handed and "my codex answer about orchids" in handed
+    for never in ("soul line", "kestrel", "handed-on-record-text", "recent-memory"):
+        assert never not in handed
+
+
+def _other_mind_folder(tmp_path: Path) -> Path:
+    other = tmp_path / "other-mind"
+    other.mkdir()
+    (other / ".env").write_text("MIND_NAME=bob\nMIND_ID=other-id\n")
+    return other
+
+
+def test_a_named_folder_that_is_another_minds_is_a_failed_save_and_never_saves_as_that_mind(tmp_path):
+    other = _other_mind_folder(tmp_path)
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "1", "stored": True, "entry_id": "1"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, MIND_ROOT="",
+                   hook_files=[("mind-root", f"{other}\n")])
+        stored = "/memory/store" in server.seen
+
+    assert not stored
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "bob" in notes[0]["reason"] and "mind-root" in notes[0]["reason"]
+    assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+@pytest.mark.parametrize("how", ["relative", "top", "link"])
+def test_a_mind_root_that_is_not_a_whole_path_the_top_of_the_machine_or_a_link_is_a_failed_save(tmp_path, how):
+    real = _other_mind_folder(tmp_path)
+    named = {"relative": "some/folder", "top": "/", "link": str(tmp_path / "link-to-mind")}[how]
+    if how == "link":
+        os.symlink(real, named)
+    with _Server({**WORKING}) as server:
+        _run_shell(tmp_path, server, MIND_ROOT="", hook_files=[("mind-root", named + "\n")])
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "mind-root" in notes[0]["reason"]
+    assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+def test_the_install_and_its_check_cover_a_dsh_minds_shell_saver_and_leave_its_other_files_alone(tmp_path):
+    from minds.harness import prompt_hooks
+
+    hooks = tmp_path / "bob" / ".dsh" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "auto_remember.sh").write_text("# the older saver\n")
+    (hooks / "contextual_retrieval.py").write_text("# its own per-message program\n")
+    (tmp_path / "bob" / ".dsh" / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "bash /usr/src/app/minds/bob/.dsh/hooks/auto_remember.sh"}]}]}}))
+
+    assert prompt_hooks.drifted(tmp_path) == [f"bob/saver in {hooks}"]
+    assert prompt_hooks.main(["--minds-dir", str(tmp_path), "--install"]) == 0
+
+    assert prompt_hooks.drifted(tmp_path) == []
+    assert (hooks / "auto_remember.sh").read_text() == SHELL.read_text()
+    assert (hooks / "contextual_retrieval.py").read_text() == "# its own per-message program\n"

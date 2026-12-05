@@ -34,6 +34,16 @@ FILES = {
     "auto_remember.sh": _HERE / "stop_hook_scripts" / "auto_remember.sh",
 }
 
+#: What a mind of the dsh kind runs from its own hooks folder when its hook file names
+#: the shell after-turn saver: the saver, the notes a failed save leaves, and the
+#: reader of the dsh turn log. Its per-message program is its own and is never
+#: replaced by this installer (the dsh kind runs another one than Claude and codex).
+SAVER_FILES = {
+    "auto_remember.sh": FILES["auto_remember.sh"],
+    "save_notes.py": FILES["save_notes.py"],
+    "dsh_transcript.py": _HERE / "dsh_hook_scripts" / "dsh_transcript.py",
+}
+
 #: Where each kind of mind keeps its copy, under ``minds/<name>/``.
 LOCATIONS = {"claude": ".claude/hooks", "codex": ".codex/hooks"}
 
@@ -91,12 +101,114 @@ def install_folder(folder: Path) -> list[str]:
     return changed
 
 
+#: The one-line file beside the after-turn program that names the mind's own folder,
+#: for a mind that is run by hand outside the service, or inside a container whose
+#: image holds another folder of the same name. It is the mind's, not tracked: the
+#: installer writes it only when told the folder, and the drift check does not
+#: compare it.
+MIND_ROOT_FILE = "mind-root"
+
+
+def write_mind_root(folder: Path, mind_root: Path, as_seen_inside: bool = False,
+                    check_only: bool = False) -> bool:
+    """Name the mind's folder beside the after-turn program. True when it changed.
+
+    What may be named: a whole path (never one relative to wherever the command
+    ran), not the top of the machine, not a link, and, when it is on this
+    machine, a folder that is there and holds a ``.env`` of a mind. A path as
+    the mind's container sees it cannot be checked from here, and the after-turn
+    program checks it at every save instead. The hooks folder itself may not be a
+    link. Never name a folder for a hooks folder several minds share: this cannot
+    tell, and the program refuses at the save a folder whose .env is another mind
+    than the one the service started. Anything else is refused in words, and
+    nothing is written. ``check_only`` does every check and writes nothing."""
+    root = Path(mind_root)
+    if not root.is_absolute():
+        raise ValueError(f"{mind_root} is not a whole path (it must begin with /), so it was not written")
+    if root == Path(root.anchor):
+        raise ValueError("the top of the machine cannot be a mind's folder, so nothing was written")
+    if Path(folder).is_symlink():
+        raise ValueError(f"{folder} is a link, so nothing was written through it")
+    if not as_seen_inside:
+        if root.is_symlink():
+            raise ValueError(f"{mind_root} is a link, so it was not written")
+        if not root.is_dir():
+            raise ValueError(f"{mind_root} is not a folder, so it was not written")
+        if not (root / ".env").is_file():
+            raise ValueError(f"{mind_root} holds no .env of a mind, so it was not written")
+    out = Path(folder) / MIND_ROOT_FILE
+    text = f"{mind_root}\n"
+    if out.is_file() and not out.is_symlink() and out.read_text() == text:
+        return False
+    if not check_only:
+        hook_install.write_text_whole(out, text)
+    return True
+
+
 def folder_drift(folder: Path) -> list[str]:
     """The tracked files this hooks folder lacks or holds a different copy of.
     The folder was named, so a file missing from it is as old as one that differs."""
     return [name for name, source in FILES.items()
             if not (Path(folder) / name).is_file()
             or _digest(Path(folder) / name) != _digest(source)]
+
+
+def saver_folders(minds_dir: Path) -> list[tuple[str, Path]]:
+    """Every folder, as ``(mind, folder)``, whose hook file (a dsh mind's ``hooks.json``)
+    names a shell after-turn saver. The folder is the one that saver is named in.
+    A hook file that cannot be read is skipped here and named by the dsh check."""
+    from minds.harness import dsh_hooks
+    import shlex
+    out: list[tuple[str, Path]] = []
+    for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
+        for config_path, _programs in dsh_hooks.hook_files(mind):
+            try:
+                config = json.loads(config_path.read_text())
+            except (ValueError, OSError):
+                continue
+            for groups in (config.get("hooks") or {}).values():
+                for group in groups if isinstance(groups, list) else []:
+                    for hook in (group or {}).get("hooks") or [] if isinstance(group, dict) else []:
+                        command = hook.get("command") if isinstance(hook, dict) else None
+                        if not isinstance(command, str):
+                            continue
+                        try:
+                            words = shlex.split(command)
+                        except ValueError:
+                            words = command.split()
+                        for word in words:
+                            if word.endswith("/auto_remember.sh") or word == "auto_remember.sh":
+                                prefix = f"{dsh_hooks.CONTAINER_APP_ROOT}/minds/"
+                                if word.startswith(prefix):
+                                    where = Path(minds_dir) / word[len(prefix):]
+                                else:
+                                    where = Path(word)
+                                found = (mind.name, where.parent)
+                                if found not in out:
+                                    out.append(found)
+    return out
+
+
+def saver_drift(folder: Path) -> list[str]:
+    """The saver files this folder lacks or holds a different copy of."""
+    return [name for name, source in SAVER_FILES.items()
+            if not (Path(folder) / name).is_file()
+            or _digest(Path(folder) / name) != _digest(source)]
+
+
+def install_saver(folder: Path) -> list[str]:
+    """Put the tracked saver, its notes module and the dsh log reader into one
+    folder, touching nothing else there (the mind's own per-message program, hook
+    file and every other file stay as they are). What each replaces is kept beside it.
+    The names of the files that changed."""
+    changed = []
+    for name, source in SAVER_FILES.items():
+        out = Path(folder) / name
+        if out.is_file() and not out.is_symlink() and _digest(out) == _digest(source):
+            continue
+        _place(source, out)
+        changed.append(name)
+    return changed
 
 
 def drifted(minds_dir: Path) -> list[str]:
@@ -115,6 +227,9 @@ def drifted(minds_dir: Path) -> list[str]:
             if len(present) != len(FILES) or any(
                     _digest(p) != wants[n] for n, p in present.items()):
                 found.append(f"{mind.name}/{kind}")
+    for name, folder in saver_folders(minds_dir):
+        if saver_drift(folder):
+            found.append(f"{name}/saver in {folder}")
     return found
 
 
@@ -316,12 +431,19 @@ Settings each Claude mind needs (the operator edits them; this command does not)
 Without these, a mind keeps the older behaviour: every rule on every message."""
 
 
-def _folders(folders: list[Path], *, install: bool, check: bool) -> int:
+def _folders(folders: list[Path], *, install: bool, check: bool,
+             mind_root: Path | None = None, inside: bool = False) -> int:
     """Show or install the tracked files for named hooks folders. A dry run unless
     ``install``; with ``check`` the exit is 1 when any folder differs."""
     differs = 0
     for folder in folders:
         wrong = folder_drift(folder)
+        if mind_root is not None and not check:
+            would = write_mind_root(folder, mind_root, inside, check_only=not install)
+            if would and install:
+                print(f"{folder}: named {mind_root} as the mind's folder (file {MIND_ROOT_FILE})")
+            elif would:
+                print(f"{folder}: would name {mind_root} as the mind's folder (file {MIND_ROOT_FILE}); run again with --install")
         if not wrong:
             print(f"{folder}: already the tracked copies")
             continue
@@ -353,6 +475,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="one hooks folder to show or install into, for a mind whose "
                          "hooks are not under a minds folder (an edge mind's "
                          "~/.claude/hooks or ~/.codex/hooks); may be given more than once")
+    ap.add_argument("--mind-root", type=Path,
+                    help="with one --hooks-dir: the folder of the mind itself, written beside "
+                         "the after-turn program for a mind run by hand outside the service "
+                         "or inside a container (it is not put in a settings file)")
+    ap.add_argument("--mind-root-inside-container", action="store_true",
+                    help="the --mind-root path is the one the mind's container sees; it is "
+                         "not looked for on this machine")
     ap.add_argument("--install", action="store_true",
                     help="really replace the copies that differ")
     ap.add_argument("--check", action="store_true",
@@ -360,8 +489,20 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not args.minds_dir and not args.hooks_dir:
         ap.error("give --minds-dir or at least one --hooks-dir")
+    if args.mind_root and args.minds_dir:
+        ap.error("--mind-root names one mind's folder and goes with one --hooks-dir, not with --minds-dir")
+    if args.mind_root_inside_container and not args.mind_root:
+        ap.error("--mind-root-inside-container goes with --mind-root")
     if args.hooks_dir and not args.minds_dir:
-        return _folders(args.hooks_dir, install=args.install, check=args.check)
+        if args.mind_root and len(args.hooks_dir) != 1:
+            ap.error("--mind-root names one mind's folder, so give one --hooks-dir with it")
+        try:
+            return _folders(args.hooks_dir, install=args.install, check=args.check,
+                            mind_root=args.mind_root,
+                            inside=args.mind_root_inside_container)
+        except (ValueError, hook_install.LinkRefused) as exc:
+            print(f"ERROR: {exc}")
+            return 1
     changed = 0
     for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
         for kind in LOCATIONS:
@@ -382,6 +523,24 @@ def main(argv: list[str] | None = None) -> int:
                 state = ("would replace its copies" if copy.is_file()
                          else "would add the copies")
                 print(f"{mind.name} {kind}: {state}")
+    for name, folder in saver_folders(args.minds_dir):
+        wrong = saver_drift(folder)
+        label = f"{name} saver in {folder}"
+        if not wrong:
+            print(f"{label}: already the tracked copy")
+            continue
+        changed += 1
+        if args.install and not args.check:
+            try:
+                install_saver(folder)
+                print(f"{label}: installed {', '.join(wrong)} (any old copy kept as "
+                      f"<name>.before-install-<date and time>); its own per-message "
+                      "program and hook file were not touched")
+            except (hook_install.LinkRefused, OSError) as exc:
+                print(f"ERROR: {label}: {exc}")
+                return 1
+        else:
+            print(f"{label}: would replace or add {', '.join(wrong)}")
     failed: list[str] = []
     for mind in sorted(p for p in args.minds_dir.iterdir() if p.is_dir()):
         for kind, settings in SETTINGS.items():
