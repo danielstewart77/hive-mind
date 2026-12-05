@@ -77,9 +77,13 @@ async def renew_google(row: dict[str, Any]) -> str:
     try:
         await asyncio.to_thread(creds.refresh, Request())
     except RefreshError as exc:
-        raise ConnectionStopped(
-            "Google refused to renew it, so the access was withdrawn or has "
-            "expired") from exc
+        # Only Google saying the grant itself is no good stops a connection.
+        # A busy or failing Google is not the person's doing and is retried.
+        if "invalid_grant" in str(exc) or "invalid_client" in str(exc):
+            raise ConnectionStopped(
+                "Google refused to renew it, so the access was withdrawn or "
+                "has expired") from exc
+        raise Unreachable("Google could not renew it just now") from exc
     except TransportError as exc:
         raise Unreachable("Google could not be reached") from exc
     return creds.to_json()

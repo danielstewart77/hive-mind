@@ -325,6 +325,14 @@ async def with_fresh_sign_in(account: Account) -> Account:
             f"{exc}, so {account.owner}'s {_NAME[service]} sign-in could not "
             "be renewed. Nothing was used. Try again in a moment, and tell "
             f"{account.owner} if it keeps failing.")) from exc
+    except Exception as exc:  # noqa: BLE001 - said in words, never a bare 500
+        log.error("renewing %s's %s sign-in failed: %s", account.owner,
+                  service, type(exc).__name__, exc_info=True)
+        raise HTTPException(503, (
+            f"{account.owner}'s {_NAME[service]} sign-in could not be "
+            "renewed just now (the hive's database or the account did not "
+            "answer in time). Nothing was used. Try again in a moment, and "
+            f"tell {account.owner} if it keeps failing.")) from exc
     if row is None or int(row["id"]) != account.connection_id:
         raise HTTPException(403, ACCOUNT_CHANGED.format(
             owner=account.owner, name=_NAME[service], holder=account.mind))

@@ -77,6 +77,7 @@ import skill_submissions
 import sentinel_review
 import sso
 import store
+import hive_data
 from hive_data import core
 from hive_data.errors import HiveDataError, ValueRefused
 from auth import (
@@ -5752,7 +5753,8 @@ async def connections_callback(request: Request, name: str, code: str = "",
     if config is None:
         return await refused(connected_accounts.not_set_up(key), 409)
     if (not flow or flow.get("provider") != key or not state
-            or not hmac.compare_digest(str(flow.get("state")), state)
+            or not hmac.compare_digest(str(flow.get("state")).encode(),
+                                       state.encode())
             or flow.get("person") != me):
         # Not started from this browser by this person: nothing is connected.
         return await refused(
@@ -5773,9 +5775,11 @@ async def connections_callback(request: Request, name: str, code: str = "",
     person_row = await core.get_user(me)
     now = int(time.time())
     try:
-        for service in connected_accounts.ACCOUNTS[key]:
-            await tools_ops.save_connection(
-                int(person_row["id"]), service, token, account, now)
+        async with hive_data.transaction() as unit:
+            for service in connected_accounts.ACCOUNTS[key]:
+                await tools_ops.save_connection(
+                    int(person_row["id"]), service, token, account, now,
+                    unit=unit)
     except HiveDataError as exc:
         log_event(log, "connections.save.failed", level=logging.ERROR,
                   **_actor_fields(user), provider=key, reason=type(exc).__name__)
@@ -5800,8 +5804,10 @@ async def connections_disconnect(request: Request, name: str):
     key = _connect_provider_or_404(name)
     row = await core.get_user(auth.normalize_username(str(user["username"])))
     try:
-        for service in connected_accounts.ACCOUNTS[key]:
-            await tools_ops.remove_connection(int(row["id"]), service)
+        async with hive_data.transaction() as unit:
+            for service in connected_accounts.ACCOUNTS[key]:
+                await tools_ops.remove_connection(int(row["id"]), service,
+                                                  unit=unit)
     except HiveDataError as exc:
         log_event(log, "connections.disconnect.failed", level=logging.ERROR,
                   **_actor_fields(user), provider=key, reason=type(exc).__name__)

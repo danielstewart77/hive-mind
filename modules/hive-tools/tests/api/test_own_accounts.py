@@ -114,6 +114,9 @@ async def test_a_mind_of_a_person_who_is_not_an_administrator_is_refused_every_t
         ("POST", "/browser/navigate"), ("POST", "/sms/send"),
         ("GET", "/ollama/models"), ("POST", "/ollama/chat"),
         ("GET", "/training/status"), ("POST", "/schema/request-new-type"),
+        ("GET", "/sms/inbound/enabled"),
+        ("POST", "/docker/mind-renames/reserve"),
+        ("GET", "/docker/mind-renames/x"),
     ]
     with google():
         refused = {path: (await client.request(
@@ -167,3 +170,49 @@ async def test_the_second_persons_mind_asking_for_approval_is_announced_to_the_s
     assert decided.status_code == 200 and decided.json()["decided_by"] == "erin"
     assert sent.status_code == 200
     assert built == [ERINS]
+
+
+async def test_a_mind_is_refused_when_its_owner_is_switched_off_or_the_connection_has_stopped(
+        db_conn: RawSQL) -> None:
+    """erin's mind is refused in words when erin's account is switched off, and
+    when her Google connection is marked stopped; neither is answered from
+    another account."""
+    _, bo = await _two_people()
+    _, client = await an_app()
+    pid = await a_person("erin")
+    with google() as (built, _service):
+        await tools.break_connection(
+            (await tools.connection(pid, "gmail"))["id"], 1, "Google refused to renew it")
+        stopped = await client.get("/gmail/messages?query=x", headers=bearer(bo))
+        await connect_accounts("erin", ("gmail",), google=a_google_signin(access=ERINS))
+        user = next(u for u in await core.list_users() if u["username"] == "erin")
+        await core.update_user(user["id"], disabled_at=int(time.time()))
+        off = await client.get("/gmail/messages?query=x", headers=bearer(bo))
+
+    assert stopped.status_code == 403
+    assert "connection has stopped working: Google refused to renew it" in stopped.json()["detail"]
+    assert off.status_code == 403
+    assert "switched off or removed" in off.json()["detail"]
+    assert built == []
+
+
+async def test_a_yes_given_after_the_account_was_connected_again_runs_nothing_and_says_why(
+        db_conn: RawSQL, held: None) -> None:
+    """erin's mail waits for her yes; she disconnects and connects Google
+    again; her yes is then for an account that is gone. Nothing is sent, and
+    the mind is told the account changed, not that erin said no."""
+    _, bo = await _two_people()
+    erin = await generate_person_key("erin")
+    _, client = await an_app()
+    send = {"to": "a@example.test", "subject": "s", "body": "b"}
+    with google() as (built, service):
+        call = asyncio.create_task(client.post("/gmail/send", json=send, headers=bearer(bo)))
+        request_id = await the_waiting_request(5.0)
+        await connect_accounts("erin", ("gmail",), google=a_google_signin(access="again"))
+        await client.post(f"/hitl/{request_id}/respond", json={"action": "approve"},
+                          headers=bearer(erin))
+        reply = await asyncio.wait_for(call, 5)
+
+    assert reply.status_code == 403
+    assert "connection changed while this request waited" in reply.json()["detail"]
+    assert built == []

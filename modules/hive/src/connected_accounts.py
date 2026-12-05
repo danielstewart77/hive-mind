@@ -175,6 +175,15 @@ async def finish(config: Provider, code: str, verifier: str
                 "Google gave no way to keep the connection alive, so nothing "
                 "was connected. Remove this app in your Google account's "
                 "security settings and connect again.")
+        granted = str(body.get("scope") or "").split()
+        missing = [n for n, scope in (("Gmail", GOOGLE_SCOPES[0]),
+                                      ("Calendar", GOOGLE_SCOPES[1]))
+                   if scope not in granted]
+        if missing:
+            raise ConnectFailed(
+                f"Google was not given access to {' and '.join(missing)}, so "
+                "nothing was connected. Connect again and leave every box "
+                "ticked.")
         info = await _get(GOOGLE_USERINFO_URL, body["access_token"])
         expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(
             now + int(body.get("expires_in", 3600))))

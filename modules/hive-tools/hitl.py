@@ -527,19 +527,16 @@ async def respond_to_hitl(
         # it would use was disconnected or connected again, must not run one
         # person's account for another's mind. Such a request is denied,
         # never run.
-        from auth_api import account_changed, owner_refusal
+        from auth_api import owner_refusal
 
         pending = await store.request(request_id)
-        if pending is not None:
-            mind = str(pending.get("caller_mind") or "")
-            if pending.get("owner") is not None:
-                if await account_changed(
-                        mind, _service_of(str(pending["tool_name"])),
-                        str(pending["owner"]), pending.get("connection_id")):
-                    new_status = "denied"
-            elif await owner_refusal(mind):
-                new_status = "denied"
-
+        if (pending is not None and pending.get("owner") is None
+                and await owner_refusal(str(pending.get("caller_mind") or ""))):
+            new_status = "denied"
+        # A request made on a person's own account is not turned into a
+        # denial here: the held call looks again when the yes arrives and
+        # refuses in words that say the account changed, so the mind is not
+        # told the person said no when they said yes.
     async with store.transaction():
         row = await store.decide_request(request_id, new_status, now, now,
                                          decided_by)
