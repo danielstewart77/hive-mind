@@ -1074,10 +1074,7 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
     `tmpfs` list put after its `volumes` list. Every other line is untouched."""
     lines = raw.splitlines(keepends=True)
     for service, entries in added.items():
-        s_at = next((i for i, l in enumerate(lines)
-                     if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
-        if s_at is None:
-            raise Stop(f"cannot find the service {service} to edit")
+        s_at = _service_line(lines, service)
         s_indent = len(lines[s_at]) - len(lines[s_at].lstrip())
         end = len(lines)
         for i in range(s_at + 1, len(lines)):
@@ -1205,11 +1202,19 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
     return {"ok": not any(c.get("problem") for c in changes), "changes": changes}
 
 
-def _service_range(lines: list[str], service: str) -> tuple[int, int]:
-    start = next((i for i, l in enumerate(lines)
-                  if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))), None)
-    if start is None:
+def _service_line(lines: list[str], service: str) -> int:
+    """The line of the service's own key: of the lines that name it, the one
+    that sits shallowest, since a `depends_on` or `links` entry naming the same
+    mind sits deeper than the service does."""
+    found = [(len(l) - len(l.lstrip()), i) for i, l in enumerate(lines)
+             if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))]
+    if not found:
         raise Stop(f"cannot find the service {service} to edit")
+    return min(found)[1]
+
+
+def _service_range(lines: list[str], service: str) -> tuple[int, int]:
+    start = _service_line(lines, service)
     indent = len(lines[start]) - len(lines[start].lstrip())
     end = len(lines)
     for i in range(start + 1, len(lines)):

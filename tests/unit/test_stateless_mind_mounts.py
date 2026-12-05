@@ -1147,3 +1147,25 @@ def test_hide_tools_gives_a_mind_with_neither_a_volumes_nor_a_tmpfs_list_the_emp
     assert mask in yaml.safe_load(other.read_text())["services"]["bea"]["tmpfs"]
     mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
     assert json.loads(capsys.readouterr().out)["changes"] == []
+
+
+def test_hide_tools_puts_the_empty_mount_in_the_minds_own_service_not_in_another_that_lists_it_under_depends_on(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    env = lambda n: [f"MIND_NAME={n}", f"MIND_ID=id-{n}"]
+    path.write_text(yaml.safe_dump({"services": {
+        "ada": {"environment": env("ada"), "volumes": _own(root, "ada"),
+                "tmpfs": [f"{IMAGE_COPY}:size=1k,mode=0"],
+                "depends_on": {"bea": {"condition": "service_started"}}},
+        "bea": {"environment": env("bea"), "volumes": _own(root, "bea")}}}, sort_keys=False))
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(path), "--write"])
+    capsys.readouterr()
+
+    doc = yaml.safe_load(path.read_text())
+    assert code == 0
+    assert doc["services"]["bea"]["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert doc["services"]["ada"]["depends_on"] == {"bea": {"condition": "service_started"}}
+    _, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
+    assert not [f for f in report["findings"] if f["kind"] == "image"]
