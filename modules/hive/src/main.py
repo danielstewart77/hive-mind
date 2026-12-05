@@ -5943,6 +5943,10 @@ async def approval_decision(request: Request, request_id: str, action: str = For
         notice = str(response.json()["note"])
     if response.status_code == 409:
         notice = "This request was already decided or has expired; nothing was changed."
+    elif response.status_code == 503:
+        notice = ("Something failed while the hive checked your answer, so it "
+                  "was not recorded. Nothing ran. Try again in a moment, and "
+                  "tell an administrator if it keeps failing.")
     elif response.status_code >= 400 and response.status_code not in (403, 404):
         notice = f"The tools refused the decision ({response.status_code})."
     return await _approval_page(request, request_id, notice=notice)

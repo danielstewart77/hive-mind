@@ -93,6 +93,38 @@ def test_a_mind_is_refused_another_minds_notices(world):
     assert waiting == [{"announce_state": "queued"}]
 
 
+def test_only_the_minds_own_key_takes_its_waiting_notices_and_reports_on_them(world):
+    """Another mind's key, the owner's own key, an administrator's key and a
+    service's key are each refused, and the notice stays waiting."""
+    from comms_broker_pg import service_key, mind_key as _mind_key
+    from comms import user_access
+
+    service_key("svc-bearer-0123456789")  # secret-guard: allow
+    erin = "erin-person-key-0123456789"  # secret-guard: allow
+    _run(execute("INSERT INTO core.users (username, password_hash, created_at) "
+                 "VALUES ('erin', 'x', 0) ON CONFLICT DO NOTHING"))
+    _run(execute("INSERT INTO core.credentials (holder, username, role, token_sha, "
+                 "created_at) VALUES ('erin', 'erin', $1, $2, 0) ON CONFLICT DO NOTHING",
+                 user_access.USER_KEY, user_access.digest(erin)))
+    refused = {}
+    with world() as client:
+        for who, key in (("another mind", ADA_KEY), ("its owner", erin),
+                         ("an administrator", "admin-bearer"),
+                         ("a service", "svc-bearer-0123456789"),  # secret-guard: allow
+                         ("no key", "")):
+            got = client.get("/minds/bo/announcements", headers=_as(key))
+            sent = client.post("/minds/bo/announcements/rq-bo/result",
+                               headers=_as(key), json={"delivered": True})
+            refused[who] = (got.status_code, sent.status_code)
+        waiting = _run(fetch(
+            "SELECT announce_state FROM tools.hitl_requests WHERE id = 'rq-bo'"))
+        own = client.get("/minds/bo/announcements", headers=_as(BO_KEY))
+
+    assert all(a in (401, 404) and b in (401, 404) for a, b in refused.values()), refused
+    assert waiting == [{"announce_state": "queued"}]
+    assert own.status_code == 200 and len(own.json()) == 1
+
+
 def test_a_notice_is_handed_out_once(world):
     with world() as client:
         first = client.get("/minds/bo/announcements", headers=_as(BO_KEY)).json()

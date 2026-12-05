@@ -351,6 +351,21 @@ async def _own_mind_keys_or_refuse(request: Request) -> set[str] | None:
     return await user_access.holder_keys(caller)
 
 
+async def _minds_own_keys_or_refuse(request: Request) -> set[str]:
+    """For the two routes only a mind's own bot may call: the keys naming the
+    one mind that presented its own credential. Everyone else is refused 401,
+    whatever the gate let through: an administrator's key, a person's key, the
+    key of the person who owns the mind, a service's key and an unknown caller.
+    """
+    caller = _caller(request)
+    if caller.role != user_access.MIND or caller.sees_everything():
+        raise HTTPException(401, "Invalid token")
+    keys = await user_access.holder_keys(caller)
+    if not keys:
+        raise HTTPException(401, "Invalid token")
+    return keys
+
+
 async def _names_own_mind(caller: user_access.Caller, mind_id: object) -> bool:
     """Whether this caller may act *as* the mind it named.
 
@@ -1484,7 +1499,9 @@ def _announcement_words(detail: str | None, chat_ref: str | None = None) -> str:
     owner's own chat number is taken out whatever its length."""
     text = _BOT_KEY.sub("[removed]", str(detail or ""))
     if chat_ref and len(str(chat_ref)) >= 3:
-        text = text.replace(str(chat_ref), "[removed]")
+        # Only the number on its own: never digits inside a longer number.
+        text = re.sub(r"(?<!\d)" + re.escape(str(chat_ref)) + r"(?!\d)",
+                      "[removed]", text)
     text = _CHAT_NUMBER.sub("[removed]", text)
     return " ".join(text.split())[:500]
 
@@ -1511,8 +1528,10 @@ async def get_mind_announcements(request: Request, mind_id: str):
     """The approval notices waiting to be said on this mind's own bot.
 
     Asked by the mind's own bot with the mind's own key, and answered only for
-    that mind (no credential of the gateway's own stands for an administrator,
-    and a person's or a service's key is refused at the gate). The gateway sends
+    that mind. Every other key is refused 401, twice over: the gate refuses a
+    person's key (an administrator's too), and this handler refuses anything
+    that is not a mind's own key (a service's included). Another mind's key
+    is refused 404. The gateway sends
     nothing to Telegram and holds no bot's token: this hands the notice to the
     program that does, the bot, with the chat to say it in. The chat is the
     one the person who owns the mind opened on this mind's bot, read now; if
@@ -1520,10 +1539,9 @@ async def get_mind_announcements(request: Request, mind_id: str):
     settled as not delivered with that reason instead of being sent anywhere
     else. Each notice is handed out once.
     """
-    keys = await _own_mind_keys_or_refuse(request)
+    keys = await _minds_own_keys_or_refuse(request)
     row = await core.get_mind_by_id_or_name(mind_id)
-    if not row or (keys is not None
-                   and not user_access.mind_is_named_in(keys, row["mind_id"])):
+    if not row or not user_access.mind_is_named_in(keys, row["mind_id"]):
         raise HTTPException(404, "No such mind")
     for stuck in await tools_ops.unconfirm_stuck_announcements(int(time.time())):
         log.warning("approval notice %s for %s was taken by a bot and never "
@@ -1567,10 +1585,9 @@ async def post_mind_announcement_result(
     """The mind's bot says whether Telegram took a notice. A failure is
     recorded with its reason on the request, where the mind that asked reads
     it, and put once on the Hive Errors page."""
-    keys = await _own_mind_keys_or_refuse(request)
+    keys = await _minds_own_keys_or_refuse(request)
     row = await core.get_mind_by_id_or_name(mind_id)
-    if not row or (keys is not None
-                   and not user_access.mind_is_named_in(keys, row["mind_id"])):
+    if not row or not user_access.mind_is_named_in(keys, row["mind_id"]):
         raise HTTPException(404, "No such mind")
     if body.delivered:
         changed = await tools_ops.settle_announcement(

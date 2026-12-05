@@ -295,10 +295,14 @@ async def account_changed(mind: str, service: str, owner: str,
                           connection_id: int | None) -> bool:
     """Whether the account a request was made on is no longer the one its
     mind would use now: another owner, or a connection disconnected, stopped
-    or made again since. Asked when a yes arrives."""
+    or made again since. Asked when a yes arrives. When whose account it is
+    cannot be read (503), that is not a change: it is raised, so the yes is not
+    recorded and the person is told something failed."""
     try:
         now = await account_for(mind, service)
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            raise
         return True
     return now.owner != owner or now.connection_id != connection_id
 

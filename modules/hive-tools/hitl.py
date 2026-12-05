@@ -594,12 +594,14 @@ async def respond_to_hitl(
             "Your yes is recorded, but the account this request was made on "
             "has changed since (the mind changed hands, or the account was "
             "disconnected or connected again), so nothing will run on it and "
-            "no standing permission is made. The mind is told so.")
+            "no standing permission is made. If the mind's call is still waiting it "
+            "is told so; if not, nothing runs.")
     elif earns_no_grant:
         result["note"] = (
             "Your yes is recorded, but the mind that asked now belongs to "
             "someone who is not an administrator, so this tool is closed to "
-            "it: nothing will run, and the mind is told so.")
+            "it: nothing will run. If the mind's call is still waiting it is told "
+            "so.")
     # The call that asked is held open on this request: wake it to read the
     # decision. Only after the decision has committed.
     wake = _WAKE.get(request_id)
