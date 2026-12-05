@@ -12,6 +12,13 @@
 
 set -uo pipefail
 
+# The detached copy says so, then lets go of the output the hook that started it
+# is waiting on (see below).
+if [ -n "${AUTO_REMEMBER_DETACHED:-}" ]; then
+    echo in-own-session
+    exec >/dev/null 2>&1
+fi
+
 # A run the machinery starts for itself neither saves nor leaves notes. The
 # rotation check marks the runs it starts (a review of the mind's README) with
 # either name, by harness.
@@ -24,11 +31,16 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EVENT=$(cat)
 
 # Run the whole save in a session of its own. The harness of some minds ends
-# every hook's process group when the turn's process exits, and a background
-# subshell left in that group is killed mid-classification: nothing stored,
-# nothing logged, no note. A harness that does not do this loses nothing by it.
-# Without setsid on this machine the save runs where it is, as it did before.
+# every hook's process group when the turn's process exits, and a save left in
+# that group is killed mid-classification: nothing stored, nothing logged, no
+# note. The save is started with `setsid -f`, and this hook waits until it says
+# it is in its own session (it prints one line, then closes its output), so a
+# group ended the instant this hook returns finds nothing of the save in it.
+# Without setsid, or a setsid that cannot do this, the save runs where it is.
 if [ -z "${AUTO_REMEMBER_DETACHED:-}" ] && command -v setsid >/dev/null 2>&1; then
+    _READY=$(printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid -f bash "${BASH_SOURCE[0]}" 2>/dev/null)
+    [ "$_READY" = "in-own-session" ] && exit 0
+    # setsid -f is not there on this machine: start it the older way.
     printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid bash "${BASH_SOURCE[0]}" >/dev/null 2>&1 &
     exit 0
 fi
@@ -52,15 +64,35 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     # settings, and inside a container the image's folder is not the mind's. The
     # install can name the mind's folder in a one-line file beside this program
     # (mind-root): not a line in a settings file, which the gateway reads as a
-    # path that must exist. What the service handed always wins; a named folder
-    # that is not there is a failed save, told to the mind, never a quiet other folder.
+    # path that must exist. The file is read only when the service handed no
+    # MIND_ROOT (a handed MIND_ROOT always wins; HIVE_PROJECT_DIR does not, it
+    # is read only when there is no file). What it names must be a whole path,
+    # not a link, a folder that is there and holds a .env of its own, and not the
+    # top of the machine; a folder that is not all of those is a failed save, told
+    # to the mind and written where the operator looks, never a quiet other folder.
+    _HANDED_NAME="${MIND_NAME:-}"; _HANDED_ID="${MIND_ID:-}"
     if [ -z "${MIND_ROOT:-}" ] && [ -f "$HOOK_DIR/mind-root" ]; then
         _NAMED_ROOT="$(head -n 1 "$HOOK_DIR/mind-root" 2>/dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        if [ -n "$_NAMED_ROOT" ] && [ -d "$_NAMED_ROOT" ]; then
-            MIND_ROOT="$_NAMED_ROOT"
-        else
+        _ROOT_PROBLEM=""
+        [ -L "$HOOK_DIR/mind-root" ] && _NAMED_ROOT="" && _ROOT_PROBLEM="the mind-root file is a link"
+        case "$_NAMED_ROOT" in
+            "") [ -n "$_ROOT_PROBLEM" ] || _ROOT_PROBLEM="the file names no folder" ;;
+            /) _ROOT_PROBLEM="it names the top of the machine" ;;
+            /*) ;;
+            *) _ROOT_PROBLEM="it names a folder that is not a whole path ($_NAMED_ROOT)" ;;
+        esac
+        if [ -z "$_ROOT_PROBLEM" ]; then
+            if [ -L "$_NAMED_ROOT" ]; then _ROOT_PROBLEM="$_NAMED_ROOT is a link"
+            elif [ ! -d "$_NAMED_ROOT" ]; then _ROOT_PROBLEM="$_NAMED_ROOT is not there"
+            elif [ ! -r "$_NAMED_ROOT/.env" ]; then _ROOT_PROBLEM="$_NAMED_ROOT holds no .env of a mind"
+            fi
+        fi
+        if [ -n "$_ROOT_PROBLEM" ]; then
             _BAD_ROOT=1
             MIND_ROOT="$HOOK_DIR"   # only so the failure below has a place to be logged, beside this program
+        else
+            MIND_ROOT="$_NAMED_ROOT"
+            _NAMED_USED=1
         fi
     fi
     if [ -z "${MIND_ROOT:-}" ]; then
@@ -74,6 +106,17 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     fi
     if [ -r "$MIND_ROOT/.env" ]; then
         set -a; . "$MIND_ROOT/.env"; set +a
+    fi
+    if [ -n "${_NAMED_USED:-}" ]; then
+        # A folder that is another mind's must not make this one save as it.
+        if { [ -n "$_HANDED_NAME" ] && [ "$_HANDED_NAME" != "${MIND_NAME:-}" ]; } \
+           || { [ -n "$_HANDED_ID" ] && [ "$_HANDED_ID" != "${MIND_ID:-}" ]; }; then
+            _BAD_ROOT=1
+            _ROOT_PROBLEM="$_NAMED_ROOT belongs to the mind ${MIND_NAME:-?}, not to ${_HANDED_NAME:-this one}"
+            unset MIND_KEY MIND_KEY_FILE LUCENT_BEARER_TOKEN HIVE_TOOLS_TOKEN
+            MIND_NAME="$_HANDED_NAME"; MIND_ID="$_HANDED_ID"
+            MIND_ROOT="$HOOK_DIR"
+        fi
     fi
 
     # The addresses. What the mind was handed wins. Otherwise a container names
@@ -123,6 +166,21 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         else SPECS_DIR="$MIND_ROOT/../../specs/data-classes"; fi
     fi
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
+    if [ -n "${_BAD_ROOT:-}" ]; then
+        # Told to the mind, and logged beside this program and, where the folder
+        # is there, in that folder too: the operator looks in one of the two.
+        mkdir -p "$LOG_ROOT" 2>/dev/null
+        _bad_line="$(jq -nc --arg ts "$(date -u +%FT%TZ)" --arg sid "$SESSION_ID" --arg why "${_ROOT_PROBLEM:-}" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"mind-root-unusable", detail:$why}')"
+        printf '%s\n' "$_bad_line" >> "$LOG_ROOT/runs.jsonl" 2>/dev/null
+        # And in the mind's own record, when the service named the mind and its folder is there.
+        _OWN_RECORD="${AUTO_REMEMBER_LOG_DIR:-/usr/src/app/minds/${_HANDED_NAME:-}/data/auto-remember}"
+        if [ -n "${_HANDED_NAME:-}${AUTO_REMEMBER_LOG_DIR:-}" ] && [ -d "$_OWN_RECORD" ] && [ "$_OWN_RECORD" != "$LOG_ROOT" ]; then
+            printf '%s\n' "$_bad_line" >> "$_OWN_RECORD/runs.jsonl" 2>/dev/null
+        fi
+        _note "the memory of the last turn" "the mind-root file is unusable: ${_ROOT_PROBLEM:-}; nothing saved (see runs.jsonl in $LOG_ROOT)"
+        exit 0
+    fi
     if [ -z "${MIND_NAME:-}" ] || [ -z "${MIND_ID:-}" ]; then
         # Never a silent exit: the next message says this mind has no identity set.
         mkdir -p "$LOG_ROOT" 2>/dev/null
@@ -143,14 +201,6 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     mkdir -p "$RUN_DIR"
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
-
-    if [ -n "${_BAD_ROOT:-}" ]; then
-        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-            '{ts:$ts, session_id:$sid, status:"fail", reason:"mind-root-unusable"}')"
-        _note "the memory of the last turn" "the folder named in this mind's mind-root file is missing or empty, so nothing could be saved"
-        rm -rf "$RUN_DIR"
-        exit 0
-    fi
 
     # No turn log named, or one that is missing or cannot be opened by this
     # account, is a failed save: a line in the log and a note for the mind's
@@ -234,16 +284,23 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
         [.message.content[]? | select(.type=="text") | .text] | join("\n")' 2>/dev/null)
 
     # A codex turn log is another shape: response_item entries whose payload is
-    # a message. The first user message carries the soul and recalled memory
-    # the per-message program put in front of what was said; only what follows
-    # the dated line that program ends with is the turn.
+    # a message. What the person said is what follows the dated line the gateway
+    # puts in front of every message ("[Saturday, December 5, 2026 at 4:31 PM CST]"
+    # on a line of its own). Whatever stands before that line is not theirs: the
+    # soul and recalled memory, a failed read's notice, a handover from another
+    # harness, memory seeded ahead of the first message. The last such line that
+    # opens the message or follows a blank line is the cut, whether or not the
+    # message opens with a soul. A message with no such line is taken whole.
     if [ -z "$USER_TEXT" ] && [ -z "$ASSISTANT_TEXT" ]; then
         CODEX_TEXT() { jq -rs --arg role "$1" '
             def txt: [.content[]? | select(.type=="input_text" or .type=="output_text" or .type=="text") | .text] | join("\n");
+            def dated: "(\\A|\n\n)(---\n\n)?\\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at [0-9]{1,2}:[0-9]{2} [AP]M [^\\]\n]*\\]\n";
+            def words: . as $t | ([match(dated; "g")] | last) as $m
+                | if $m then $t[($m.offset + $m.length):] else $t end;
             [.[] | select(.type=="response_item" and .payload.type=="message" and .payload.role==$role) | .payload
              | txt | select(length>0)
              | select($role!="user" or ((ltrimstr("\n") | test("^\\s*<(environment_context|user_instructions|permissions instructions|recommended_plugins)|^\\s*# AGENTS.md instructions")) | not))
-             | if $role=="user" and test("^\\s*<soul>") and contains("\n---\n\n[") then (split("\n---\n\n[") | last | sub("^[^\n]*\n"; ""))  else . end
+             | if $role=="user" then words else . end
             ] | last // ""' "$TRANSCRIPT_PATH" 2>/dev/null; }
         USER_TEXT=$(CODEX_TEXT user)
         ASSISTANT_TEXT=$(CODEX_TEXT assistant)
