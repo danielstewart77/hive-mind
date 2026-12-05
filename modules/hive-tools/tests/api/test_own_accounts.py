@@ -290,3 +290,31 @@ def test_a_google_renewal_gives_up_on_google_after_the_time_allowed() -> None:
         transport("https://token.invalid/", method="POST", body=b"")
 
     assert seen["timeout"] == connections.RENEW_SECONDS
+
+
+async def test_a_renewal_whose_commit_fails_after_the_token_rotated_stops_the_connection_in_words(
+        db_conn: RawSQL) -> None:
+    """The new renewal token was written but the commit failed: the old one is
+    spent and the new one is gone, so the connection stops with that reason."""
+    import json
+
+    await connect_accounts("erin", ("linkedin",))
+    pid = await _person_id("erin")
+
+    async def renew(row):
+        return json.dumps({**json.loads(row["token"]), "refresh_token": "the-new-one"})
+
+    real = store.transaction
+
+    class FailingCommit(real):
+        async def __aexit__(self, et, ev, tb):
+            await super().__aexit__(et, ev, tb)
+            if et is None:
+                raise OSError("commit failed")
+
+    with patch.object(store, "transaction", FailingCommit):
+        with pytest.raises(store.ConnectionStopped) as stopped:
+            await store.renewed_connection(pid, "linkedin", lambda row: False, renew)
+
+    assert "could not save the new sign-in" in str(stopped.value)
+    assert (await tools.connection(pid, "linkedin"))["broken_at"] is not None

@@ -152,13 +152,29 @@ async def renew_linkedin(row: dict[str, Any]) -> str:
             "access was withdrawn or has expired")
     if resp.status_code != 200:
         raise Unreachable(f"LinkedIn answered {resp.status_code} to the renewal")
-    data = resp.json()
-    now = int(time.time())
-    info["access_token"] = data["access_token"]
-    info["expires_at"] = now + int(data.get("expires_in", 5184000))
+    try:
+        data = resp.json()
+        now = int(time.time())
+        access = data["access_token"]
+        expires_at = now + int(data.get("expires_in", 5184000))
+    except (ValueError, KeyError, TypeError) as exc:
+        if isinstance(data := _safe_json(resp), dict) and data.get("refresh_token"):
+            raise ConnectionStopped(
+                "LinkedIn renewed it but its answer could not be read, so "
+                "the old sign-in no longer works") from exc
+        raise Unreachable("LinkedIn's answer to the renewal could not be read") from exc
+    info["access_token"] = access
+    info["expires_at"] = expires_at
     if data.get("refresh_token"):
         info["refresh_token"] = data["refresh_token"]
     return json.dumps(info)
+
+
+def _safe_json(resp: Any) -> Any:
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 FRESH = {"gmail": google_is_fresh, "calendar": google_is_fresh,

@@ -248,6 +248,7 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
     import time
     stopped: ConnectionStopped | None = None
     row: Row | None = None
+    rotated = False
     try:
         async with transaction():
             await _live().hold(f"tools:connection:{person_id}:{service}")
@@ -255,11 +256,12 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
             if row is None or row["broken_at"] is not None or fresh(row):
                 return row
             new = await renew(row)
+            rotated = _renewal_token(new) != _renewal_token(row["token"])
             try:
                 kept = await tools.refresh_connection(
                     row["id"], new, int(time.time()), unit=_live())
             except Exception as exc:  # noqa: BLE001 - said in words below
-                if _renewal_token(new) != _renewal_token(row["token"]):
+                if rotated:
                     # The account handed back a new renewal token and the old
                     # one no longer works; the new one was not kept. Trying
                     # again would only be refused, so the connection is
@@ -276,6 +278,15 @@ async def renewed_connection(person_id: int, service: str, fresh, renew
             return {**row, "token": new}
     except ConnectionStopped as exc:
         stopped = exc
+    except Exception as exc:  # noqa: BLE001 - the commit itself failed
+        if not rotated:
+            raise
+        # The account renewed and handed back a new renewal token, and the
+        # write did not commit: the old one is spent and the new one is gone.
+        stopped = ConnectionStopped(
+            "the account renewed it but the hive could not save the new "
+            "sign-in, so the old one no longer works")
+        stopped.__cause__ = exc
     assert row is not None
     await break_connection(int(row["id"]), str(stopped))
     raise stopped
