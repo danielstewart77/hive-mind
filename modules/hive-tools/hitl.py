@@ -530,6 +530,7 @@ async def respond_to_hitl(
             from None
     now = _now()
     earns_no_grant = False
+    account_moved = False
 
     if new_status == "approved":
         # Asked again at the decision: a request on one of the closed tools
@@ -538,14 +539,23 @@ async def respond_to_hitl(
         # recorded as a yes; it is not turned into a no. The held call looks
         # again when the yes arrives, runs nothing and tells the mind in words
         # that say so, and no standing permission is made from it.
-        from auth_api import owner_refusal
+        from auth_api import account_changed, owner_refusal
 
         pending = await store.request(request_id)
         if (pending is not None and pending.get("owner") is None
                 and await owner_refusal(str(pending.get("caller_mind") or ""))):
             earns_no_grant = True
         # A request made on a person's own account is likewise left a yes:
-        # the held call looks again and says the account changed.
+        # the held call looks again and says the account changed. And no
+        # standing permission is made from it, so a yes that was not used
+        # leaves nothing behind for the account's first owner to run on.
+        elif (pending is not None and pending.get("owner") is not None
+                and await account_changed(
+                    str(pending.get("caller_mind") or ""),
+                    _service_of(str(pending.get("tool_name") or "")),
+                    str(pending["owner"]), pending.get("connection_id"))):
+            earns_no_grant = True
+            account_moved = True
     async with store.transaction():
         row = await store.decide_request(request_id, new_status, now, now,
                                          decided_by)
@@ -579,7 +589,13 @@ async def respond_to_hitl(
         "decided_at": now,
         "decided_by": decided_by,
     }
-    if earns_no_grant:
+    if account_moved:
+        result["note"] = (
+            "Your yes is recorded, but the account this request was made on "
+            "has changed since (the mind changed hands, or the account was "
+            "disconnected or connected again), so nothing will run on it and "
+            "no standing permission is made. The mind is told so.")
+    elif earns_no_grant:
         result["note"] = (
             "Your yes is recorded, but the mind that asked now belongs to "
             "someone who is not an administrator, so this tool is closed to "

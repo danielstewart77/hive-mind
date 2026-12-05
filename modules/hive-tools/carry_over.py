@@ -19,7 +19,8 @@ board's step does: it never picks by who was made first.
 Safe to run twice: an account the person has already connected is left as it
 is and said so; nothing is overwritten.
 
-Exit 0: done (or nothing to do, said). Exit 2: refused, with the reason; nothing
+Exit 0: done (or every account already connected, said). Exit 2: refused,
+(also when none of the three files is found), with the reason; nothing
 was written. Exit 1: failed part-way; nothing was written (one transaction).
 """
 
@@ -115,6 +116,14 @@ async def carry(directory: Path, person: str | None, check: bool,
             for service in services:
                 text, account = _readable_signin(path, service)
                 found.append((service, label, text, account))
+        if not found:
+            raise Refused(
+                f"none of {', '.join(n for n, _, _ in FILES)} is in "
+                f"{directory}, so there is nothing to carry over and "
+                f"{who['username']} has connected nothing by this run. Check "
+                "that the credentials folder is mounted where this expects "
+                "it (--credentials-dir), or have the person connect on the "
+                "Connections page; nothing was written.")
         mine = {row["service"] for row in await tools.connections_of(who["id"])}
         todo = []
         for service, label, text, account in found:

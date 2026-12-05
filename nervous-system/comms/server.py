@@ -1478,20 +1478,24 @@ _BOT_KEY = re.compile(r"(?i)(bot)?\d{6,}:[A-Za-z0-9_-]{20,}")
 _CHAT_NUMBER = re.compile(r"-?\d{6,}")
 
 
-def _announcement_words(detail: str | None) -> str:
+def _announcement_words(detail: str | None, chat_ref: str | None = None) -> str:
     """Telegram's own words for a failed notice, with anything that is a bot
-    key or a chat number taken out, and cut to a length a page can show."""
+    key or a chat number taken out, and cut to a length a page can show. The
+    owner's own chat number is taken out whatever its length."""
     text = _BOT_KEY.sub("[removed]", str(detail or ""))
+    if chat_ref and len(str(chat_ref)) >= 3:
+        text = text.replace(str(chat_ref), "[removed]")
     text = _CHAT_NUMBER.sub("[removed]", text)
     return " ".join(text.split())[:500]
 
 
 async def _settle_failed_announcement(request_id: str, mind_name: str,
-                                      detail: str) -> bool:
+                                      detail: str,
+                                      chat_ref: str | None = None) -> bool:
     """Record a failed notice and, only if this settled it, put one error on
     the Hive Errors page. A notice settles once, so a repeat report, or a
     request that asks again, adds nothing. Returns whether it settled."""
-    words = _announcement_words(detail)
+    words = _announcement_words(detail, chat_ref)
     changed = await tools_ops.settle_announcement(
         request_id, False, words or None, caller_mind=mind_name)
     settled = int(changed["rows"]) == 1
@@ -1571,8 +1575,12 @@ async def post_mind_announcement_result(
         changed = await tools_ops.settle_announcement(
             request_id, True, None, caller_mind=str(row["name"]))
         return {"settled": int(changed["rows"]) == 1}
+    try:
+        chat_ref = (await broker_ops.announcement_chat(row["mind_id"]))["chat_ref"]
+    except Exception:  # noqa: BLE001 - the six-digit scrub still applies
+        chat_ref = None
     settled = await _settle_failed_announcement(
-        request_id, str(row["name"]), body.detail or "")
+        request_id, str(row["name"]), body.detail or "", chat_ref)
     return {"settled": settled}
 
 
