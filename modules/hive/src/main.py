@@ -3522,13 +3522,35 @@ async def _broadcast_canvas(owner: str, data: dict,
         try:
             await conn.send_json(data)
         except Exception:
-            _canvas_connections.get(owner, set()).discard(conn)
+            _forget_canvas_watcher(owner, conn)
+
+
+def _forget_canvas_watcher(owner: str, websocket: WebSocket) -> None:
+    """Drop one connection, and the person's entry when nobody is left."""
+    held = _canvas_connections.get(owner)
+    if held is None:
+        return
+    held.discard(websocket)
+    if not held:
+        _canvas_connections.pop(owner, None)
 
 
 def _canvas_unavailable(exc: CanvasUnavailable) -> HTTPException:
     log_event(log, "canvas.unavailable", level=logging.ERROR,
               component="hive-control-plane", error=str(exc))
     return HTTPException(status_code=503, detail=str(exc))
+
+
+async def _person_exists(name: str) -> bool:
+    """Whether this console has a person by that name. A failed lookup is an
+    error said aloud, never an answer of "no such person"."""
+    try:
+        await auth.get_store().get_user(name)
+    except auth.NotFound:
+        return False
+    except auth.AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return True
 
 
 async def _canvas_owner_of_request(request: Request, person: str = "") -> str:
@@ -3556,7 +3578,7 @@ async def _canvas_owner_of_request(request: Request, person: str = "") -> str:
     own = auth.normalize_username(str(user.get("username") or ""))
     if not wanted or wanted == own:
         return own
-    if not user.get("is_admin"):
+    if not user.get("is_admin") or not await _person_exists(wanted):
         raise HTTPException(status_code=404, detail="No such canvas.")
     return wanted
 
@@ -3694,7 +3716,8 @@ async def canvas(request: Request):
         return _login_redirect_for(request)
     own = auth.normalize_username(str(user.get("username") or ""))
     person = auth.normalize_username(request.query_params.get("person", ""))
-    if person and person != own and not user.get("is_admin"):
+    if person and person != own and (
+            not user.get("is_admin") or not await _person_exists(person)):
         raise HTTPException(status_code=404, detail="No such canvas.")
     # Another person's canvas is opened to look at, never drawn on.
     viewing = person if person and person != own else ""
@@ -3712,7 +3735,8 @@ async def ws_canvas(websocket: WebSocket):
     await websocket.accept()
     own = auth.normalize_username(str((user or {}).get("username") or ""))
     wanted = auth.normalize_username(websocket.query_params.get("person", ""))
-    if user is None or (wanted and wanted != own and not user.get("is_admin")):
+    if user is None or (wanted and wanted != own and (
+            not user.get("is_admin") or not await _person_exists(wanted))):
         await websocket.send_json({"type": "error", "detail": "No such canvas."})
         await websocket.close(code=route_access.CLOSE_REFUSED)
         return
@@ -3733,6 +3757,10 @@ async def ws_canvas(websocket: WebSocket):
         while True:
             data = await websocket.receive_json()
             if not can_draw:
+                await websocket.send_json({
+                    "type": "error",
+                    "detail": "This is another person's canvas, open to look "
+                              "at and not to draw on. Nothing was drawn."})
                 continue
             try:
                 handled = await _apply_canvas_message(owner, data)
@@ -3744,9 +3772,9 @@ async def ws_canvas(websocket: WebSocket):
             if handled:
                 await _broadcast_canvas(owner, data, exclude=websocket)
     except WebSocketDisconnect:
-        watchers.discard(websocket)
+        _forget_canvas_watcher(owner, websocket)
     except Exception:
-        watchers.discard(websocket)
+        _forget_canvas_watcher(owner, websocket)
 
 
 # ── Settings ───────────────────────────────────────────────────────────
@@ -3917,10 +3945,22 @@ async def api_settings_minds(user: dict = Depends(require_auth)):
     broker_minds = route_access.visible_minds(user, all_minds)
     try:
         sessions_raw = await _gateway_json("/sessions")
-        sessions = sessions_raw if isinstance(sessions_raw, list) else []
-    except Exception:
-        sessions = []
-    sessions = route_access.visible_sessions(user, sessions, all_minds)
+    except Exception as exc:  # noqa: BLE001 - reported to the page in words
+        log_event(log, "settings.sessions.unavailable", level=logging.ERROR,
+                  component="hive-control-plane", error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=f"The list of sessions could not be fetched ({exc}), so "
+                   "which minds have an active session is not known. This is "
+                   "not a list of minds with no sessions.") from exc
+    if not isinstance(sessions_raw, list):
+        raise HTTPException(
+            status_code=502,
+            detail="The list of sessions could not be fetched: the gateway "
+                   "answered with something that is not a list, so which "
+                   "minds have an active session is not known. This is not a "
+                   "list of minds with no sessions.")
+    sessions = route_access.visible_sessions(user, sessions_raw, all_minds)
     minds = _add_session_activity(build_mind_registry(broker_minds), sessions)
     for mind in minds:
         connection = await provider_data.connection_for_mind(mind["name"])

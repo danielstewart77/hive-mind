@@ -338,6 +338,10 @@ def test_a_person_asking_for_anothers_canvas_by_its_address_is_refused(tmp_path,
     by_key = client.get("/canvas/render.svg", params={"person": "sloan"},
                         headers={"Authorization": "Bearer draw-token"})
     assert by_key.status_code == 404
+    # And the other way: Sloan's mind, asking for Daniel's canvas by its address.
+    other_way = client.get("/canvas/render.svg", params={"person": "daniel"},
+                           headers={"Authorization": "Bearer sloans-draw-key"})
+    assert other_way.status_code == 404 and "daniels secret" not in other_way.text
     with _on_the_wire(sloan, "/ws/canvas?person=daniel") as ws:
         first = ws.receive_json()
         assert first["type"] == "error" and "daniels secret" not in str(first)
