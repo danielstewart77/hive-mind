@@ -2629,7 +2629,11 @@ async def broker_get_minds(request: Request):
     (feature 834, story 905)."""
     minds = await broker.get_registered_minds()
     caller = _caller(request)
-    if caller.role == user_access.USER_KEY and not caller.sees_everything():
+    if (caller.role in (user_access.USER_KEY, user_access.MIND)
+            and not caller.sees_everything()):
+        # A mind's key lists its owner's minds, as a person's key does, and
+        # not every owner's (the 22 November decision lets a mind reach its
+        # owner's other minds, not another person's).
         mine = await user_access.visible_minds(caller)
         primary = bool(caller.username) and caller.username == user_access.primary_user()
         known = await user_access.all_mind_keys()

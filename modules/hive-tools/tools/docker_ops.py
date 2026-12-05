@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from typing import Any
 
@@ -48,6 +49,17 @@ def _run_subprocess(
         return -1, "", f"Command timed out after {timeout}s"
     except FileNotFoundError:
         return -1, "", f"Command not found: {cmd[0]}"
+
+
+_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_service(service: str) -> str | None:
+    """A compose service name is a plain name: one that starts with a dash
+    would be read by `docker compose` as an option of its own."""
+    if service and not _SERVICE_NAME.match(service):
+        return f"Not a service name: {service!r}"
+    return None
 
 
 def _validate_path(path: str) -> str | None:
@@ -122,7 +134,7 @@ async def compose_up(
     caller: str = Depends(docker_mutate_gate("docker_compose_up")),
 ) -> Any:
     """Build and start a Docker Compose project."""
-    err = _validate_path(path)
+    err = _validate_path(path) or _validate_service(service)
     if err:
         return {"error": err}
     subcmd = ["up", "-d", "--build"] + ([service] if service else [])
@@ -138,7 +150,7 @@ async def compose_restart(
     caller: str = Depends(docker_mutate_gate("docker_compose_restart")),
 ) -> Any:
     """Restart a Docker Compose service or whole project."""
-    err = _validate_path(path)
+    err = _validate_path(path) or _validate_service(service)
     if err:
         return {"error": err}
     subcmd = ["restart"] + ([service] if service else [])
@@ -172,7 +184,7 @@ async def compose_logs(
     caller: str = Depends(hitl_gate("docker_compose_logs")),
 ) -> Any:
     """Fetch recent logs from a Docker Compose project."""
-    err = _validate_path(path)
+    err = _validate_path(path) or _validate_service(service)
     if err:
         return {"error": err}
     tail = max(1, min(tail, 500))

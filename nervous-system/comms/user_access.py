@@ -442,13 +442,14 @@ async def sign_in_still_stands(key_digest: str) -> bool:
 
 
 async def watch_sign_in(caller: "Caller") -> None:
-    """Returns when the sign-in this caller came in with has ended; never for
-    a caller whose key does not end. For a connection that stays open."""
-    if not caller.sign_in_digest:
+    """Returns when the key this caller came in with is revoked, replaced or
+    has ended. For a connection that stays open."""
+    held = caller.held_digest or caller.sign_in_digest
+    if not held:
         await asyncio.Event().wait()
     while True:
         await asyncio.sleep(sign_in_recheck_seconds())
-        if not await sign_in_still_stands(caller.sign_in_digest):
+        if not await sign_in_still_stands(held):
             return
 
 
@@ -521,6 +522,11 @@ class Caller:
     #: sign-in's key (one that ends). A connection held open on such a key is
     #: closed when the key ends (feature 834, requirement 41).
     sign_in_digest: str = ""
+    #: The scramble of the key this caller came in with, for every key that
+    #: resolved to a credential row (a mind's, a person's, a sign-in's). A
+    #: connection held open is closed when that row is revoked, replaced or
+    #: ends, not left running on a key every service now refuses.
+    held_digest: str = ""
 
     @property
     def recognised(self) -> bool:
@@ -587,11 +593,14 @@ async def resolve_caller(token: str, *, allow_person_key: bool = False) -> Calle
             person = await _person_caller(found)
             if found.ends_at is not None and person.username:
                 person = replace(person, sign_in_digest=digest(token))
+            if person.username:
+                person = replace(person, held_digest=digest(token))
             return person
         # A person's key for their minds' settings opens no route here.
         return Caller()
     return Caller(
-        username=found.username, holder=found.holder, role=found.role
+        username=found.username, holder=found.holder, role=found.role,
+        held_digest=digest(token),
     )
 
 

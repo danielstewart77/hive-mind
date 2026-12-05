@@ -33,8 +33,15 @@ _lock = asyncio.Lock()
 _IDLE_TIMEOUT = 300  # 5 minutes
 
 
-async def _get_or_create_session(session_key: str = "default"):
-    """Get existing browser page or create a new one."""
+def _own_key(caller: str, session_key: str) -> str:
+    """A session name as this mind's own: two minds that both ask for
+    `default` get two browsers, so no mind reads or drives another's page."""
+    return f"{caller}\x1f{session_key}"
+
+
+async def _get_or_create_session(caller: str, session_key: str = "default"):
+    """Get this mind's existing browser page under that name, or create one."""
+    session_key = _own_key(caller, session_key)
     async with _lock:
         if session_key in _sessions:
             _sessions[session_key]["last_used"] = asyncio.get_running_loop().time()
@@ -126,7 +133,7 @@ async def navigate(
     """Navigate to a URL and return page title + content."""
     try:
         await _cleanup_idle()
-        page = await _get_or_create_session(body.session_key)
+        page = await _get_or_create_session(caller, body.session_key)
         await page.goto(body.url, wait_until="networkidle", timeout=30000)
         body_text = await page.inner_text("body")
         if len(body_text) > 8000:
@@ -156,7 +163,7 @@ async def click(
 ) -> Any:
     """Click an element on the current page."""
     try:
-        page = await _get_or_create_session(body.session_key)
+        page = await _get_or_create_session(caller, body.session_key)
         await page.click(body.selector, timeout=10000)
         await page.wait_for_load_state("networkidle", timeout=15000)
         return {"title": await page.title(), "url": page.url}
@@ -172,7 +179,7 @@ async def type_text(
 ) -> Any:
     """Type text into an input field."""
     try:
-        page = await _get_or_create_session(body.session_key)
+        page = await _get_or_create_session(caller, body.session_key)
         await page.fill(body.selector, body.text, timeout=10000)
         if body.press_enter:
             await page.press(body.selector, "Enter")
@@ -190,7 +197,7 @@ async def web_search(
 ) -> Any:
     """Search the web via a real browser session."""
     try:
-        page = await _get_or_create_session("_web_search")
+        page = await _get_or_create_session(caller, "_web_search")
 
         if body.engine == "google":
             await page.goto(
@@ -253,7 +260,7 @@ async def content(
 ) -> Any:
     """Get current page content. Read-only on an already-approved session."""
     try:
-        page = await _get_or_create_session(session_key)
+        page = await _get_or_create_session(caller_mind, session_key)
         text = await page.inner_text("body")
         if len(text) > 12000:
             text = text[:12000] + "\n... [truncated]"
@@ -281,7 +288,7 @@ async def screenshot(
 ) -> Any:
     """Take a screenshot of the current page (base64 PNG)."""
     try:
-        page = await _get_or_create_session(session_key)
+        page = await _get_or_create_session(caller_mind, session_key)
         png_bytes = await page.screenshot(full_page=False)
         return {
             "title": await page.title(),
@@ -299,20 +306,23 @@ async def close_session(
     session_key: str = "default",
     caller_mind: str = Depends(require_api_token),
 ) -> Any:
-    """Close a browser session and free resources. Use 'all' to close everything."""
+    """Close one of this mind's browser sessions and free resources. Use 'all'
+    to close all of this mind's own; another mind's are never touched."""
     async with _lock:
         if session_key == "all":
-            for s in _sessions.values():
+            mine = [k for k in _sessions if k.startswith(f"{caller_mind}\x1f")]
+            for k in mine:
+                s = _sessions.pop(k)
                 try:
                     await s["context"].close()
                     await s["browser"].close()
                     await s["pw"].stop()
                 except Exception:
                     log.warning("Error closing session during 'all' cleanup")
-            _sessions.clear()
             return {"status": "all sessions closed"}
+        session_key = _own_key(caller_mind, session_key)
         if session_key not in _sessions:
-            return {"status": "not_found", "session_key": session_key}
+            return {"status": "not_found", "session_key": session_key.split("\x1f", 1)[-1]}
         s = _sessions.pop(session_key)
         try:
             await s["context"].close()
@@ -320,4 +330,4 @@ async def close_session(
             await s["pw"].stop()
         except Exception:
             log.warning("Error closing session '%s'", session_key)
-        return {"status": "closed", "session_key": session_key}
+        return {"status": "closed", "session_key": session_key.split("\x1f", 1)[-1]}
