@@ -603,7 +603,13 @@ def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] |
             end = index
             continue
         indent = len(line) - len(line.lstrip())
-        if indent <= volumes_indent and not line.lstrip().startswith("#"):
+        # A list may sit at the same depth as its own key (the console writes
+        # a new mind's file that way): a dash at that depth is still an entry,
+        # and anything else at it is the next key.
+        if line.lstrip().startswith("#"):
+            pass
+        elif indent < volumes_indent or (
+                indent == volumes_indent and not re.match(r"-(\s|$)", line.lstrip())):
             break
         if line.lstrip().startswith("-") and not entry_indent:
             entry_indent = line[: len(line) - len(line.lstrip())]
@@ -626,7 +632,9 @@ class WritableRefused(ValueError):
 #: found; a test keeps the two equal. Paths are relative to the hive-mind
 #: checkout and to the Dev folder.
 PROTECTED_IN_CHECKOUT = (
-    "docker-compose*.yml", "docker-compose*.yaml", "modules/*/docker-compose*.yml",
+    "docker-compose*.yml", "docker-compose*.yaml",
+    "compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml",
+    "modules/*/docker-compose*.yml",
     "minds/*/container", "modules/hive-tools", "installer", "scripts",
     "tools/stateless/mind_mounts", "tools/stateless/release_record",
     "tools/stateless/key_migration", "tools/stateless/stash_recreate",
@@ -735,6 +743,10 @@ TOOLS_SOURCE = "modules/hive-tools"
 #: there. Stash's own fragment hides its other folders the same way.
 MASK_OPTIONS = "size=1k,mode=0"
 
+#: Where the tools' source sits in the image every mind runs: the console lays a
+#: mask there when it creates a mind, and a folder save never takes it away.
+IMAGE_TOOLS_MASK = f"/usr/src/app/{TOOLS_SOURCE}:{MASK_OPTIONS}"
+
 _MASK_RE = re.compile(r"^(?P<path>/\S*" + re.escape(TOOLS_SOURCE) + r"):" + re.escape(MASK_OPTIONS) + r"$")
 
 #: Variables whose value is a copy of the hive-mind checkout's root.
@@ -836,6 +848,11 @@ def _apply_masks(lines: list[str], name: str, wanted: list[str]) -> list[str]:
     for line in lines[start:end]:
         spec = _entry_spec(line)
         if spec is not None and _MASK_RE.fullmatch(spec):
+            if spec == IMAGE_TOOLS_MASK:
+                if spec not in have:
+                    have.append(spec)
+                    kept.append(line)
+                continue
             if spec in wanted and spec not in have:
                 have.append(spec)
                 kept.append(line)

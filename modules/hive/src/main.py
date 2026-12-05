@@ -4326,14 +4326,16 @@ async def api_mind_mounts_update(
         operator = any(r["slug"] == operator_attachment.OPERATOR_ROLE_SLUG
                        for r in await store.roles_of(await _mind_id_for(name)))
         state = mind_mounts.save_mounts(name, rows, revision, operator=operator)
-    except mind_mounts.WritableRefused as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except mind_mounts.StaleFragment as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except mind_mounts.NoComposeFile as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (ValueError, OSError, yaml.YAMLError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (mind_mounts.WritableRefused, mind_mounts.StaleFragment, mind_mounts.NoComposeFile,
+            ValueError, OSError, yaml.YAMLError) as exc:
+        # A refused save is written to the log with its reason, so it can be
+        # found after the page has been left.
+        log_event(
+            log, "mind.mounts.refused", level=logging.WARNING, **_actor_fields(user),
+            mind_name=name, reason=str(exc), error_type=type(exc).__name__)
+        status = (403 if isinstance(exc, mind_mounts.WritableRefused)
+                  else 409 if isinstance(exc, mind_mounts.StaleFragment) else 400)
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     log_event(
         log, "mind.mounts.updated", **_actor_fields(user), mind_name=name,
         mounts=[row["container_path"] for row in state["mounts"]],
