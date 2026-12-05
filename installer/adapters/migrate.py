@@ -35,8 +35,10 @@ _NAME_THE_OWNER = (
 
 def _sentence(problems: list[str]) -> str:
     """The problems as sentences, each ending in a full stop."""
-    return " ".join(p if p.rstrip().endswith((".", "!", "?")) else p.rstrip() + "."
-                    for p in problems)
+    # A problem that ends in a command to copy keeps no full stop: a dot
+    # after it would be pasted into the command.
+    return " ".join(p if p.rstrip().endswith((".", "!", "?")) or "Run:" in p
+                    else p.rstrip() + "." for p in problems)
 
 
 def _hint(problems: list[str]) -> str:

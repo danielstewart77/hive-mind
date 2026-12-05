@@ -1787,8 +1787,8 @@ def key_journal_waits_for(record: dict) -> str:
 
 @app.get("/api/waiting-work")
 async def api_waiting_work(user: dict = Depends(require_auth)):
-    """What is waiting for the signed-in person (every person's, for an
-    administrator), and who each piece waits for."""
+    """What is waiting for the signed-in person only, an administrator
+    included, and who each piece waits for."""
     return {"waiting": await _waiting_work_for(
         str(user["username"]).lower(), bool(user.get("is_admin")))}
 
