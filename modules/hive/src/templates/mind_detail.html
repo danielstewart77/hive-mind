@@ -970,11 +970,15 @@ window.addEventListener("DOMContentLoaded", async function () {
         } catch (error) { status.textContent = error.message; }
         finally { button.disabled = false; }
     });
+    // The rename's own state is asked for first and by whatever the address
+    // names, so what is happening (or what happened, and why) is on the page
+    // even when the Mind itself cannot be loaded while it is being moved.
+    pollRename();
     try {
         const minds = (await h.requestJson("/api/settings/minds")).minds || [];
         const mind = minds.find(function (item) { return item.id === requested || item.name === requested || (item.id || "").startsWith(requested); });
-        if (mind) { renameMindId = mind.id; pollRename(); }
-        if (!mind) throw new Error("Mind not found");
+        if (mind) renameMindId = mind.id;
+        if (!mind) throw new Error("Mind not found" + (renameStatus.textContent ? ". Its rename: " + renameStatus.textContent : ""));
         const cfg = mind.local_config && mind.local_config.config || {};
         const proxySection = document.getElementById("mind-proxy-key");
         proxySection.dataset.mindName = mind.name;

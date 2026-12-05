@@ -25,6 +25,21 @@ available for historical CWD and harness transcripts. The broker retargets its
 cached routes to the new gateway URL; the old network name is then free. User
 skill, soul and transcript contents are not searched/replaced.
 
+A mind's key folder is held by the console, never by the tools. Before the tools
+start the renamed mind, the console copies the key into a folder under the new
+name, and removes the old folder only after the rename is committed; an undo
+removes the copy. An empty folder left under the new name by an earlier failed
+try is removed before the next rename is accepted; one with anything in it
+refuses the rename and says so.
+
+Before a rename moves anything, the tools keep a copy of the files a start of
+the mind writes (its hook file and its Claude and Codex settings). An undo puts
+them back, removes ones the start created, and then checks that no file the mind
+reads at start still names the new folder; if one does, the record says which.
+When a renamed container is undone, its state and log are kept first in the
+operation's folder under updates/mind-renames, and the reason is written in the
+record the mind's page shows.
+
 If recovery is pending, use Retry recovery on the Mind's page. Do not delete
 either journal or either container manually: the interrupted phase and exact
 original image/configuration are needed to recover safely.

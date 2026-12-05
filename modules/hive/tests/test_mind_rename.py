@@ -199,3 +199,32 @@ def test_the_identity_check_of_a_renamed_mind_uses_its_own_key_found_by_its_old_
     assert configuration['name'] == 'renamed'
     assert asked == ['original']                 # found by the old name, no registry lookup
     assert seen == [('http://renamed:8420/runtime', 'Bearer the-key')]
+
+
+def test_a_mind_made_in_the_console_is_renamed_with_its_key_under_the_new_name_and_the_old_folder_is_gone_after(
+        rename_setup, monkeypatch):
+    """The tools cannot see the key root, so the console gives the renamed mind
+    its key before the tools start it; without it the renamed mind starts
+    keyless and the rename is undone."""
+    import mind_key_files
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    mind_key_files.write('original', 'the-minds-key-0123456789')
+    seen = {}
+
+    def respond(request):
+        if request.url.path.endswith('/continue'):
+            seen['key_at_start'] = mind_key_files.read('renamed')
+        return transport.handler(request)
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', httpx.MockTransport(respond))
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    assert response.status_code == 202, response.text
+
+    operation = testing.run(mind_rename.advance(response.json()['operation_id'], 'a-sign-in-key'))
+
+    assert operation['status'] == 'success'
+    assert seen['key_at_start'] == 'the-minds-key-0123456789'
+    assert mind_key_files.read('renamed') == 'the-minds-key-0123456789'
+    assert not mind_key_files.folder('original').exists()
