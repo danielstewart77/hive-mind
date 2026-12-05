@@ -406,7 +406,7 @@ def _key_file_notice() -> str:
     if os.environ.get("MIND_KEY", "").strip():
         why = f"{problem}; the key from this mind's environment was used instead"
     else:
-        why = f"{problem}, and this mind has no other key, so nothing could be fetched"
+        why = f"{problem}, and this mind has no key of its own in its environment, so an older service key was used if it has one, and nothing could be fetched or saved if it has none"
     return failure_notice({"the file that holds this mind's key": why}, nothing_added=False)
 
 

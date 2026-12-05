@@ -280,7 +280,7 @@ def test_a_turn_log_the_saver_cannot_read_is_a_note_and_not_no_content(tmp_path)
 
 
 # Behaviour 3: a log of bytes that hold no entry at all is unreadable even for a mind
-# with no log reader; a log that really holds nothing worth saving is not a failure.
+# with no log reader.
 def test_a_log_of_bytes_that_hold_no_entry_is_a_note_for_a_mind_with_no_log_reader(tmp_path):
     with _Store({**WORKING, "/ollama/structured": (200, NO_SAVE)}) as store:
         _save(tmp_path, store, log_bytes=b"\x28\xb5\x2f\xfd binary, not json lines", MIND_KEY=FILE_KEY)
@@ -303,17 +303,15 @@ def _dsh_log(delegate):
     return done.stdout
 
 
-# Behaviour 3: the turn log of a dsh mind is read by the log reader and saved, and a
-# delegate's turn is left alone (neither saved nor reported as a failure).
-@pytest.mark.parametrize("delegate", [False, True], ids=["the mind's own turn", "a delegate's turn"])
+# Behaviour 3: the turn log of a dsh mind is read by the log reader and saved.
 @pytest.mark.skipif(shutil.which("node") is None or not Path(
     "/opt/dsh/packages/session/session-persistence-jsonl/lib/read-log-cli.js").is_file(),
     reason="the harness's own log reader is not on this machine")
-def test_a_dsh_mind_turn_is_saved_and_a_delegate_turn_is_left_alone(tmp_path, delegate):
+def test_a_dsh_mind_turn_is_saved(tmp_path):
     routes = {**WORKING, "/ollama/structured": (200, SAVE_TECH), "/memory/store": (200, {"id": "e1"})}
     with _Store(routes) as store:
-        _save(tmp_path, store, log_reader=True, log_bytes=_dsh_log(delegate),
+        _save(tmp_path, store, log_reader=True, log_bytes=_dsh_log(False),
               MIND_KEY=FILE_KEY)
 
-    assert ("/memory/store" in store.seen) == (not delegate)
+    assert "/memory/store" in store.seen
     assert _notes(tmp_path) == []

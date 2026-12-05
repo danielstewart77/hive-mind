@@ -22,6 +22,16 @@ set -uo pipefail
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 EVENT=$(cat)
+
+# Run the whole save in a session of its own. The harness of some minds ends
+# every hook's process group when the turn's process exits, and a background
+# subshell left in that group is killed mid-classification: nothing stored,
+# nothing logged, no note. A harness that does not do this loses nothing by it.
+# Without setsid on this machine the save runs where it is, as it did before.
+if [ -z "${AUTO_REMEMBER_DETACHED:-}" ] && command -v setsid >/dev/null 2>&1; then
+    printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid bash "${BASH_SOURCE[0]}" >/dev/null 2>&1 &
+    exit 0
+fi
 SESSION_ID=$(echo "$EVENT" | jq -r '.session_id // ""' 2>/dev/null)
 
 # A failed save leaves a note the mind's next message shows (save_notes.py, in
@@ -32,9 +42,6 @@ _note() { python3 "$HOOK_DIR/save_notes.py" write "$1" "$2" >/dev/null 2>&1 \
                >> "${AUTO_REMEMBER_LOG_DIR:-${MIND_ROOT:-/tmp}/data/auto-remember}/hooks.log" 2>/dev/null; }
 python3 "$HOOK_DIR/save_notes.py" clear "$SESSION_ID" >/dev/null 2>&1
 TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
-
-[ -z "$TRANSCRIPT_PATH" ] && exit 0
-[ ! -r "$TRANSCRIPT_PATH" ] && exit 0
 
 (
     # Where the mind's own folder is. A container sees it at /usr/src/app/minds/<name>;
@@ -83,7 +90,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
             if [ -n "$_KEY" ]; then
                 _note "the file that holds this mind's key" "it could not be read or does not hold a key, so the key from this mind's environment was used for the save"
             else
-                _note "the file that holds this mind's key" "it could not be read or does not hold a key, and this mind has no other key"
+                _note "the file that holds this mind's key" "it could not be read or does not hold a key, and this mind has no key of its own in its environment, so an older service key was used for the save if it has one, and nothing could be saved if it has none"
             fi
         fi
     fi
@@ -121,6 +128,17 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     mkdir -p "$RUN_DIR"
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
+
+    # No turn log named, or one that is missing or cannot be opened by this
+    # account, is a failed save: a line in the log and a note for the mind's
+    # next message, never a silent exit.
+    if [ -z "$TRANSCRIPT_PATH" ] || [ ! -r "$TRANSCRIPT_PATH" ] || [ ! -f "$TRANSCRIPT_PATH" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"transcript-missing-or-unopenable"}')"
+        _note "the memory of the last turn" "the record of the turn is missing or could not be opened"
+        rm -rf "$RUN_DIR"
+        exit 0
+    fi
 
     # The turn log in the shape the reader below expects. A dsh mind's log is a
     # compressed container that jq reads as binary, and a delegate's turns are
