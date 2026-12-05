@@ -1169,3 +1169,85 @@ def test_hide_tools_puts_the_empty_mount_in_the_minds_own_service_not_in_another
     assert doc["services"]["ada"]["depends_on"] == {"bea": {"condition": "service_started"}}
     _, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
     assert not [f for f in report["findings"] if f["kind"] == "image"]
+
+
+def _bare_ada(root: Path, extra: str = "", before: str = "") -> Path:
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text(before + "services:\n  ada:\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n" + extra)
+    return path
+
+
+def test_hide_tools_gives_a_mind_with_a_long_form_tmpfs_volume_a_service_level_tmpfs_list_and_a_file_that_reads(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    volumes:\n      - type: tmpfs\n        target: /run\n"
+                           "        tmpfs:\n          size: 100\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    ada = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert code == 0
+    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert ada["volumes"] == [{"type": "tmpfs", "target": "/run", "tmpfs": {"size": 100}}]
+
+
+def test_hide_tools_puts_the_empty_mount_in_the_minds_service_not_in_a_top_level_volume_named_like_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, before="volumes:\n  ada:\nnetworks:\n  ada:\n    driver: bridge\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    doc = yaml.safe_load(path.read_text())
+    assert code == 0
+    assert doc["services"]["ada"]["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+    assert doc["volumes"] == {"ada": None} and doc["networks"] == {"ada": {"driver": "bridge"}}
+
+
+def test_hide_tools_stops_and_leaves_the_file_unchanged_for_a_tmpfs_written_as_an_empty_list_or_a_string(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    for written in ("[]", "/run"):
+        path = _bare_ada(root, f"    tmpfs: {written}\n")
+        before = path.read_text()
+
+        code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+        out = json.loads(capsys.readouterr().out)
+
+        assert code == 2 and out["kind"] == "Stop"
+        assert "ada has a tmpfs written in a form this step does not edit" in out["error"]
+        assert path.read_text() == before
+
+
+def test_the_check_gives_a_mind_not_laid_out_one_key_per_line_no_line_rather_than_another_minds(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("services:\n"
+                    "  ada:\n    build: {context: .}\n    environment: [MIND_NAME=ada, MIND_ID=id-ada]\n"
+                    "  bea: {build: {context: .}, environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
+
+    _, report = _check(root, "--compose", str(path), "--operators", "nobody", capsys=capsys)
+
+    found = {f["mind"]: f["line"] for f in report["findings"] if f["kind"] == "image"}
+    assert found["ada"] == 3 and found["bea"] is None
+
+
+def test_hide_tools_writes_nothing_and_says_so_when_the_result_would_drop_a_tmpfs_the_mind_inherits(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("x-base: &base\n  tmpfs:\n    - /run\n"
+                    "services:\n  ada:\n    <<: *base\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop"
+    assert "nothing was written" in out["error"] and f"{IMAGE_COPY}:size=1k,mode=0" in out["error"]
+    assert path.read_text() == before

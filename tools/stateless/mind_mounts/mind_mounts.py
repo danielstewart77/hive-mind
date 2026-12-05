@@ -471,7 +471,7 @@ def _line_of(text: str, needle: str, service: str | None = None,
             first, last = _service_range(
                 [l + "\n" for l in lines], service)
         except Stop:
-            first, last = 0, len(lines)     # not laid out as one key per line: the whole file
+            return None     # not laid out as one key per line: no line is better than the wrong one
     for number in range(first, last):
         line = lines[number]
         if key is not None:
@@ -813,7 +813,7 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                         return
                 into.append({"mind": name, "file": str(path),
                              "line": _image_line(raw, entry, key) if kind == "image"
-                             else _line_of(raw, entry, key) or _line_of(raw, entry),
+                             else _line_of(raw, entry, key),
                              "entry": entry, "kind": kind, "reasons": [reason]})
 
             volumes = _volumes(service)
@@ -1031,6 +1031,7 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
     known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
              if minds_dir.is_dir() else set())
     changes: list[dict] = []
+    pending: list[tuple[Path, str]] = []    # written only once every file has read back
     for path in compose_files:
         raw = path.read_text()
         added: dict[str, list[str]] = {}
@@ -1063,10 +1064,70 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                         if entry not in added.setdefault(key, []):
                             added[key].append(entry)
         if added and write:
-            path.write_text(_add_tmpfs(raw, added))
+            text = _add_tmpfs(raw, added)
+            _read_back(path, raw, text, added)
+            pending.append((path, text))
         for key, entries in added.items():
             changes.append({"mind": key, "file": str(path), "add": entries, "written": write})
+    for path, text in pending:
+        path.write_text(text)
     return {"ok": not any("problem" in c for c in changes), "changes": changes}
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Reads YAML like the safe loader but refuses a mapping that has a key twice,
+    which Compose refuses and the plain loader quietly lets the last one win."""
+
+
+def _no_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    seen: set = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"the key {key!r} is there twice", key_node.start_mark)
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+                              lambda loader, node: _no_duplicates(loader, node, True))
+
+
+def _read_back(path: Path, before: str, after: str, added: dict[str, list[str]]) -> None:
+    """Read the text about to be written as Compose would and stop, writing
+    nothing, unless it parses, has no key twice, still has everything it had, and
+    gives each mind a `tmpfs` list holding what was to be added."""
+    def fail(why: str) -> Stop:
+        return Stop(f"{path}: the change would leave a file that is not right ({why}); "
+                    f"nothing was written, add the empty mounts by hand: "
+                    + "; ".join(f"{k}: {', '.join(v)}" for k, v in added.items()))
+    try:
+        old = yaml.safe_load(before) or {}
+        new = yaml.load(after, Loader=_StrictLoader) or {}
+    except yaml.YAMLError as exc:
+        raise fail(f"it does not read: {exc}") from exc
+    if not isinstance(new, dict) or not isinstance(new.get("services"), dict):
+        raise fail("it has no services section")
+    if {k: v for k, v in new.items() if k != "services"} != {
+            k: v for k, v in old.items() if k != "services"}:
+        raise fail("something outside the services changed")
+    for name, was in (old.get("services") or {}).items():
+        now = new["services"].get(name)
+        if name not in added:
+            if now != was:
+                raise fail(f"{name} changed and was not to")
+            continue
+        if not isinstance(now, dict):
+            raise fail(f"{name} is gone")
+        rest = lambda d: {k: v for k, v in d.items() if k != "tmpfs"}
+        if rest(now) != rest(was):
+            raise fail(f"{name} changed beyond its tmpfs list")
+        had = was.get("tmpfs") or []
+        if now.get("tmpfs") != [*had, *added[name]]:
+            raise fail(f"{name} does not hold the tmpfs list that was meant")
+    if set(new["services"]) != set((old.get("services") or {})):
+        raise fail("the set of services changed")
 
 
 def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
@@ -1082,10 +1143,16 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
                     and len(lines[i]) - len(lines[i].lstrip()) <= s_indent:
                 end = i
                 break
+        # The service's own keys sit at the indent of its first line; a `tmpfs:` or
+        # `volumes:` deeper down belongs to a volume entry or another block.
+        own = next((len(l) - len(l.lstrip()) for l in lines[s_at + 1:end]
+                    if l.strip() and not l.lstrip().startswith("#")), s_indent + 2)
+
         def find(key: str) -> tuple[int, int, str] | None:
             for i in range(s_at + 1, end):
-                if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")):
-                    k_indent = len(lines[i]) - len(lines[i].lstrip())
+                if re.fullmatch(rf"\s*{key}:\s*", lines[i].rstrip("\n")) \
+                        and len(lines[i]) - len(lines[i].lstrip()) == own:
+                    k_indent = own
                     stop, item = i + 1, " " * (k_indent + 2)
                     for j in range(i + 1, end):
                         if not lines[j].strip():
@@ -1109,7 +1176,8 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
             continue
         # A `tmpfs:` written in any form this editor does not read (`tmpfs: []`, a
         # single string) would be a second key: say so rather than write a broken file.
-        if any(re.match(r"\s*tmpfs\s*:\s*\S", lines[i]) for i in range(s_at + 1, end)):
+        if any(re.match(r"\s*tmpfs\s*:\s*\S", lines[i]) and
+               len(lines[i]) - len(lines[i].lstrip()) == own for i in range(s_at + 1, end)):
             raise Stop(f"{service} has a tmpfs written in a form this step does not edit; "
                        f"add `{entries[0]}` to it by hand")
         vols = find("volumes")
@@ -1203,11 +1271,20 @@ def drop_admin(root: Path, compose_files: list[Path], write: bool = False,
 
 
 def _service_line(lines: list[str], service: str) -> int:
-    """The line of the service's own key: of the lines that name it, the one
-    that sits shallowest, since a `depends_on` or `links` entry naming the same
+    """The line of the service's own key: of the lines in the top-level
+    `services` block that name it (a volume or network of the same name is not
+    one), the one that sits shallowest, since a `depends_on` or `links` entry naming the same
     mind sits deeper than the service does."""
+    top = next((i for i, l in enumerate(lines)
+                if re.fullmatch(r"""["']?services["']?:\s*(#.*)?""", l.rstrip("\n"))), None)
+    if top is None:
+        raise Stop("cannot find a services section written one key per line to edit")
+    stop = next((i for i in range(top + 1, len(lines))
+                 if lines[i].strip() and not lines[i].lstrip().startswith("#")
+                 and not lines[i][0].isspace() and not lines[i].startswith("- ")),
+                len(lines))
     found = [(len(l) - len(l.lstrip()), i) for i, l in enumerate(lines)
-             if re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))]
+             if top < i < stop and re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))]
     if not found:
         raise Stop(f"cannot find the service {service} to edit")
     return min(found)[1]
