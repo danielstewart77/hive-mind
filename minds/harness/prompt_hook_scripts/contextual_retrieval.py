@@ -33,8 +33,16 @@ import urllib.parse
 import urllib.request
 
 _MIND_NAME = os.environ.get("MIND_NAME", "")
+#: Present in every Docker container and nowhere else.
+_IN_CONTAINER = os.path.exists("/.dockerenv")
 MIND_ROOT = (
     os.environ.get("MIND_ROOT")
+    # A mind on its own machine has its folder as the project it was installed in:
+    # HIVE_PROJECT_DIR, or the older <NAME>_PROJECT_ROOT an edge mind's own hook
+    # copies read.
+    or (not _IN_CONTAINER and (os.environ.get("HIVE_PROJECT_DIR")
+                               or (os.environ.get(f"{_MIND_NAME.upper()}_PROJECT_ROOT")
+                                   if _MIND_NAME else None)))
     or (f"/usr/src/app/minds/{_MIND_NAME}" if _MIND_NAME else "/usr/src/app")
 )
 
@@ -225,14 +233,20 @@ def _fetch_json(req, timeout: float, budget: "Budget | None", bearer: str = "",
         raise Failed(_reason(exc, bearer), _kind(exc)) from exc
 
 
-def failure_notice(failures: dict[str, str]) -> str:
-    """The short plain-words notice that goes first in the message's context."""
+def failure_notice(failures: dict[str, str], *, nothing_added: bool = True) -> str:
+    """The short plain-words notice that goes first in the message's context.
+
+    ``nothing_added`` is true when each thing named is something the message is
+    missing; a notice about a fault that may not have cost the message anything
+    does not say so."""
     lines = ["<memory-read-failure>",
              "On this message the hive could not fetch part of what it adds to "
-             "your context:"]
+             "your context:" if nothing_added else
+             "On this message the hive found a fault in how it reaches its memory:"]
     lines += [f"- {what}: {why}" for what, why in failures.items()]
-    lines.append("Nothing is added for those. This is a fault, not how things are "
-                 "meant to be. Say so to the user in your reply so it can be fixed.")
+    lines.append(("Nothing is added for those. " if nothing_added else "") +
+                 "This is a fault, not how things are meant to be. Say so to the "
+                 "user in your reply so it can be fixed.")
     lines.append("</memory-read-failure>")
     return "\n".join(lines)
 
@@ -355,6 +369,45 @@ def _query_persons(
             continue
         kept[entry.get("entity") or ""] = matches[0]
     return kept
+
+
+def _key_file_state() -> tuple[str, str]:
+    """``(key, problem)``: the key the file ``MIND_KEY_FILE`` holds, or "" and, when a
+    file is named, why it could not be used, in plain words. ``("", "")`` when no file
+    is named. Never the key in the problem."""
+    path = os.environ.get("MIND_KEY_FILE", "").strip()
+    if not path:
+        return "", ""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            value = stream.readline().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return "", "it could not be read"
+    if re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,4096}", value):
+        return value, ""
+    return "", "it does not hold a key"
+
+
+def _mind_key() -> str:
+    """The mind's one key: the file ``MIND_KEY_FILE`` names when it holds a key, else
+    ``MIND_KEY``, else "". Read at every run, so a key replaced on the machine is the
+    mind's key at its next message. A file that cannot be used is not used; the mind
+    is told so in that message (``_key_file_notice``)."""
+    key, _problem = _key_file_state()
+    return key or os.environ.get("MIND_KEY", "").strip()
+
+
+def _key_file_notice() -> str:
+    """The mind's context for a key file that is named and cannot be used, whether or
+    not another key then lets the message through. "" when there is nothing wrong."""
+    _key, problem = _key_file_state()
+    if not problem:
+        return ""
+    if os.environ.get("MIND_KEY", "").strip():
+        why = f"{problem}; the key from this mind's environment was used instead"
+    else:
+        why = f"{problem}, and this mind has no key of its own in its environment, so an older service key was used if it has one, and nothing could be fetched or saved if it has none"
+    return failure_notice({"the file that holds this mind's key": why}, nothing_added=False)
 
 
 def _load_env() -> None:
@@ -558,8 +611,12 @@ def _state_dir() -> str:
 
 def _setup() -> tuple[str, str, dict[str, str], str]:
     _load_env()
-    lucent_url = os.environ.get("LUCENT_URL", "http://hive-lucent:8424")
-    bearer = os.environ.get("LUCENT_BEARER_TOKEN", "")
+    # What the mind was handed wins. Otherwise a container names the hive's memory
+    # store as the hive's network does, and a mind on its own machine asks the port
+    # its store listens on there.
+    lucent_url = (os.environ.get("LUCENT_URL") or os.environ.get("LUCENT_URL_SELF")
+                  or ("http://hive-lucent:8424" if _IN_CONTAINER else "http://127.0.0.1:8425"))
+    bearer = _mind_key() or os.environ.get("LUCENT_BEARER_TOKEN", "")
     return lucent_url, bearer, ({"Authorization": f"Bearer {bearer}"} if bearer else {}), \
         os.environ.get("MIND_ID", "")
 
@@ -1036,9 +1093,13 @@ def _save_notes_notice(event: dict) -> str:
 
 def _unexpected_notice(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
-    for name in ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN",
-                 "HIVE_TOOLS_TOKEN"):
-        secret = os.environ.get(name, "")
+    secrets = [os.environ.get(name, "") for name in
+               ("LUCENT_BEARER_TOKEN", "MIND_KEY", "COMMS_BEARER_TOKEN", "HIVE_TOOLS_TOKEN")]
+    try:
+        secrets.append(_key_file_state()[0])  # a key read from the file, as rotated
+    except Exception:  # noqa: BLE001 - the notice must still be made
+        pass
+    for secret in secrets:
         if secret:
             text = text.replace(secret, "")
     text = text if len(text) <= _REASON_CAP else text[:_REASON_CAP].rstrip() + "…"
@@ -1077,10 +1138,12 @@ def main() -> None:
             injection = format_standing(event, int(args[1]), int(args[2]))
         elif args[:1] == ["--memory"]:
             injection = format_memory(_extract_prompt(event))
-            injection = "\n\n".join(x for x in (_save_notes_notice(event), injection) if x)
+            injection = "\n\n".join(x for x in (_key_file_notice(), _save_notes_notice(event),
+                                                  injection) if x)
         else:
             injection = format_injection(_extract_prompt(event))
-            injection = "\n\n".join(x for x in (_save_notes_notice(event), injection) if x)
+            injection = "\n\n".join(x for x in (_key_file_notice(), _save_notes_notice(event),
+                                                  injection) if x)
     except BaseException as exc:  # noqa: BLE001 - reported, never swallowed
         if isinstance(exc, SystemExit):
             raise

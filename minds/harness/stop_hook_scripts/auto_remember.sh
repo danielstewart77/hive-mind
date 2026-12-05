@@ -12,13 +12,26 @@
 
 set -uo pipefail
 
-# A run the machinery starts for itself neither saves nor leaves notes.
+# A run the machinery starts for itself neither saves nor leaves notes. The
+# rotation check marks the runs it starts (a review of the mind's README) with
+# either name, by harness.
 [ -n "${HIVEMIND_SCHEDULED_TASK:-}" ] && exit 0
 [ -n "${ROTATION_SPAWN:-}" ] && exit 0
+[ -n "${HIVEMIND_GROUP_SESSION:-}" ] && exit 0
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 EVENT=$(cat)
+
+# Run the whole save in a session of its own. The harness of some minds ends
+# every hook's process group when the turn's process exits, and a background
+# subshell left in that group is killed mid-classification: nothing stored,
+# nothing logged, no note. A harness that does not do this loses nothing by it.
+# Without setsid on this machine the save runs where it is, as it did before.
+if [ -z "${AUTO_REMEMBER_DETACHED:-}" ] && command -v setsid >/dev/null 2>&1; then
+    printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid bash "${BASH_SOURCE[0]}" >/dev/null 2>&1 &
+    exit 0
+fi
 SESSION_ID=$(echo "$EVENT" | jq -r '.session_id // ""' 2>/dev/null)
 
 # A failed save leaves a note the mind's next message shows (save_notes.py, in
@@ -30,20 +43,70 @@ _note() { python3 "$HOOK_DIR/save_notes.py" write "$1" "$2" >/dev/null 2>&1 \
 python3 "$HOOK_DIR/save_notes.py" clear "$SESSION_ID" >/dev/null 2>&1
 TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
 
-[ -z "$TRANSCRIPT_PATH" ] && exit 0
-[ ! -r "$TRANSCRIPT_PATH" ] && exit 0
-
 (
-    MIND_ROOT="${MIND_ROOT:-/usr/src/app/minds/${MIND_NAME:-}}"
+    # Where the mind's own folder is. A container sees it at /usr/src/app/minds/<name>;
+    # a mind on its own machine has it as the project folder it was installed in
+    # (HIVE_PROJECT_DIR), whose .env holds its settings. A container is told apart
+    # by /.dockerenv, which exists in every Docker container and nowhere else.
+    if [ -z "${MIND_ROOT:-}" ]; then
+        _OWN_ROOT_VAR="$(printf '%s' "${MIND_NAME:-}" | tr '[:lower:]' '[:upper:]')_PROJECT_ROOT"
+        _OWN_ROOT="${HIVE_PROJECT_DIR:-${!_OWN_ROOT_VAR:-}}"
+        if [ -e /.dockerenv ] || [ -z "$_OWN_ROOT" ]; then
+            MIND_ROOT="/usr/src/app/minds/${MIND_NAME:-}"
+        else
+            MIND_ROOT="$_OWN_ROOT"
+        fi
+    fi
     if [ -r "$MIND_ROOT/.env" ]; then
         set -a; . "$MIND_ROOT/.env"; set +a
     fi
 
-    LUCENT_URL="${LUCENT_URL:-http://hive-lucent:8424}"
-    LUCENT_AUTH="Authorization: Bearer ${LUCENT_BEARER_TOKEN:-}"
-    HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://hive-tools:9421}"
-    HIVE_TOOLS_TOKEN="${HIVE_TOOLS_TOKEN:-}"
-    SPECS_DIR="${SPECS_DIR:-$MIND_ROOT/specs/data-classes}"
+    # The addresses. What the mind was handed wins. Otherwise a container names
+    # the hive's services as the hive's own network does, and a mind on its own
+    # machine asks the ports its services listen on there.
+    if [ -e /.dockerenv ]; then
+        LUCENT_URL="${LUCENT_URL:-${LUCENT_URL_SELF:-http://hive-lucent:8424}}"
+        HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://hive-tools:9421}"
+    else
+        LUCENT_URL="${LUCENT_URL:-${LUCENT_URL_SELF:-http://127.0.0.1:8425}}"
+        HIVE_TOOLS_URL="${HIVE_TOOLS_URL:-http://127.0.0.1:9421}"
+    fi
+
+    # The mind's one key. The file MIND_KEY_FILE names is read at every run, so a
+    # key replaced on this machine is the mind's key at its next save with no
+    # restart; a file that cannot be read or holds no key is named in the log
+    # (never the key) and the key the mind was started with is used instead.
+    _KEY="${MIND_KEY:-}"
+    if [ -n "${MIND_KEY_FILE:-}" ]; then
+        _FILE_KEY="$(head -n 1 "$MIND_KEY_FILE" 2>/dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if printf '%s' "$_FILE_KEY" | grep -Eq '^[A-Za-z0-9._~+/=-]{8,4096}$'; then
+            _KEY="$_FILE_KEY"
+        else
+            # Told to the mind on its next message, whether or not another key
+            # then lets the save through, and written to the log too.
+            mkdir -p "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}" 2>/dev/null
+            printf '%s\n' "$(date -u +%FT%TZ) the key file could not be used (unreadable or not a key); using MIND_KEY from the environment" \
+                >> "${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}/hooks.log" 2>/dev/null
+            if [ -n "$_KEY" ]; then
+                _note "the file that holds this mind's key" "it could not be read or does not hold a key, so the key from this mind's environment was used for the save"
+            else
+                _note "the file that holds this mind's key" "it could not be read or does not hold a key, and this mind has no key of its own in its environment, so an older service key was used for the save if it has one, and nothing could be saved if it has none"
+            fi
+        fi
+    fi
+    HIVE_TOOLS_TOKEN="${_KEY:-${HIVE_TOOLS_TOKEN:-}}"
+    LUCENT_TOKEN="${_KEY:-${LUCENT_BEARER_TOKEN:-}}"
+    # The key is never on a command line, where a list of processes shows it:
+    # each request reads its header from a file descriptor made by these, and
+    # printf is a shell builtin, so no process is started with the key in it.
+    _lucent_header() { printf 'Authorization: Bearer %s\n' "$LUCENT_TOKEN"; }
+    _tools_header()  { printf 'Authorization: Bearer %s\n' "$HIVE_TOOLS_TOKEN"; }
+    # The data-class specs: named, else the mind's own folder, else the hive's
+    # (a container mind's folder sits two levels under the hive's).
+    if [ -z "${SPECS_DIR:-}" ]; then
+        if [ -d "$MIND_ROOT/specs/data-classes" ]; then SPECS_DIR="$MIND_ROOT/specs/data-classes"
+        else SPECS_DIR="$MIND_ROOT/../../specs/data-classes"; fi
+    fi
     LOG_ROOT="${AUTO_REMEMBER_LOG_DIR:-$MIND_ROOT/data/auto-remember}"
     if [ -z "${MIND_NAME:-}" ] || [ -z "${MIND_ID:-}" ]; then
         # Never a silent exit: the next message says this mind has no identity set.
@@ -65,6 +128,68 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     mkdir -p "$RUN_DIR"
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
+
+    # No turn log named, or one that is missing or cannot be opened by this
+    # account, is a failed save: a line in the log and a note for the mind's
+    # next message, never a silent exit.
+    if [ -z "$TRANSCRIPT_PATH" ] || [ ! -r "$TRANSCRIPT_PATH" ] || [ ! -f "$TRANSCRIPT_PATH" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"transcript-missing-or-unopenable"}')"
+        _note "the memory of the last turn" "the record of the turn is missing or could not be opened"
+        rm -rf "$RUN_DIR"
+        exit 0
+    fi
+
+    # The turn log in the shape the reader below expects. A dsh mind's log is a
+    # compressed container that jq reads as binary, and a delegate's turns are
+    # logged beside the mind's own; the log reader that comes with the mind's
+    # hooks (dsh_transcript.py, in this folder or in its .dsh/hooks folder)
+    # answers both. A mind with no such reader has a plain log, read as it is.
+    # A log that cannot be read is a failed save, told to the mind on its next
+    # message, never recorded as "no content".
+    ORIGINAL_TRANSCRIPT="$TRANSCRIPT_PATH"
+    trap '[ "$TRANSCRIPT_PATH" != "$ORIGINAL_TRANSCRIPT" ] && rm -f "$TRANSCRIPT_PATH"' EXIT
+    LOG_READER=""
+    for _d in "$HOOK_DIR" "$MIND_ROOT/.dsh/hooks"; do
+        # the copy that can say whose turn a log is (an older copy cannot)
+        grep -q "def log_origin" "$_d/dsh_transcript.py" 2>/dev/null && { LOG_READER="$_d"; break; }
+    done
+    if [ -n "$LOG_READER" ]; then
+        ORIGIN=$(printf '%s' "$EVENT" | python3 -c "
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import dsh_transcript
+print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
+" "$LOG_READER" 2>/dev/null)
+        case "$ORIGIN" in
+            delegate) rm -rf "$RUN_DIR"; exit 0 ;;   # a delegate's turn is not the mind's own words
+            mind) ;;
+            *)
+                _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+                    '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+                _note "the memory of the last turn" "the record of the turn could not be read"
+                rm -rf "$RUN_DIR"
+                exit 0 ;;
+        esac
+        RESOLVED=$(printf '%s' "$EVENT" | python3 "$LOG_READER/dsh_transcript.py" 2>/dev/null)
+        if [ -z "$RESOLVED" ] || [ ! -r "$RESOLVED" ]; then
+            _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+                '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+            _note "the memory of the last turn" "the record of the turn could not be read"
+            rm -rf "$RUN_DIR"
+            exit 0
+        fi
+        TRANSCRIPT_PATH="$RESOLVED"
+    fi
+    # Whatever the reader was, a log that holds bytes and no readable entry is
+    # unreadable, not empty.
+    if [ -s "$TRANSCRIPT_PATH" ] && [ -z "$(jq -c 'select(type == "object")' "$TRANSCRIPT_PATH" 2>/dev/null | head -n 1)" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
+        _note "the memory of the last turn" "the record of the turn could not be read"
+        rm -rf "$RUN_DIR"
+        exit 0
+    fi
 
     # PARSE — last real user + last assistant text content
     LAST_USER=$(jq -c 'select(.type == "user"
@@ -119,7 +244,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         # The name travels in the body: on a query string it landed verbatim
         # in Zeek's http.log, in uvicorn's access log and in Loki. The reply
         # is unwrapped to the single-name shape the jq below already reads.
-        SOUL_RAW=$(curl -sS -f -m 10 -X POST -H "$LUCENT_AUTH" \
+        SOUL_RAW=$(curl -sS -f -m 10 -X POST -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             --data-binary "$(jq -nc --arg n "$ID_ENTITY" '{names:[$n], depth:1}')" \
             "$LUCENT_URL/graph/query" 2>/dev/null)
@@ -182,7 +307,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s' "$SOUL_REQ" > "$SOUL_RUN_DIR/ollama-request.json"
 
         SOUL_OLLAMA_RESP=$(curl -sS -f -m 90 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
-            -H "Authorization: Bearer $HIVE_TOOLS_TOKEN" \
+            -H @<(_tools_header) \
             -H "Content-Type: application/json" \
             -d "$SOUL_REQ" 2>&1)
         SOUL_OLLAMA_EXIT=$?
@@ -229,7 +354,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         printf '%s' "$MERGE_BODY" > "$SOUL_RUN_DIR/merge-request.json"
 
         MERGE_RESP=$(curl -sS -m 30 -X POST "$LUCENT_URL/graph/properties/merge" \
-            -H "$LUCENT_AUTH" \
+            -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             -d "$MERGE_BODY" 2>&1)
         MERGE_EXIT=$?
@@ -273,10 +398,13 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     # The "fits KG schema?" gate is the only drop signal beyond presence —
     # if the chunk would be a typed node/edge, structured writes are the
     # job of an explicit in-turn skill, not the autonomous sweep.
-    FEEDBACK_SPEC=$(cat "$SPECS_DIR/feedback.md")
+    FEEDBACK_SPEC=$(cat "$SPECS_DIR/feedback.md" 2>/dev/null)
+    if [ -z "$FEEDBACK_SPEC" ]; then
+        _note "the memory of the last turn" "the description of what is worth saving could not be read, so this turn was judged without it"
+    fi
 
     # --- Fetch KG schema and format as a compact <kg-schema> block ---
-    KG_SCHEMA_RESP=$(curl -sS -f -m 5 -G -H "$LUCENT_AUTH" "$LUCENT_URL/graph/schema" 2>/dev/null)
+    KG_SCHEMA_RESP=$(curl -sS -f -m 5 -G -H @<(_lucent_header) "$LUCENT_URL/graph/schema" 2>/dev/null)
     if [ $? -ne 0 ]; then
         KG_SCHEMA_RESP='{}'
         _note "the memory of the last turn" "the memory store's shape could not be fetched, so the judging of this turn ran without it"
@@ -348,7 +476,7 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     printf '%s' "$REQ_BODY" > "$RUN_DIR/ollama-request.json"
 
     OLLAMA_RESP=$(curl -sS -f -m 120 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
-        -H "Authorization: Bearer $HIVE_TOOLS_TOKEN" \
+        -H @<(_tools_header) \
         -H "Content-Type: application/json" \
         -d "$REQ_BODY" 2>&1)
     OLLAMA_EXIT=$?
@@ -395,7 +523,7 @@ EOF
         printf '%s' "$body" > "$RUN_DIR/lucent-request-${branch}.json"
         local resp exit_code
         resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
-            -H "$LUCENT_AUTH" -H "Content-Type: application/json" -d "$body" 2>&1)
+            -H @<(_lucent_header) -H "Content-Type: application/json" -d "$body" 2>&1)
         exit_code=$?
         printf '%s' "$resp" > "$RUN_DIR/lucent-response-${branch}.json"
         local eid dd
@@ -444,7 +572,7 @@ EOF
         # curl without it exits 0 on a 404, jq reads no count, and the
         # observation is discarded under a reason that sends whoever reads
         # the log into the knowledge graph instead of at the route.
-        PERSON_RESP=$(curl -sS -f -m 5 -X POST -H "$LUCENT_AUTH" \
+        PERSON_RESP=$(curl -sS -f -m 5 -X POST -H @<(_lucent_header) \
             -H "Content-Type: application/json" \
             --data-binary "$(jq -nc --arg n "$P_NAME" '{names:[$n], depth:1}')" \
             "$LUCENT_URL/graph/query" 2>/dev/null)

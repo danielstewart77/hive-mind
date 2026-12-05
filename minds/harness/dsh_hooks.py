@@ -43,6 +43,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from minds.harness import hook_install
 from minds.harness.dsh_profile import profile_dir
 from minds.harness.hook_commands import managed_python_command
 
@@ -163,26 +164,39 @@ def _with_memory_timeout(config: dict) -> dict:
     return out
 
 
+def hook_files(mind: Path) -> list[tuple[Path, Path]]:
+    """Where a dsh mind keeps its hook file, as ``(hook file, its programs folder)``.
+
+    Ordinarily ``.dsh/hooks.json`` with the programs in ``.dsh/hooks``. A mind whose
+    compose file names a hook file of its own (``DSH_HOOKS_CONFIG``) keeps it as
+    ``<mind>/hooks/hooks.json`` with the programs beside it, which the checks
+    below used to miss: that mind was covered by none of them. Both places are
+    read, and only those that hold a hook file are listed.
+    """
+    return [(config, programs) for config, programs in
+            ((mind / ".dsh" / "hooks.json", mind / ".dsh" / "hooks"),
+             (mind / "hooks" / "hooks.json", mind / "hooks"))
+            if config.is_file()]
+
+
 def timeout_drift(minds_dir: Path) -> list[str]:
     """Every dsh mind whose hook file gives its memory entry a different timeout, as
     ``<mind>: <what is wrong>``. Read-only; an unreadable file or one with no memory
     entry is listed with the reason."""
     out: list[str] = []
     for mind in sorted(Path(minds_dir).iterdir()):
-        path = mind / ".dsh" / "hooks.json"
-        if not path.is_file():
-            continue
-        try:
-            found = memory_timeouts(json.loads(path.read_text()))
-        except (ValueError, OSError) as exc:
-            out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
-            continue
-        if not found:
-            out.append(f"{mind.name}: its hook file has no memory entry to give the time to")
-        elif any(t != MEMORY_TIMEOUT_SECONDS for t in found):
-            shown = ", ".join("none set" if t is None else str(t) for t in found)
-            out.append(f"{mind.name}: memory entry timeout is {shown}; "
-                       f"it must be {MEMORY_TIMEOUT_SECONDS}")
+        for path, _ in hook_files(mind):
+            try:
+                found = memory_timeouts(json.loads(path.read_text()))
+            except (ValueError, OSError) as exc:
+                out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
+                continue
+            if not found:
+                out.append(f"{mind.name}: its hook file has no memory entry to give the time to")
+            elif any(t != MEMORY_TIMEOUT_SECONDS for t in found):
+                shown = ", ".join("none set" if t is None else str(t) for t in found)
+                out.append(f"{mind.name}: memory entry timeout is {shown}; "
+                           f"it must be {MEMORY_TIMEOUT_SECONDS}")
     return out
 
 
@@ -222,16 +236,14 @@ def path_drift(minds_dir: Path) -> list[str]:
     ``<mind>: <entry>``, one line per entry."""
     out: list[str] = []
     for mind in sorted(Path(minds_dir).iterdir()):
-        path = mind / ".dsh" / "hooks.json"
-        if not path.is_file():
-            continue
-        try:
-            config = json.loads(path.read_text())
-        except (ValueError, OSError) as exc:
-            out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
-            continue
-        out += [f"{mind.name}: a hook entry runs a file that is not there: {line}"
-                for line in missing_hook_paths(config, minds_dir)]
+        for path, _ in hook_files(mind):
+            try:
+                config = json.loads(path.read_text())
+            except (ValueError, OSError) as exc:
+                out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
+                continue
+            out += [f"{mind.name}: a hook entry runs a file that is not there: {line}"
+                    for line in missing_hook_paths(config, minds_dir)]
     return out
 
 
@@ -250,26 +262,32 @@ def program_drift(minds_dir: Path) -> list[str]:
     its own shell wrapper) is the case this exists for."""
     out: list[str] = []
     for mind in sorted(Path(minds_dir).iterdir()):
-        hooks = mind / ".dsh" / "hooks"
-        if not (mind / ".dsh" / "hooks.json").is_file():
-            continue
-        wrong = [n for n in MEMORY_PROGRAM_FILES
-                 if not (hooks / n).is_file() or _digest(hooks / n) != _digest(SCRIPTS_DIR / n)]
-        if wrong:
-            out.append(f"{mind.name}: its memory program is not the tracked copy "
-                       f"({', '.join(wrong)} differ or are missing)")
+        for config, hooks in hook_files(mind):
+            wrong = [n for n in MEMORY_PROGRAM_FILES
+                     if not (hooks / n).is_file() or _digest(hooks / n) != _digest(SCRIPTS_DIR / n)]
+            if wrong:
+                where = "" if hooks.parent.name == ".dsh" else f", in {hooks.relative_to(mind)}"
+                out.append(f"{mind.name}: its memory program is not the tracked copy "
+                           f"({', '.join(wrong)} differ or are missing{where})")
     return out
 
 
 def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     """Bring only this mind's memory program up to date: the tracked program files (what
-    they replace is kept beside them as ``<name>.before-install``) and the timeout of the
+    they replace is kept beside them as ``<name>.before-install-<date and time>``) and the timeout of the
     memory entry in its hook file. Nothing else is touched, so a mind with a rotation
     check of its own does not get a second one. A shell wrapper that runs the program
     keeps working, since it runs the file placed here. Raises ``ValueError`` saying why
     when the mind has no hook file, no memory entry, or a file that cannot be read."""
     home = profile_dir(mind, minds_dir).parent.parent
     config_path = home / "hooks.json"
+    programs = home / "hooks"
+    if not config_path.is_file():
+        # A mind whose compose file names its own hook file keeps it, with its
+        # programs, in the mind's own ``hooks`` folder (see ``hook_files``).
+        own = hook_files(Path(minds_dir) / mind)
+        if own:
+            config_path, programs = own[0]
     if not config_path.is_file():
         raise ValueError(f"{mind} has no hook file at {config_path}")
     try:
@@ -280,7 +298,7 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     if not isinstance(config, dict) or not memory_timeouts(config):
         raise ValueError(f"{config_path} has no memory entry, so its timeout could not be "
                          f"set to {MEMORY_TIMEOUT_SECONDS}")
-    hooks_dir = home / "hooks"
+    hooks_dir = programs
     hooks_dir.mkdir(parents=True, exist_ok=True)
     replaced = []
     for name in MEMORY_PROGRAM_FILES:
@@ -288,18 +306,12 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
         if out.is_file() and _digest(out) == _digest(SCRIPTS_DIR / name):
             continue
         if out.is_file():
-            backup = out.with_name(out.name + ".before-install")
-            n = 0
-            while backup.exists():
-                n += 1
-                backup = out.with_name(f"{out.name}.before-install.{n}")
-            shutil.copyfile(out, backup)
-        shutil.copyfile(SCRIPTS_DIR / name, out)
-        out.chmod(0o755)
+            hook_install.keep(out)
+        hook_install.replace_whole(SCRIPTS_DIR / name, out)
         replaced.append(name)
     encoded = json.dumps(_with_memory_timeout(config), indent=2) + "\n"
     if encoded != original:
-        config_path.write_text(encoded)
+        hook_install.write_text_whole(config_path, encoded)
     return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original,
             "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir)}
 
@@ -328,8 +340,9 @@ def write_hooks(mind: str, minds_dir: Path,
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for script in SCRIPTS:
         target = hooks_dir / script
-        shutil.copyfile(SCRIPTS_DIR / script, target)
-        target.chmod(0o755)
+        if target.is_file() and _digest(target) != _digest(SCRIPTS_DIR / script):
+            hook_install.keep(target)
+        hook_install.replace_whole(SCRIPTS_DIR / script, target)
     in_container = (container_hooks_dir or
                     (str(dsh_home) if home is not None else
                      f"{container_minds_dir.rstrip('/')}/{mind}/.dsh/hooks"))
@@ -352,7 +365,7 @@ def write_hooks(mind: str, minds_dir: Path,
         encoded = json.dumps(generated, indent=2) + "\n"
         written = True
     if written:
-        config_path.write_text(encoded)
+        hook_install.write_text_whole(config_path, encoded)
     missing = missing_hook_paths(json.loads(encoded), Path(minds_dir)) if home is None else []
     return {
         "missing_paths": missing,

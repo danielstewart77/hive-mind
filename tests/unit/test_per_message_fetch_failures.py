@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -73,7 +74,7 @@ WORKING = {
 @pytest.fixture(params=sorted(COPIES))
 def hook(request, tmp_path, monkeypatch):
     path = COPIES[request.param]
-    for var in ("LUCENT_URL", "LUCENT_URL_SELF", "LUCENT_BEARER_TOKEN", "MIND_KEY", "MIND_ID"):
+    for var in ("LUCENT_URL", "LUCENT_URL_SELF", "LUCENT_BEARER_TOKEN", "MIND_KEY", "MIND_KEY_FILE", "MIND_ID"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MIND_ROOT", str(tmp_path))
     monkeypatch.setenv("MIND_ID", "m1")
@@ -101,7 +102,8 @@ def test_a_refused_rules_fetch_names_the_missing_rules_and_why_in_that_message(h
     assert "your behaviour rules" in context
     assert "refused this mind's key" in context and "Invalid token" in context
     assert "Say so to the user" in context
-    assert KEY not in context
+    leaked = KEY in context   # a failure prints this flag, never the text that might hold a key
+    assert not leaked
     # The fetches that worked still arrive.
     assert "likes tea" in context
 
@@ -144,12 +146,14 @@ def test_a_store_that_cannot_be_reached_is_named_and_the_message_still_composes(
     context = hook.format_injection("hello there")
 
     assert "could not be reached" in context and "your behaviour rules" in context
-    assert KEY not in context
+    leaked = KEY in context   # a failure prints this flag, never the text that might hold a key
+    assert not leaked
 
 
 def test_a_mind_with_no_key_is_told_so_not_left_to_work_without_its_rules(hook, monkeypatch):
     monkeypatch.delenv("LUCENT_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("MIND_KEY", raising=False)
+    monkeypatch.delenv("MIND_KEY_FILE", raising=False)
     monkeypatch.setenv("LUCENT_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("LUCENT_URL_SELF", "http://127.0.0.1:9")
 
@@ -205,7 +209,8 @@ CLAUDE_COPY = COPIES["claude-codex"]
 
 def _run_program(args, stdin, env_extra, tmp_path, timeout=30):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("MIND_KEY", "LUCENT_BEARER_TOKEN", "MIND_ID", "SESSION")}
+           if k not in ("MIND_KEY", "MIND_KEY_FILE", "LUCENT_BEARER_TOKEN", "COMMS_BEARER_TOKEN",
+                        "HIVE_TOOLS_TOKEN", "MIND_PROXY_KEY", "DSH_API_KEY", "MIND_ID", "SESSION")}
     env.update({"MIND_ROOT": str(tmp_path), "MIND_ID": "m1",
                 "LUCENT_BEARER_TOKEN": KEY,
                 "STANDING_STATE_DIR": str(tmp_path / "state")})
@@ -438,8 +443,9 @@ def test_install_replaces_an_existing_copy_and_keeps_what_it_replaced(tmp_path):
     prompt_hooks.install(mind, "claude")
 
     assert old.read_bytes() == prompt_hooks.SCRIPT.read_bytes()
-    assert (old.parent / "contextual_retrieval.py.before-install").read_text() == \
-        "# the copy that was there\n"
+    kept = list(old.parent.glob("contextual_retrieval.py.before-install-*"))
+    assert [p.read_text() for p in kept] == ["# the copy that was there\n"]
+    assert re.fullmatch(r"contextual_retrieval\.py\.before-install-\d{8}T\d{6}Z", kept[0].name)
 
 
 def test_the_install_command_changes_nothing_unless_asked_and_says_it_replaces(tmp_path):
@@ -515,7 +521,8 @@ def test_a_key_inside_an_unexpected_errors_text_never_reaches_the_notice(tmp_pat
 
     notice = mod._unexpected_notice(RuntimeError(f"it broke with {KEY} inside"))
 
-    assert "it broke with" in notice and KEY not in notice
+    leaked = KEY in notice
+    assert "it broke with" in notice and not leaked
 
 
 def _three_pieces(tmp_path, store, session="s1"):
@@ -585,7 +592,7 @@ def test_a_second_install_keeps_the_first_backup(tmp_path):
     old.write_text("# a copy made after\n")
     prompt_hooks.install(mind, "claude")
 
-    backups = sorted(p.read_text() for p in old.parent.glob("contextual_retrieval.py.before-install*"))
+    backups = sorted(p.read_text() for p in old.parent.glob("contextual_retrieval.py.before-install-*"))
     assert backups == ["# a copy made after\n", "# the very first copy\n"]
 
 

@@ -165,7 +165,9 @@ def test_a_refused_memory_save_leaves_a_note_naming_what_and_why_not_the_turns_w
     assert len(notes) == 1
     assert "about the system" in notes[0]["kind"] and "refused" in notes[0]["reason"]
     assert notes[0]["at"].endswith("Z")
-    assert "gardens" not in json.dumps(notes) and KEY not in json.dumps(notes)
+    shown = json.dumps(notes)
+    leaked = KEY in shown
+    assert "gardens" not in shown and not leaked
 
 
 def test_a_judging_model_that_errors_is_a_failure_note_never_nothing_worth_saving(tmp_path):
@@ -196,6 +198,66 @@ def test_a_store_that_says_saved_but_names_nothing_is_a_failure(tmp_path):
 
     notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
     assert notes and "named nothing" in notes[0]["reason"]
+
+
+def _run_shell_group_ended(tmp_path, server, transcript=None):
+    """Run the hook as the harness of a mind of the dsh kind does: in a process
+    group of its own, ended the moment the hook returns."""
+    import signal
+    hooks = tmp_path / "hooks"
+    hooks.mkdir(exist_ok=True)
+    shutil.copy(SHELL, hooks / "auto_remember.sh")
+    shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
+    env = _env(tmp_path, server)
+    path = transcript if transcript is not None else _transcript(tmp_path)
+    event = json.dumps({"session_id": "s-1", "transcript_path": str(path)})
+    proc = subprocess.Popen(["bash", str(hooks / "auto_remember.sh")], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                            text=True, start_new_session=True)
+    proc.stdin.write(event)
+    proc.stdin.close()
+    proc.wait(timeout=30)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)   # only the group this run made
+    except ProcessLookupError:
+        pass
+    log = tmp_path / "log" / "runs.jsonl"
+    end = time.time() + 20
+    while time.time() < end and not (log.exists() and log.read_text().strip()):
+        time.sleep(0.1)
+    time.sleep(0.3)
+    return log
+
+
+def test_a_save_survives_the_harness_ending_the_hooks_process_group_when_the_hook_returns(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1", "stored": True, "entry_id": "e1"})}
+    with _Server(routes) as server:
+        log = _run_shell_group_ended(tmp_path, server)
+        stored = "/memory/store" in server.seen
+
+    lines = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+    assert stored and any(x.get("status") == "pass" for x in lines)
+
+
+@pytest.mark.parametrize("how", ["missing", "unopenable"])
+def test_a_turn_log_that_is_missing_or_cannot_be_opened_is_a_logged_failure_and_a_note(tmp_path, how):
+    target = tmp_path / "gone.jsonl"
+    if how == "unopenable":
+        target = tmp_path / "t.jsonl"
+        target.write_text("{}\n")
+        target.chmod(0)
+        if os.access(target, os.R_OK):
+            pytest.skip("this account reads files whatever their mode")
+    with _Server({**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}) as server:
+        _run_shell_group_ended(tmp_path, server, transcript=target)
+        end = time.time() + 10
+        while time.time() < end and not _notes(tmp_path):
+            time.sleep(0.1)
+
+    lines = [json.loads(x) for x in (tmp_path / "log" / "runs.jsonl").read_text().splitlines()]
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert lines and lines[0]["status"] == "fail" and notes and "could not be opened" in notes[0]["reason"]
 
 
 def test_a_mind_with_no_identity_leaves_a_note_instead_of_dying_unseen(tmp_path):
@@ -370,7 +432,8 @@ def test_a_key_in_a_reason_never_reaches_a_note(tmp_path, monkeypatch):
 
     path = save_notes.write_note(folder, "conv1", "a memory", f"it failed with {KEY} inside")
 
-    assert KEY not in path.read_text()
+    leaked = KEY in path.read_text()
+    assert not leaked
 
 
 def test_the_install_command_puts_the_save_program_and_its_notes_beside_the_per_message_one(tmp_path):
