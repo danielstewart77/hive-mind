@@ -1033,7 +1033,11 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
     changes: list[dict] = []
     pending: list[tuple[Path, str]] = []    # written only once every file has read back
     for path in compose_files:
-        raw = path.read_text()
+        try:
+            with open(path, newline="") as handle:
+                raw = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Stop(f"cannot read {path}: {exc}") from exc
         added: dict[str, list[str]] = {}
         for key, service, _ in _mind_services(path, known):
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
@@ -1063,14 +1067,29 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
                         entry = f"{seen}:{MASK}"
                         if entry not in added.setdefault(key, []):
                             added[key].append(entry)
-        if added and write:
-            text = _add_tmpfs(raw, added)
-            _read_back(path, raw, text, added)
-            pending.append((path, text))
+        if added:
+            # Dry run or not, the edit is made and read back, so a file this step
+            # cannot edit is reported before anyone runs it with `write`.
+            crlf = "\r\n" in raw
+            plain = raw.replace("\r\n", "\n")
+            try:
+                text = _add_tmpfs(plain, added)
+            except Stop as exc:
+                raise Stop(f"{path}: {exc}") from exc
+            _read_back(path, plain, text, added)
+            pending.append((path, text.replace("\n", "\r\n") if crlf else text))
         for key, entries in added.items():
             changes.append({"mind": key, "file": str(path), "add": entries, "written": write})
-    for path, text in pending:
-        path.write_text(text)
+    if write:
+        done: list[str] = []
+        for path, text in pending:
+            try:
+                with open(path, "w", newline="") as handle:
+                    handle.write(text)
+            except OSError as exc:
+                raise Stop(f"cannot write {path}: {exc}; written before it: "
+                           f"{', '.join(done) or 'nothing'}") from exc
+            done.append(str(path))
     return {"ok": not any("problem" in c for c in changes), "changes": changes}
 
 
@@ -1079,9 +1098,12 @@ class _StrictLoader(yaml.SafeLoader):
     which Compose refuses and the plain loader quietly lets the last one win."""
 
 
-def _no_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+def _construct_without_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode,
+                                  deep: bool = False) -> dict:
     seen: set = set()
     for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
         key = loader.construct_object(key_node, deep=True)
         if key in seen:
             raise yaml.constructor.ConstructorError(
@@ -1090,8 +1112,7 @@ def _no_duplicates(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool =
     return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
 
-_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-                              lambda loader, node: _no_duplicates(loader, node, True))
+_StrictLoader.construct_mapping = _construct_without_duplicates
 
 
 def _read_back(path: Path, before: str, after: str, added: dict[str, list[str]]) -> None:
@@ -1172,6 +1193,8 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
         block = find("tmpfs")
         if block:
             _, stop, item = block
+            if stop and not lines[stop - 1].endswith("\n"):
+                lines[stop - 1] += "\n"
             lines[stop:stop] = [f"{item}- {e}\n" for e in entries]
             continue
         # A `tmpfs:` written in any form this editor does not read (`tmpfs: []`, a
@@ -1194,6 +1217,8 @@ def _add_tmpfs(raw: str, added: dict[str, list[str]]) -> str:
             continue
         v_at, stop, item = vols
         k_indent = " " * (len(lines[v_at]) - len(lines[v_at].lstrip()))
+        if stop and not lines[stop - 1].endswith("\n"):
+            lines[stop - 1] += "\n"
         lines[stop:stop] = [f"{k_indent}tmpfs:\n"] + [f"{item}- {e}\n" for e in entries]
     return "".join(lines)
 
@@ -1284,9 +1309,10 @@ def _service_line(lines: list[str], service: str) -> int:
                  and not lines[i][0].isspace() and not lines[i].startswith("- ")),
                 len(lines))
     found = [(len(l) - len(l.lstrip()), i) for i, l in enumerate(lines)
-             if top < i < stop and re.fullmatch(rf"\s+{re.escape(service)}:\s*", l.rstrip("\n"))]
+             if top < i < stop and re.fullmatch(rf"""\s+["']?{re.escape(service)}["']?:\s*(#.*)?""", l.rstrip("\n"))]
     if not found:
-        raise Stop(f"cannot find the service {service} to edit")
+        raise Stop(f"cannot find the service {service} to edit: its line is not `{service}:` "
+                   f"alone under a top-level `services:`; add its empty mount by hand")
     return min(found)[1]
 
 

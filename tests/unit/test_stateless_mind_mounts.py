@@ -1251,3 +1251,88 @@ def test_hide_tools_writes_nothing_and_says_so_when_the_result_would_drop_a_tmpf
     assert code == 2 and out["kind"] == "Stop"
     assert "nothing was written" in out["error"] and f"{IMAGE_COPY}:size=1k,mode=0" in out["error"]
     assert path.read_text() == before
+
+
+def test_hide_tools_writes_a_mind_that_inherits_through_a_merge_key_and_keeps_what_it_inherits(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("x-base: &base\n  restart: always\n"
+                    "services:\n  ada:\n    <<: *base\n    image: ghcr.io/x/hive-mind:latest\n"
+                    "    environment:\n      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    ada = yaml.safe_load(path.read_text())["services"]["ada"]
+    assert code == 0 and ada["restart"] == "always"
+    assert ada["tmpfs"] == [f"{IMAGE_COPY}:size=1k,mode=0"]
+
+
+def test_hide_tools_keeps_a_files_windows_line_endings_and_adds_to_a_file_with_no_final_newline(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    tmpfs:\n      - /run")
+    path.write_bytes(path.read_text().replace("\n", "\r\n").encode())
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    data = path.read_bytes()
+    assert code == 0 and b"\n" not in data.replace(b"\r\n", b"")
+    assert yaml.safe_load(data)["services"]["ada"]["tmpfs"] == ["/run", f"{IMAGE_COPY}:size=1k,mode=0"]
+
+
+def test_hide_tools_writes_no_file_at_all_when_a_later_file_cannot_be_edited(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea"))
+    good = _bare_ada(root)
+    bad = root / "minds" / "bea" / "container" / "compose.yaml"
+    bad.write_text("services:\n  bea: {environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
+    before = good.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(good),
+                             "--compose", str(bad), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop" and str(bad) in out["error"]
+    assert "add its empty mount by hand" in out["error"]
+    assert good.read_text() == before
+
+
+def test_hide_tools_without_write_stops_on_a_file_it_could_not_edit_so_a_dry_run_does_not_promise_it(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("bea",))
+    bad = root / "minds" / "bea" / "container" / "compose.yaml"
+    bad.write_text("services:\n  bea: {environment: [MIND_NAME=bea, MIND_ID=id-bea]}\n")
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--compose", str(bad)])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and "cannot find the service bea to edit" in out["error"]
+
+
+def test_hide_tools_refuses_a_file_that_would_hold_a_key_twice_and_writes_nothing(tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root, "    tmpfs: # masks\n      - /run\n    tmpfs:\n      - /tmp\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and out["kind"] == "Stop"
+    assert path.read_text() == before
+
+
+def test_hide_tools_stops_in_a_sentence_naming_the_file_for_a_service_it_cannot_find_by_its_own_line(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    path = _bare_ada(root).parent / "compose.yaml"
+    path.write_text("services:\n  ada: &m\n    image: x\n    environment:\n"
+                    "      - MIND_NAME=ada\n      - MIND_ID=id-ada\n")
+    before = path.read_text()
+
+    code = mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 2 and str(path) in out["error"] and "by hand" in out["error"]
+    assert path.read_text() == before
