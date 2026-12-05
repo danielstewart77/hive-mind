@@ -22,3 +22,8 @@ async def test_an_epic_cannot_sit_under_itself(tmp_path, monkeypatch):
     target = await store.create_epic("Gnome Shell stability")
     with pytest.raises(ValueError, match="own parent"):
         await store.change_type(target["id"], "feature", target["id"])
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

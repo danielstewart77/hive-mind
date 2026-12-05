@@ -119,3 +119,8 @@ def test_a_remembered_choice_comes_back_on_the_next_visit_kept_apart_per_screen_
         # Opening the nav docks it on a phone, and that is remembered too.
         page.locator("[data-sidebar-open]").click()
         assert _docked(_load(page))
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("browser")

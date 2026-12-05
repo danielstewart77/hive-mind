@@ -24,3 +24,8 @@ def test_editing_and_saving_a_description_preserves_mermaid_source(monkeypatch):
         page.locator('#description-toggle').click()
         assert page.locator('#description-input').input_value() == source
     assert run(board.find_item(story['id']))['description'] == source
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("browser")

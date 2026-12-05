@@ -394,10 +394,10 @@ async def test_a_database_that_already_holds_steps_18_and_19_gets_the_key_steps_
 
         out = await migrate.apply(dsn)
 
-        assert out["applied"] == [20, 21, 22, 23, 26]
+        assert out["applied"] == [20, 21, 22, 23, 24, 26]
         assert [names[v] for v in out["applied"]] == [
             "one_record_of_keys", "approval_decided_by", "sign_in_keys_end",
-            "gateway_in_the_record", "approval_announcement"]
+            "gateway_in_the_record", "board_per_person", "approval_announcement"]
         report = await migrate.check(dsn)
         assert report["ok"] and report["pending"] == []
 
@@ -440,7 +440,7 @@ async def test_minds_not_yet_moved_to_one_key_are_still_accepted_by_the_memory_s
             await connection.close()
 
         out = await migrate.apply(dsn)
-        assert out["applied"] == [20, 21, 22, 23, 26]
+        assert out["applied"] == [20, 21, 22, 23, 24, 26]
 
         monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
         await hive_data.connect()

@@ -21,6 +21,7 @@ import uuid
 
 import pytest
 
+from tests.conftest import TEST_OWNER
 import hive_data
 
 from hive_data import board
@@ -57,24 +58,24 @@ async def _board(*, epic_at: int = 1) -> dict[str, str]:
     }
     async with hive_data.transaction() as unit:
         await board.create_work_item(
-            ids["epic"], "epic", "the epic", epic_at, unit=unit)
+            ids["epic"], "epic", "the epic", epic_at, unit=unit, owner=TEST_OWNER)
         for index, key in enumerate(("feature_one", "feature_two"), start=1):
             await board.create_work_item(
                 ids[key], "feature", f"feature {index}", index,
-                parent_id=ids["epic"], unit=unit)
+                parent_id=ids["epic"], unit=unit, owner=TEST_OWNER)
         pairs = (("story_one", "feature_one", 1), ("story_two",
                  "feature_one", 2), ("story_three", "feature_two", 1),
                  ("story_four", "feature_two", 2))
         for key, parent, position in pairs:
             await board.create_work_item(
                 ids[key], "story", key, position, parent_id=ids[parent],
-                status="backlog", unit=unit)
+                status="backlog", unit=unit, owner=TEST_OWNER)
         # A story hanging directly off the epic, beside the two features.
         # This is the row that makes the numbering a tree rather than three
         # flat lists, and the live board has rows like it.
         await board.create_work_item(
             ids["loose"], "story", "a loose story", 3,
-            parent_id=ids["epic"], status="backlog", unit=unit)
+            parent_id=ids["epic"], status="backlog", unit=unit, owner=TEST_OWNER)
     return ids
 
 
@@ -98,7 +99,7 @@ async def test_every_board_table_returns_what_was_written(
 
     await board.create_work_item(
         item_id, "epic", "an epic", 7, description="why",
-        requirements="one", acceptance_criteria="two", qa_tests="three")
+        requirements="one", acceptance_criteria="two", qa_tests="three", owner=TEST_OWNER)
     await board.create_design_session(
         design_id, "a design", now, now, mind_id=a_mind, repos='["hive"]')
     queued = await board.queue_notice(
@@ -199,7 +200,7 @@ async def test_the_backlog_numbers_follow_the_tree_and_the_sibling_order(
     conversations and commit messages, so a port that shifts one is a port
     that renames work."""
     ids = await _board()
-    numbers = await board.backlog_numbers()
+    numbers = await board.backlog_numbers(owner=TEST_OWNER)
 
     epic = numbers[ids["epic"]]
     assert numbers[ids["feature_one"]] == f"{epic}.1"
@@ -213,7 +214,7 @@ async def test_the_backlog_numbers_follow_the_tree_and_the_sibling_order(
     # Moving a story inside its feature moves its number and its sibling's,
     # and touches nothing under the other feature.
     await board.renumber([ids["story_two"], ids["story_one"]])
-    moved = await board.backlog_numbers()
+    moved = await board.backlog_numbers(owner=TEST_OWNER)
     assert moved[ids["story_two"]] == f"{epic}.1.1"
     assert moved[ids["story_one"]] == f"{epic}.1.2"
     assert moved[ids["story_three"]] == f"{epic}.2.1"
@@ -227,10 +228,10 @@ async def test_an_epic_numbers_as_a_root_even_when_it_holds_a_parent(
     corrected that would renumber the live board on the day it shipped."""
     ids = await _board()
     adopted = _id("e")
-    await board.create_work_item(adopted, "epic", "an adopted epic", 50)
+    await board.create_work_item(adopted, "epic", "an adopted epic", 50, owner=TEST_OWNER)
     await board.place(adopted, ids["epic"], 4)
 
-    rows = await board.work_items()
+    rows = await board.work_items(owner=TEST_OWNER)
     placed = next(row for row in rows if row["id"] == adopted)
     assert placed["parent_id"] == ids["epic"]
     assert board.numbering_parent(placed) is None
@@ -246,17 +247,17 @@ async def test_a_task_with_no_parent_is_written_and_numbers_as_its_own_root(
     beside the epics rather than under anything."""
     ids = await _board()
     task = _id("t")
-    await board.create_work_item(task, "task", "stands alone", 99)
+    await board.create_work_item(task, "task", "stands alone", 99, owner=TEST_OWNER)
 
     landed = await inspector.fetchrow(
         'SELECT kind, parent_id, status FROM board."work_items" WHERE id = $1',
         task)
     assert dict(landed) == {"kind": "task", "parent_id": None,
                             "status": "backlog"}
-    assert [row["id"] for row in await board.work_items(kind="task")
+    assert [row["id"] for row in await board.work_items(kind="task", owner=TEST_OWNER)
             if row["id"] == task] == [task]
 
-    numbers = await board.backlog_numbers()
+    numbers = await board.backlog_numbers(owner=TEST_OWNER)
     assert "." not in numbers[task]
     assert int(numbers[task]) > int(numbers[ids["epic"]])
 
@@ -344,8 +345,8 @@ async def test_a_child_written_before_its_parent_lands_in_one_unit(
     async with hive_data.transaction() as unit:
         await board.create_work_item(
             story, "story", "the child", 2, parent_id=epic, status="backlog",
-            unit=unit)
-        await board.create_work_item(epic, "epic", "the parent", 1, unit=unit)
+            unit=unit, owner=TEST_OWNER)
+        await board.create_work_item(epic, "epic", "the parent", 1, unit=unit, owner=TEST_OWNER)
 
     assert await inspector.fetchval(
         'SELECT parent_id FROM board."work_items" WHERE id = $1',
@@ -362,7 +363,7 @@ async def test_a_parent_that_never_arrives_refuses_the_whole_unit(
         async with hive_data.transaction() as unit:
             await board.create_work_item(
                 story, "story", "an orphan", 1, parent_id=_id("f"),
-                status="backlog", unit=unit)
+                status="backlog", unit=unit, owner=TEST_OWNER)
 
     assert await inspector.fetchval(
         'SELECT count(*) FROM board."work_items" WHERE id = $1', story) == 0
@@ -378,7 +379,7 @@ async def test_deleting_a_row_takes_everything_beneath_it(
     deeper = _id("s")
     await board.create_work_item(
         deeper, "story", "a story under a story", 1,
-        parent_id=ids["story_one"], status="backlog")
+        parent_id=ids["story_one"], status="backlog", owner=TEST_OWNER)
 
     assert {row["id"] for row in await board.descendants(ids["epic"])} == {
         ids["feature_one"], ids["feature_two"], ids["loose"],
@@ -593,7 +594,7 @@ async def test_work_in_one_transaction_is_undone_together(
     with pytest.raises(Deliberate):
         async with hive_data.transaction() as unit:
             await board.create_work_item(
-                item_id, "epic", "an epic", 1, unit=unit)
+                item_id, "epic", "an epic", 1, unit=unit, owner=TEST_OWNER)
             await board.set_capability_endpoint(
                 node_id, "http://127.0.0.1:8899", 1_700_000_000, unit=unit)
             raise Deliberate
@@ -619,7 +620,7 @@ async def test_an_attached_file_comes_back_whole_after_the_pool_is_reopened(
     that item - after a restart, which for this layer is a pool closed and
     opened again, so nothing in the process can be what answers."""
     item_id = _id("s")
-    await board.create_work_item(item_id, "epic", "carries a file", 1)
+    await board.create_work_item(item_id, "epic", "carries a file", 1, owner=TEST_OWNER)
     kept = (await board.add_attachment(
         item_id, "backlog.jpg", "image/jpeg", _A_FILE, a_notice_time))["row"]
 
@@ -648,8 +649,8 @@ async def test_an_attachment_comes_back_only_with_the_item_it_was_attached_to(
     """Attaching to one item never shows up on another: not in the other's
     listing, and not when the other item's id is used to ask for it."""
     owner, other = _id("e"), _id("e")
-    await board.create_work_item(owner, "epic", "the owner", 1)
-    await board.create_work_item(other, "epic", "another item", 2)
+    await board.create_work_item(owner, "epic", "the owner", 1, owner=TEST_OWNER)
+    await board.create_work_item(other, "epic", "another item", 2, owner=TEST_OWNER)
     first = (await board.add_attachment(
         owner, "one.png", "image/png", b"one", a_notice_time))["row"]
     second = (await board.add_attachment(

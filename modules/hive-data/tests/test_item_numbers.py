@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 
+from tests.conftest import TEST_OWNER
 from hive_data import board
 
 
@@ -29,12 +30,12 @@ async def _number(inspector, item_id: str) -> int:
 async def test_each_new_item_of_any_kind_takes_the_next_number_of_one_count(
         connected, inspector):
     epic, feature, story, task = _id("e"), _id("f"), _id("s"), _id("t")
-    await board.create_work_item(epic, "epic", "an epic", 1)
+    await board.create_work_item(epic, "epic", "an epic", 1, owner=TEST_OWNER)
     await board.create_work_item(feature, "feature", "a feature", 1,
-                                 parent_id=epic)
+                                 parent_id=epic, owner=TEST_OWNER)
     await board.create_work_item(story, "story", "a story", 1,
-                                 parent_id=feature, status="backlog")
-    await board.create_work_item(task, "task", "a task on its own", 1)
+                                 parent_id=feature, status="backlog", owner=TEST_OWNER)
+    await board.create_work_item(task, "task", "a task on its own", 1, owner=TEST_OWNER)
 
     first = await _number(inspector, epic)
     assert isinstance(first, int)
@@ -49,22 +50,22 @@ async def test_each_new_item_of_any_kind_takes_the_next_number_of_one_count(
 async def test_a_deleted_items_number_is_never_handed_out_again(
         connected, inspector):
     gone = _id("e")
-    await board.create_work_item(gone, "epic", "deleted next", 1)
+    await board.create_work_item(gone, "epic", "deleted next", 1, owner=TEST_OWNER)
     deleted = await _number(inspector, gone)
     await board.delete_subtree(gone)
 
     after = _id("e")
-    await board.create_work_item(after, "epic", "created after", 1)
+    await board.create_work_item(after, "epic", "created after", 1, owner=TEST_OWNER)
     assert await _number(inspector, after) == deleted + 1
 
 
 async def test_an_items_number_survives_every_move_and_change_of_type(
         connected, inspector):
     epic, other, story = _id("e"), _id("e"), _id("s")
-    await board.create_work_item(epic, "epic", "home", 1)
-    await board.create_work_item(other, "epic", "elsewhere", 2)
+    await board.create_work_item(epic, "epic", "home", 1, owner=TEST_OWNER)
+    await board.create_work_item(other, "epic", "elsewhere", 2, owner=TEST_OWNER)
     await board.create_work_item(story, "story", "moves about", 1,
-                                 parent_id=epic, status="backlog")
+                                 parent_id=epic, status="backlog", owner=TEST_OWNER)
     number = await _number(inspector, story)
 
     await board.place(story, other, 5)

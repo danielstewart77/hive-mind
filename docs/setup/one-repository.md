@@ -159,6 +159,14 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
    notes say so). The migrations add only and apply once, under a lock; the
    previous release keeps working against the changed database:
    `docker exec hive-comms python -m hive_data.migrate check` then `apply`.
+   When the release carries the step that gives the board a person each
+   (step 24) and the hive has more than one administrator, the step refuses
+   until you say whose board today's rows become: add `--board-owner NAME`
+   (NAME is an enabled account, normally Daniel's) to both `check` and `apply`,
+   confirm the line "gave N board rows to NAME" in `check` first, and after the
+   restart run `check` again to see any "board rows have no owner" line. The
+   installer takes the name from `HIVE_BOARD_OWNER` in its own environment and
+   never chooses one.
 10. **The operator restart.** Recreate the services that run new code. The
     console and the terminal are separate projects, so recreating one never
     restarts the other, and an open terminal session survives a console update.

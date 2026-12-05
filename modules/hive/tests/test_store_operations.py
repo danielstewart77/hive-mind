@@ -397,7 +397,7 @@ def test_two_board_mutations_at_once_both_land() -> None:
         titles = sorted(row["title"]
                         for row in await kanban_data.list_epics())
         positions = sorted(
-            row["position"] for row in await store.work_items("epic"))
+            row["position"] for row in await store.work_items("board-test-person", "epic"))
         return [titles, len({first, second, third}), len(set(positions))]
 
     answered = run(sequence())
@@ -418,12 +418,12 @@ def test_a_unit_refuses_a_second_task_reaching_into_it() -> None:
 
         async def reaches_in() -> None:
             try:
-                await store.create_work_item("e-inner", "epic", "inner", 9)
+                await store.create_work_item("e-inner", "epic", "inner", 9, owner="board-test-person")
             except Exception as exc:  # noqa: BLE001 - the class differs
                 refusals.append(type(exc).__name__)
 
         async with store.board_transaction():
-            await store.create_work_item("e-outer", "epic", "outer", 1)
+            await store.create_work_item("e-outer", "epic", "outer", 1, owner="board-test-person")
             await asyncio.ensure_future(reaches_in())
 
         return [len(refusals) == 1,
@@ -556,8 +556,8 @@ def test_a_unit_that_raises_leaves_none_of_its_writes_behind() -> None:
         await kanban_data.create_epic("Survivor")
         try:
             async with store.board_transaction():
-                await store.create_work_item("e-one", "epic", "one", 10)
-                await store.create_work_item("e-two", "epic", "two", 11)
+                await store.create_work_item("e-one", "epic", "one", 10, owner="board-test-person")
+                await store.create_work_item("e-two", "epic", "two", 11, owner="board-test-person")
                 raise Deliberate
         except Deliberate:
             pass
@@ -578,11 +578,12 @@ def test_a_unit_inside_a_unit_is_refused() -> None:
     async def sequence() -> list[Any]:
         refused = None
         async with store.board_transaction():
-            await store.create_work_item("e-outer", "epic", "outer", 1)
+            await store.create_work_item("e-outer", "epic", "outer", 1, owner="board-test-person")
             try:
                 async with store.transaction():
                     await store.create_work_item("e-inner", "epic",
-                                                 "inner", 2)
+                                                 "inner", 2,
+                                                 owner="board-test-person")
             except RuntimeError as exc:
                 refused = "nest" in str(exc)
         return [refused,

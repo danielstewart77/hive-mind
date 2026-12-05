@@ -52,3 +52,8 @@ def test_a_tile_on_a_board_item_shows_that_items_whole_number_id(monkeypatch):
         drawn = page.evaluate(_IDS)
 
     assert drawn == [{"text": str(number), "shown": True, "inside": True}]
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("browser")

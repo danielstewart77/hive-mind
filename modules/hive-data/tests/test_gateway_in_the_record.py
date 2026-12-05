@@ -32,7 +32,7 @@ async def test_upgrade_enters_the_gateway_once_and_a_second_run_changes_nothing(
         await _hive_before_step_23(dsn)
         await _sql(dsn, "INSERT INTO memory.credentials (holder, username, role, token_sha, created_at) "
                         "VALUES ('hive-comms', 'daniel', 'service', $1, 1)", access.digest(KEY))
-        assert (await migrate.apply(dsn))["applied"] == [23, 26]
+        assert (await migrate.apply(dsn))["applied"] == [23, 24, 26]
         rows = await _sql(dsn, "SELECT holder, role, token_sha FROM core.credentials "
                                "WHERE holder = 'hive-comms'")
         assert [(r["holder"], r["role"], r["token_sha"]) for r in rows] == [

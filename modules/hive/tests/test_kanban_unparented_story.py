@@ -12,7 +12,7 @@ def test_an_unparented_story_saves_its_description_and_has_no_parent_key(tmp_pat
     epic = run(store.create_epic("Desktop"))
     story = run(store.create_story("Story", epic_id=epic["id"]))
     run(store.update_story(story["id"], parent="none"))
-    user = run(auth.create_user("loose", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     response = client.patch(f"/api/kanban/stories/{story['id']}", json={"description": "added on item page"})
