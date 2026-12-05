@@ -252,6 +252,24 @@ async def _refuse_foreign_session(request: Request | WebSocket, session_id: str)
         raise HTTPException(404, "Session not found")
 
 
+async def _refuse_foreign_session_unless_operator(request: Request, session_id: str) -> None:
+    """As `_refuse_foreign_session`, but an operator mind's key also reaches a
+    session of another mind of the same owner. For stopping a turn and for
+    suspending and resuming a conversation, which the operator does through the
+    gateway. The role is read on this request, so a mind that loses it is an
+    ordinary mind on its next one."""
+    try:
+        await _refuse_foreign_session(request, session_id)
+        return
+    except HTTPException:
+        caller = _caller(request)
+        mind_id = await _session_mind(session_id)
+        if (caller.role == user_access.MIND and mind_id
+                and await user_access.operator_may_change(caller.holder, str(mind_id))):
+            return
+        raise
+
+
 async def _caller_reaches_mind(caller: user_access.Caller, mind_id: object) -> bool:
     """Whether this caller may brief or read a session of that mind.
 
@@ -1385,7 +1403,7 @@ async def delete_session(session_id: str):
 
 @app.post("/sessions/{session_id}/suspend")
 async def suspend_session(session_id: str, request: Request):
-    await _refuse_foreign_session(request, session_id)
+    await _refuse_foreign_session_unless_operator(request, session_id)
     try:
         return await session_mgr.suspend_session(session_id)
     except ValueError as exc:
@@ -1396,7 +1414,7 @@ async def suspend_session(session_id: str, request: Request):
 
 @app.post("/sessions/{session_id}/resume")
 async def resume_session(session_id: str, body: ActivateRequest, request: Request):
-    await _refuse_foreign_session(request, session_id)
+    await _refuse_foreign_session_unless_operator(request, session_id)
     # Resuming rebinds the client pair, so a bot's chat reaching a suspended
     # conversation is checked exactly as an activation is (story 2.1.15).
     bot = _bot_surface(body.surface, body.client_type)
@@ -1925,7 +1943,7 @@ async def record_subagent_event(body: SubagentEventRequest, request: Request):
 @app.post("/sessions/{session_id}/interrupt")
 async def interrupt_session(session_id: str, request: Request):
     """Send SIGINT to the running subprocess without killing the session."""
-    await _refuse_foreign_session(request, session_id)
+    await _refuse_foreign_session_unless_operator(request, session_id)
     try:
         result = await session_mgr.interrupt_session(session_id)
         return result
@@ -2832,7 +2850,13 @@ async def broker_register_mind(request: Request, body: RegisterMindRequest):
         # with. A build that predates the one key still sends the value it
         # keeps in its old file, and that stays its own affair until it moves
         # (items 841 and 842); a mind on its one key sends nothing.
-        if not body.session_token:
+        if caller.holder not in {str(body.mind_id or "").strip().lower(),
+                                 user_access.normalize_username(body.name)}:
+            # An operator moving a sibling's address. What the gateway shows
+            # that mind is made from the mind's own key, so a value chosen by
+            # the operator is ignored: the stored one stays.
+            body.session_token = None
+        elif not body.session_token:
             body.session_token = user_access.gateway_credential(
                 user_access.bearer_of(request.scope))
     try:

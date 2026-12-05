@@ -92,3 +92,30 @@ def test_a_mind_key_still_reads_a_siblings_answer_to_a_briefing(gateway):
         response = http.get("/sessions/beta-session/answer", headers=_as(ALPHA_KEY))
     assert response.status_code == 200
     assert response.json() == answer
+
+
+@pytest.mark.parametrize("path, action", [
+    ("/sessions/beta-session/interrupt", "interrupt_session"),
+    ("/sessions/beta-session/suspend", "suspend_session"),
+    ("/sessions/beta-session/resume", "resume_session"),
+])
+def test_an_operator_minds_key_may_stop_suspend_and_resume_a_siblings_session(
+        gateway, path, action):
+    """Skippy does this through the gateway today (stories 954 and 935)."""
+    from hive_data import roles
+
+    http, server = gateway
+
+    async def make_alpha_operator() -> None:
+        found = await roles.role_by_slug("operator")
+        role = found or (await roles.create_role("Operator", slug="operator"))["row"]
+        await roles.set_mind_roles(ALPHA, [role["id"]])
+
+    http.portal.call(make_alpha_operator)
+    try:
+        with patch.object(server.session_mgr, action, new=AsyncMock(return_value={})):
+            response = http.post(path, json={"client_type": "web", "client_ref": "x"},
+                                 headers=_as(ALPHA_KEY))
+        assert response.status_code == 200
+    finally:
+        http.portal.call(roles.set_mind_roles, ALPHA, [])
