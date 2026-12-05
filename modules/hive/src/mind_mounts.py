@@ -618,8 +618,8 @@ def _list_block(lines: list[str], name: str, key: str) -> tuple[int, int, str] |
 
 
 class SaveResultUnreadable(ValueError):
-    """The file as this save would write it does not parse, though the file on
-    the host does. The fault is in the save, not in anything on the host."""
+    """The file as this save would write it cannot be read (it does not parse, or
+    parses into a shape the editor cannot read), though the file on the host can. The fault is in the save, not in anything on the host."""
 
 
 class WritableRefused(ValueError):
@@ -1021,7 +1021,8 @@ def save_mounts(
     except (yaml.YAMLError, ValueError) as exc:
         raise SaveResultUnreadable(
             "That save could not be completed: the container file this Mind would have "
-            f"been left with does not parse ({exc}). Nothing was written, and the file on "
+            f"been left with cannot be read ({exc}): it does not parse, or it parses "
+            "into a shape this control cannot read. Nothing was written, and the file on "
             "the host is as it was. This is a fault in the save itself, not something "
             "to mend on the host; it has been logged for whoever looks after this site."
         ) from exc

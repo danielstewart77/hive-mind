@@ -4091,9 +4091,10 @@ async def api_mind_mounts_update(
             log_event(
                 log, "mind.mounts.save_fault", level=logging.ERROR, **_actor_fields(user),
                 mind_name=name, reason=f"The folder save for mind {name} built a container "
-                f"file that does not parse; nothing was written: {exc.__cause__}")
+                f"file that cannot be read; nothing was written: {exc.__cause__}")
         status = (403 if isinstance(exc, mind_mounts.WritableRefused)
-                  else 409 if isinstance(exc, mind_mounts.StaleFragment) else 400)
+                  else 409 if isinstance(exc, mind_mounts.StaleFragment)
+                  else 500 if isinstance(exc, mind_mounts.SaveResultUnreadable) else 400)
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     log_event(
         log, "mind.mounts.updated", **_actor_fields(user), mind_name=name,
@@ -4106,6 +4107,14 @@ async def api_mind_mounts_update(
     written = (
         "The folders were written to this Mind's compose file, but recreating "
         "its container did not go through, so nothing inside it has changed yet: "
+    )
+    # An error came back, so the recreate was asked for and may have started,
+    # stopped the old container or finished before it failed. Not known which.
+    errored = (
+        "The folders were written to this Mind's compose file and replacing its "
+        "container was asked for, but an error came back. The container may have "
+        "been stopped, replaced or left as it was, so look at the Mind before "
+        "saving again. The error: "
     )
     unconfirmed = (
         "The folders were written to this Mind's compose file and replacing its "
@@ -4121,14 +4130,18 @@ async def api_mind_mounts_update(
         )
     except HTTPException as exc:
         _log_recreate_failed(user, name, str(exc.detail))
-        # Known to have been refused or failed: the tools answered no (403, 408)
-        # or answered with an error status. Anything else, a wait that ran out
-        # or a connection that dropped, is not known either way.
-        answered = (exc.status_code in (403, 408)
-                    or isinstance(exc.__cause__, httpx.HTTPStatusError))
-        raise HTTPException(
-            status_code=502, detail=(written if answered else unconfirmed) + str(exc.detail)
-        ) from exc
+        # Only the tools' own no (a person's refusal, or nobody approving in
+        # time) is known to have left the container alone: they give it before
+        # running anything. An error status, from the tools or from anything in
+        # front of them, may come after the recreate began; a wait that ran out
+        # or a connection that dropped is not known either way.
+        if exc.status_code in (403, 408):
+            lead = written
+        elif isinstance(exc.__cause__, httpx.HTTPStatusError):
+            lead = errored
+        else:
+            lead = unconfirmed
+        raise HTTPException(status_code=502, detail=lead + str(exc.detail)) from exc
     if recreate.get("hitl_request_id"):
         await console_access.record_operation_from(recreate, user)
         return {
@@ -4145,7 +4158,7 @@ async def api_mind_mounts_update(
     if recreate.get("error") or recreate.get("status") == "error":
         reason = str(recreate.get("error") or recreate.get("stderr") or "no detail")
         _log_recreate_failed(user, name, reason)
-        raise HTTPException(status_code=502, detail=written + reason)
+        raise HTTPException(status_code=502, detail=errored + reason)
     return {"saved": True, "recreated": True, **state}
 
 
