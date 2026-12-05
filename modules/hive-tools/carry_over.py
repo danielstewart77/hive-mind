@@ -20,8 +20,8 @@ Safe to run twice: an account the person has already connected is left as it
 is and said so; nothing is overwritten.
 
 Exit 0: done (or every account already connected, said). Exit 2: refused,
-(also when none of the three files is found), with the reason; nothing
-was written. Exit 1: failed part-way; nothing was written (one transaction).
+with the reason, also when none of the three files is found; nothing was
+written. Exit 1: failed part-way; nothing was written (one transaction).
 """
 
 from __future__ import annotations

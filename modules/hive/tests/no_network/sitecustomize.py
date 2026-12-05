@@ -1,6 +1,6 @@
 """Loaded first by the tools process the real-tools tests start. Every
 connection to an address that is not this machine is refused, and so is every
-lookup of a name that is not this machine and every datagram sent to another
+lookup of a name that is not this machine and every datagram sent with sendto to another
 address, so nothing the tools do in a test can reach Google, LinkedIn or
 anything else outside. It covers Python only: a program that is not Python,
 started by the tools, is not held by it (the tools start none in these tests)."""

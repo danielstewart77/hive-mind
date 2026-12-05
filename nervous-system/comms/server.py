@@ -1511,7 +1511,8 @@ async def get_mind_announcements(request: Request, mind_id: str):
     """The approval notices waiting to be said on this mind's own bot.
 
     Asked by the mind's own bot with the mind's own key, and answered only for
-    that mind (the admin credential may ask for any). The gateway sends
+    that mind (no credential of the gateway's own stands for an administrator,
+    and a person's or a service's key is refused at the gate). The gateway sends
     nothing to Telegram and holds no bot's token: this hands the notice to the
     program that does, the bot, with the chat to say it in. The chat is the
     one the person who owns the mind opened on this mind's bot, read now; if
@@ -1577,7 +1578,9 @@ async def post_mind_announcement_result(
         return {"settled": int(changed["rows"]) == 1}
     try:
         chat_ref = (await broker_ops.announcement_chat(row["mind_id"]))["chat_ref"]
-    except Exception:  # noqa: BLE001 - the six-digit scrub still applies
+    except Exception as exc:  # noqa: BLE001 - the six-digit scrub still applies
+        log.warning("could not look up the chat to scrub from a failed notice "
+                    "(%s)", type(exc).__name__)
         chat_ref = None
     settled = await _settle_failed_announcement(
         request_id, str(row["name"]), body.detail or "", chat_ref)
