@@ -381,3 +381,25 @@ def test_a_mind_cannot_read_a_conversation_it_is_not_party_to(app_client, monkey
     assert app_client.get("/broker/conversations/c-private", headers=kid).status_code == 404
     service = {"Authorization": f"Bearer {service_key('a-service-key-for-tests')}"}
     assert app_client.get("/broker/conversations/c-private", headers=service).status_code == 200
+
+
+def test_a_mind_moved_to_another_owner_is_known_by_its_key_to_answer_to_the_new_owner(
+        app_client) -> None:
+    """Feature 834, requirement 2: the gateway lets a mind's key brief the
+    minds of the person the key answers to, so moving the mind has to move the
+    key with it, and only that mind's key."""
+    from comms import user_access
+    from comms_broker_pg import fetchval
+
+    key, bystander = "alpha-key-for-the-move", "bystander-key-for-the-move"  # secret-guard: allow
+    app_client.post("/broker/minds", headers=ADMIN, json=_registration(owner="sloan"))
+    asyncio.run(put_credential_row("alpha", "sloan", user_access.MIND, user_access.digest(key)))
+    asyncio.run(put_credential_row("beta", "sloan", user_access.MIND, user_access.digest(bystander)))
+
+    moved = app_client.put(f"/broker/minds/{MIND_A}/owner", headers=ADMIN, json={"owner": "aiden"})
+
+    assert moved.status_code == 200
+    owner_of = lambda holder: asyncio.run(fetchval(
+        "SELECT username FROM core.credentials WHERE holder = $1", holder))
+    assert owner_of("alpha") == "aiden"
+    assert owner_of("beta") == "sloan"

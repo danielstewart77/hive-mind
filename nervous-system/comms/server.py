@@ -236,7 +236,7 @@ def _caller(conn: Request | WebSocket) -> user_access.Caller:
     return found if isinstance(found, user_access.Caller) else user_access.Caller()
 
 
-async def _refuse_foreign_session(request: Request, session_id: str) -> None:
+async def _refuse_foreign_session(request: Request | WebSocket, session_id: str) -> None:
     """Refuse a session that runs on another mind.
 
     For the machinery routes that *do* name a session id. The gate's `OWNER`
@@ -250,6 +250,24 @@ async def _refuse_foreign_session(request: Request, session_id: str) -> None:
     mind_id = await _session_mind(session_id)
     if not user_access.mind_is_named_in(keys, mind_id):
         raise HTTPException(404, "Session not found")
+
+
+async def _refuse_foreign_session_unless_operator(request: Request, session_id: str) -> None:
+    """As `_refuse_foreign_session`, but an operator mind's key also reaches a
+    session of another mind of the same owner. For stopping a turn and for
+    suspending and resuming a conversation, which the operator does through the
+    gateway. The role is read on this request, so a mind that loses it is an
+    ordinary mind on its next one."""
+    try:
+        await _refuse_foreign_session(request, session_id)
+        return
+    except HTTPException:
+        caller = _caller(request)
+        mind_id = await _session_mind(session_id)
+        if (caller.role == user_access.MIND and mind_id
+                and await user_access.operator_may_change(caller.holder, str(mind_id))):
+            return
+        raise
 
 
 async def _caller_reaches_mind(caller: user_access.Caller, mind_id: object) -> bool:
@@ -1384,7 +1402,8 @@ async def delete_session(session_id: str):
 
 
 @app.post("/sessions/{session_id}/suspend")
-async def suspend_session(session_id: str):
+async def suspend_session(session_id: str, request: Request):
+    await _refuse_foreign_session_unless_operator(request, session_id)
     try:
         return await session_mgr.suspend_session(session_id)
     except ValueError as exc:
@@ -1394,7 +1413,8 @@ async def suspend_session(session_id: str):
 
 
 @app.post("/sessions/{session_id}/resume")
-async def resume_session(session_id: str, body: ActivateRequest):
+async def resume_session(session_id: str, body: ActivateRequest, request: Request):
+    await _refuse_foreign_session_unless_operator(request, session_id)
     # Resuming rebinds the client pair, so a bot's chat reaching a suspended
     # conversation is checked exactly as an activation is (story 2.1.15).
     bot = _bot_surface(body.surface, body.client_type)
@@ -1657,6 +1677,9 @@ async def list_watches(session_id: str, request: Request):
 @app.get("/sessions/{session_id}/events")
 async def stream_session_events(session_id: str, request: Request):
     """Read-only SSE stream for passive session observers."""
+    # A mind's key watches its own mind's conversations only: the stream
+    # carries tool calls and their results live (feature 834, requirement 2).
+    await _refuse_foreign_session(request, session_id)
     session = await session_mgr.get_session(session_id)
     if not session:
         return JSONResponse({"error": "Session not found"}, status_code=404)
@@ -1701,7 +1724,7 @@ async def get_session_history(session_id: str):
 # Session management endpoints
 # ---------------------------------------------------------------------------
 @app.post("/sessions/{session_id}/activate", dependencies=[refuse_renamed("owner_type", "owner_ref")])
-async def activate_session(session_id: str, body: ActivateRequest):
+async def activate_session(session_id: str, body: ActivateRequest, request: Request):
     """A conversation with nowhere to go says which kind of nowhere.
 
     404 for an id with no row. Left as the bare 500 a `ValueError` produces
@@ -1712,6 +1735,7 @@ async def activate_session(session_id: str, body: ActivateRequest):
     conversation and did not, which is a refusal about a machine, not a
     statement about this row.
     """
+    await _refuse_foreign_session(request, session_id)
     bot = _bot_surface(body.surface, body.client_type)
     if bot is not None and not await surface_claims.sender_reaches(
         bot, body.surface_id, await _session_mind(session_id),
@@ -1736,8 +1760,9 @@ async def activate_session(session_id: str, body: ActivateRequest):
 
 
 @app.post("/sessions/{session_id}/model")
-async def switch_model(session_id: str, body: ModelSwitchRequest):
+async def switch_model(session_id: str, body: ModelSwitchRequest, request: Request):
     """A model this mind may not run is a bad request, not a server fault."""
+    await _refuse_foreign_session(request, session_id)
     try:
         return await session_mgr.switch_model(session_id, body.model)
     except ValueError as exc:
@@ -1919,8 +1944,9 @@ async def record_subagent_event(body: SubagentEventRequest, request: Request):
 # Interrupt endpoint
 # ---------------------------------------------------------------------------
 @app.post("/sessions/{session_id}/interrupt")
-async def interrupt_session(session_id: str):
+async def interrupt_session(session_id: str, request: Request):
     """Send SIGINT to the running subprocess without killing the session."""
+    await _refuse_foreign_session_unless_operator(request, session_id)
     try:
         result = await session_mgr.interrupt_session(session_id)
         return result
@@ -1936,8 +1962,9 @@ async def interrupt_session(session_id: str):
 # Remote Control endpoints
 # ---------------------------------------------------------------------------
 @app.post("/sessions/{session_id}/remote-control", response_model=RemoteControlResponse)
-async def start_remote_control(session_id: str):
+async def start_remote_control(session_id: str, request: Request):
     """Spawn a Remote Control subprocess and return the session URL."""
+    await _refuse_foreign_session(request, session_id)
     try:
         result = await session_mgr.spawn_rc_process(session_id)
         return result
@@ -1950,8 +1977,9 @@ async def start_remote_control(session_id: str):
 
 
 @app.delete("/sessions/{session_id}/remote-control")
-async def stop_remote_control(session_id: str):
+async def stop_remote_control(session_id: str, request: Request):
     """Stop the Remote Control subprocess for a session."""
+    await _refuse_foreign_session(request, session_id)
     await session_mgr.kill_rc_process(session_id)
     return {"ok": True, "session_id": session_id}
 
@@ -1988,6 +2016,11 @@ async def ws_stream(ws: WebSocket, session_id: str):
     # reading at the tile as a bad service token.
     if not _caller(ws).recognised:
         await ws.close(code=4401)
+        return
+    try:
+        await _refuse_foreign_session(ws, session_id)
+    except HTTPException:
+        await ws.close(code=4404)
         return
     await ws.accept()
 
@@ -2092,6 +2125,14 @@ async def ws_attach(ws: WebSocket, session_id: str):
     # reading at the tile as a bad service token.
     if not _caller(ws).recognised:
         await ws.close(code=4401)
+        return
+    # A mind's key reaches the terminal of its own mind and no other, whoever
+    # owns the other: the briefing a mind may give a sibling is a message, not
+    # a keyboard in its terminal (feature 834, requirement 2).
+    try:
+        await _refuse_foreign_session(ws, session_id)
+    except HTTPException:
+        await ws.close(code=user_access.WS_DENY_CODE)
         return
 
     session = await session_mgr.get_session(session_id)
@@ -2404,8 +2445,11 @@ async def _handle_command(
         # A surface reference bound to a conversation on someone else's mind
         # is refused in the same words an absent one gets, so the command
         # cannot be used to find out which references are live.
-        if active and not await user_access.owns_mind(
-            caller, active.get("mind_id")
+        # Same person is not enough: a mind's key acts on its own mind's
+        # conversations only, so a sibling's bound reference is refused too.
+        if active and not (
+            await user_access.owns_mind(caller, active.get("mind_id"))
+            and await _names_own_mind(caller, active.get("mind_id"))
         ):
             return {"error": "Session not found"}
 
@@ -2510,6 +2554,10 @@ async def _handle_command(
         if not await surface_claims.sender_reaches(
             body.surface, body.surface_id, await _session_mind(target)
         ):
+            return {"error": "Session not found"}
+        # Moving a conversation onto this caller is acting on it, as the
+        # activate route is: a mind's key does so for its own mind only.
+        if not await _names_own_mind(caller, await _session_mind(target)):
             return {"error": "Session not found"}
         return await session_mgr.activate_session(
             target, body.surface, body.client_ref,
@@ -2629,7 +2677,11 @@ async def broker_get_minds(request: Request):
     (feature 834, story 905)."""
     minds = await broker.get_registered_minds()
     caller = _caller(request)
-    if caller.role == user_access.USER_KEY and not caller.sees_everything():
+    if (caller.role in (user_access.USER_KEY, user_access.MIND)
+            and not caller.sees_everything()):
+        # A mind's key lists its owner's minds, as a person's key does, and
+        # not every owner's (the 22 November decision lets a mind reach its
+        # owner's other minds, not another person's).
         mine = await user_access.visible_minds(caller)
         primary = bool(caller.username) and caller.username == user_access.primary_user()
         known = await user_access.all_mind_keys()
@@ -2809,7 +2861,17 @@ async def broker_register_mind(request: Request, body: RegisterMindRequest):
         # with. A build that predates the one key still sends the value it
         # keeps in its old file, and that stays its own affair until it moves
         # (items 841 and 842); a mind on its one key sends nothing.
-        if not body.session_token:
+        # The mind itself is named by its id or its name, either of which a
+        # rename changes; the registry row for the holder says which it is.
+        own_keys = await user_access.holder_keys(caller) or set()
+        if not (caller.holder in {str(body.mind_id or "").strip().lower(),
+                                  user_access.normalize_username(body.name)}
+                or user_access.mind_is_named_in(own_keys, body.mind_id)):
+            # An operator moving a sibling's address. What the gateway shows
+            # that mind is made from the mind's own key, so a value chosen by
+            # the operator is ignored: the stored one stays.
+            body.session_token = None
+        elif not body.session_token:
             body.session_token = user_access.gateway_credential(
                 user_access.bearer_of(request.scope))
     try:
@@ -3426,15 +3488,24 @@ async def _sms_inbound_enabled() -> bool:
     return value == "true"
 
 
+def _refuse_mind_key(request: Request) -> None:
+    """The inbound-text switch is the hive's, not a mind's: no mind's key, of
+    any owner, reads or turns it. People, the console and the machinery keep it."""
+    if _caller(request).role == user_access.MIND:
+        raise HTTPException(404, "Not found")
+
+
 @app.get("/sms/inbound/enabled")
-async def get_sms_inbound_enabled():
+async def get_sms_inbound_enabled(request: Request):
     """Report whether inbound SMS processing is active."""
+    _refuse_mind_key(request)
     return {"enabled": await _sms_inbound_enabled()}
 
 
 @app.put("/sms/inbound/enabled")
-async def set_sms_inbound_enabled(body: dict):
+async def set_sms_inbound_enabled(body: dict, request: Request):
     """Toggle inbound SMS processing on or off."""
+    _refuse_mind_key(request)
     if "enabled" not in body or not isinstance(body["enabled"], bool):
         raise HTTPException(400, "body must be {\"enabled\": bool}")
     await broker.set_setting(

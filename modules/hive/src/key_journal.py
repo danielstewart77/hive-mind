@@ -9,8 +9,10 @@ services back in step with the mind's stored key (see
 `holder_credentials.recover_replacements`). The same record is what the
 cut-off and the move of existing minds reuse.
 
-Holds no key and no digest of one: only which mind, which services were
-switched, and how it ended.
+Holds no key. It does hold, for a replacement that has not finished, a
+SHA-256 digest of the retired key (`old_fingerprint`), so a restart can find
+and scrub that key's saved copies; the record is removed when it ends. Beyond
+that: only which mind, which services were switched, and how it ended.
 """
 from __future__ import annotations
 

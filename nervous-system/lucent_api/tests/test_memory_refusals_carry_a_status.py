@@ -29,7 +29,6 @@ async def _raising(exc: BaseException):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exc,expected", [
-    (hive_data.Unreachable("nothing is listening on 5432"), 503),
     (hive_data.NoConnectionAvailable("every connection was busy"), 503),
     (hive_data.TimedOut("the statement did not finish"), 504),
     (hive_data.TransactionAborted("the unit of work is already aborted"), 503),
@@ -52,3 +51,4 @@ async def test_an_answer_that_was_not_refused_passes_straight_through():
         return {"memories": [], "count": 0}
 
     assert await _answered(_fine()) == {"memories": [], "count": 0}
+

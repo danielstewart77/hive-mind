@@ -758,7 +758,9 @@ async def mint(
         "holder": holder,
         "username": username,
         "role": role,
-        "preview": credentials_data._redact(new_value),
+        # A mind's key is shown nowhere, not even its last characters; the
+        # other holders keep the short tail the settings page shows.
+        "preview": None if role == "mind" else credentials_data._redact(new_value),
         "file": location.file,
         "path": str(location.path),
         "env_key": location.env_key,

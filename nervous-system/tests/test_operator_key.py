@@ -210,3 +210,22 @@ def test_an_unreadable_roles_table_makes_an_operator_an_ordinary_mind(world, mon
     refused = _register(world.client, KEYS["ops"], A, "alpha", OLD)
     assert refused.status_code == 403
     assert _address(world.client, "alpha") == NEW
+
+
+def test_an_operator_cannot_choose_the_session_value_the_gateway_shows_a_sibling(world) -> None:
+    """The gateway shows a mind a value made from the mind's own key; an
+    operator moving a sibling's address may not set that value."""
+    from comms_broker_pg import fetchval
+
+    world.make_operator()
+    stored = lambda: asyncio.run(fetchval(
+        "SELECT session_token FROM core.minds WHERE mind_id = $1", B))
+    before = stored()
+    response = world.client.post(
+        "/broker/minds", headers={"Authorization": f"Bearer {KEYS['ops']}"},
+        json={"mind_id": B, "name": "beta", "gateway_url": "http://beta.moved:8420",
+              "model": "sonnet", "harness": "claude_cli",
+              "session_token": "chosen-by-the-operator"})  # secret-guard: allow
+    assert response.status_code == 200
+    assert stored() == before
+    assert stored() != "chosen-by-the-operator"  # secret-guard: allow

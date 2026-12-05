@@ -34,7 +34,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth_api import require_api_token_or_administrator as require_api_token
@@ -299,7 +299,10 @@ async def training_in_flight() -> dict[str, Any]:
 
 
 @router.get("/logs", dependencies=[Depends(require_api_token)])
-async def training_logs(name: str, tail: int = training_gpu.LOG_TAIL_LINES) -> dict[str, Any]:
+async def training_logs(
+    name: str = Query(..., pattern=r"^[A-Za-z0-9._-]{1,64}$"),
+    tail: int = training_gpu.LOG_TAIL_LINES,
+) -> dict[str, Any]:
     """Recent trainer output, for watching a run without holding it.
 
     Polled by the console. Deliberately not a stream: a run outlives every

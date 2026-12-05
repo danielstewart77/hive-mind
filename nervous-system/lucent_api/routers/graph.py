@@ -84,10 +84,23 @@ _STORE_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 def _store_http(exc: hive_data.HiveDataError) -> HTTPException:
     """One database refusal as the HTTP refusal that names it."""
+    # The text of a refusal about the data itself (a conflict, a value the
+    # column will not take) is the caller's to read. The text of a fault in the
+    # store (its host, role, schema) is not: the full text goes to the log.
     for kind, status in _STORE_STATUS:
         if isinstance(exc, kind):
-            return HTTPException(status, f"{type(exc).__name__}: {exc}")
-    return HTTPException(503, f"{type(exc).__name__}: {exc}")
+            if status in (400, 409):
+                return HTTPException(status, f"{type(exc).__name__}: {exc}")
+            return _store_fault(exc, status)
+    return _store_fault(exc, 503)
+
+
+def _store_fault(exc: hive_data.HiveDataError, status: int) -> HTTPException:
+    log.error("graph store fault (%s): %s", type(exc).__name__, exc)
+    return HTTPException(
+        status,
+        f"The graph store could not do that ({type(exc).__name__}). "
+        "The detail is in the memory store's log.")
 
 
 # ---- Request schemas ----

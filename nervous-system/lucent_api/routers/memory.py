@@ -72,6 +72,25 @@ _REFUSALS: tuple[tuple[type[BaseException], int], ...] = (
 )
 
 
+#: Refusals about the store's own machinery. Their text names the database's
+#: host, port, role or schema, which no caller of this route is owed: a mind
+#: holding any key would read it. The full text goes to this service's log.
+_INFRASTRUCTURE = (
+    hive_data.Unreachable, hive_data.CredentialRefused, hive_data.DatabaseMissing,
+    hive_data.NotConfigured, hive_data.SchemaMismatch,
+)
+
+
+def _infrastructure_refusal(exc: hive_data.HiveDataError, code: int) -> HTTPException:
+    """The refusal a caller is shown for a fault in the store itself: a plain
+    sentence naming the kind, with the detail kept in the log."""
+    log.error("memory store fault (%s): %s", type(exc).__name__, exc)
+    return HTTPException(
+        code,
+        f"The memory store could not do that ({type(exc).__name__}). "
+        "The detail is in the memory store's log.")
+
+
 async def _answered(work: Any) -> Any:
     """Await one memory operation, or refuse with the reason it refused.
 
@@ -85,8 +104,10 @@ async def _answered(work: Any) -> Any:
     except hive_data.HiveDataError as exc:
         for kind, code in _REFUSALS:
             if isinstance(exc, kind):
+                if isinstance(exc, _INFRASTRUCTURE):
+                    raise _infrastructure_refusal(exc, code) from exc
                 raise HTTPException(code, str(exc)) from exc
-        raise HTTPException(500, str(exc)) from exc
+        raise _infrastructure_refusal(exc, 500) from exc
 
 
 # ---- Request schemas ----
