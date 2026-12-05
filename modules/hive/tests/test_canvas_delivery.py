@@ -8,9 +8,11 @@ that person's canvas; the next thing each open canvas receives must be the
 marker. A drawing that reached the wrong canvas would arrive before it.
 """
 
+import json
 import os
 import sys
 
+import anyio
 from starlette.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -42,6 +44,40 @@ def _draw(client, key, content):
     assert response.status_code == 200, response.text
 
 
+_BOUND_SECONDS = 3
+
+
+def _next(canvas, whose):
+    """The next message on an open canvas. A canvas that gets nothing fails the
+    test, by name, within the bound; it never waits forever."""
+
+    async def read():
+        with anyio.move_on_after(_BOUND_SECONDS):
+            return await canvas._send_rx.receive()
+        return None
+
+    message = canvas.portal.call(read)
+    assert message is not None, (
+        f"{whose} canvas received nothing within {_BOUND_SECONDS} seconds"
+    )
+    canvas._raise_on_close(message)
+    return json.loads(message["text"])
+
+
+def _nothing_waiting(canvas, whose):
+    """Nothing is queued on the canvas. Each push finishes its sends before it
+    returns, so by now anything sent here is already queued: no waiting."""
+
+    async def look():
+        try:
+            return canvas._send_rx.receive_nowait()
+        except anyio.WouldBlock:
+            return None
+
+    left = canvas.portal.call(look)
+    assert left is None, f"{whose} canvas also received after the last marker: {left}"
+
+
 def test_a_drawing_sent_to_one_persons_canvas_reaches_that_persons_open_canvas_and_nobody_elses(
     tmp_path, monkeypatch
 ):
@@ -57,19 +93,22 @@ def test_a_drawing_sent_to_one_persons_canvas_reaches_that_persons_open_canvas_a
 
     with _on_the_wire(daniel, "/ws/canvas") as daniels_canvas, \
             _on_the_wire(sloan, "/ws/canvas") as sloans_canvas:
-        assert daniels_canvas.receive_json()["type"] == "state"
-        assert sloans_canvas.receive_json()["type"] == "state"
+        assert _next(daniels_canvas, "Daniel's")["type"] == "state"
+        assert _next(sloans_canvas, "Sloan's")["type"] == "state"
 
         _draw(pusher, "daniels-draw-key", "for daniel")
         _draw(pusher, "daniels-draw-key", "daniels marker")
         _draw(pusher, "sloans-draw-key", "sloans marker")
         _draw(pusher, "daniels-draw-key", "daniels last")
 
-        assert daniels_canvas.receive_json()["content"] == "for daniel"
-        assert daniels_canvas.receive_json()["content"] == "daniels marker"
+        assert _next(daniels_canvas, "Daniel's")["content"] == "for daniel"
+        assert _next(daniels_canvas, "Daniel's")["content"] == "daniels marker"
         # Sloan's marker was pushed after this one and before the next: had it
         # come here it would be read in between.
-        assert daniels_canvas.receive_json()["content"] == "daniels last"
+        assert _next(daniels_canvas, "Daniel's")["content"] == "daniels last"
         # Sloan's open canvas: the first thing it gets is Sloan's own marker,
         # so Daniel's drawing never came to it.
-        assert sloans_canvas.receive_json()["content"] == "sloans marker"
+        assert _next(sloans_canvas, "Sloan's")["content"] == "sloans marker"
+        # Nothing more came to either canvas after the last marker.
+        _nothing_waiting(daniels_canvas, "Daniel's")
+        _nothing_waiting(sloans_canvas, "Sloan's")
