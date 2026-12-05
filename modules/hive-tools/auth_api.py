@@ -333,6 +333,11 @@ async def with_fresh_sign_in(account: Account) -> Account:
             "renewed just now (the hive's database or the account did not "
             "answer in time). Nothing was used. Try again in a moment, and "
             f"tell {account.owner} if it keeps failing.")) from exc
+    if row is not None and row["broken_at"] is not None:
+        # Stopped by another of this person's minds while this call waited.
+        raise HTTPException(403, CONNECTION_STOPPED.format(
+            owner=account.owner, name=_NAME[service],
+            reason=str(row["broken_reason"] or "it was refused")))
     if row is None or int(row["id"]) != account.connection_id:
         raise HTTPException(403, ACCOUNT_CHANGED.format(
             owner=account.owner, name=_NAME[service], holder=account.mind))

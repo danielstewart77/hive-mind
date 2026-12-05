@@ -97,7 +97,10 @@ def linkedin_is_fresh(row: dict[str, Any], now: float | None = None) -> bool:
     except Exception:  # noqa: BLE001
         return False
     moment = time.time() if now is None else now
-    return float(info.get("expires_at", 0)) > moment + LINKEDIN_RENEW_BEFORE_SECONDS
+    try:
+        return float(info.get("expires_at") or 0) > moment + LINKEDIN_RENEW_BEFORE_SECONDS
+    except (TypeError, ValueError):
+        return False
 
 
 async def renew_linkedin(row: dict[str, Any]) -> str:

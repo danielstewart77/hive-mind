@@ -239,6 +239,11 @@ def summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 entry["words"] = (
                     f"Stopped working: {broken['broken_reason']}. Your minds "
                     f"are told so. Connect {NAME[key]} again to fix it.")
+            elif len(mine) < len(ACCOUNTS[key]):
+                entry["state"] = "stopped"
+                entry["words"] = (
+                    f"Only part of {NAME[key]} is connected, so some of your "
+                    f"minds' calls are refused. Connect {NAME[key]} again.")
             else:
                 entry["state"] = "connected"
                 entry["words"] = f"Connected. Your minds use this account for {WHAT[key]}."
