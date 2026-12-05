@@ -33,8 +33,54 @@ _NAME_THE_OWNER = (
     "--board-owner NAME` yourself and then run the installer again.")
 
 
+def _sentence(problems: list[str]) -> str:
+    """The problems as sentences, each ending in a full stop."""
+    return " ".join(p if p.rstrip().endswith((".", "!", "?")) else p.rstrip() + "."
+                    for p in problems)
+
+
 def _hint(problems: list[str]) -> str:
     return _NAME_THE_OWNER if any("--board-owner" in p for p in problems) else ""
+
+
+def _noticed(report: dict) -> str:
+    """What the run said besides its refusal, as a sentence to append."""
+    said = report.get("notices") or []
+    return (" Also: " + _sentence(said)) if said else ""
+
+
+def shipped_version(steps_dir) -> int:
+    """The highest step the checkout being installed ships, or 0."""
+    import re
+    from pathlib import Path
+    folder = Path(steps_dir)
+    found = [int(m[1]) for p in folder.iterdir() if (m := re.match(r"(\d+)_", p.name))] \
+        if folder.is_dir() else []
+    return max(found, default=0)
+
+
+def known_version(report: dict) -> int:
+    """The highest step the image that answered knows, from its report."""
+    seen = [*(report.get("recorded") or []), *(report.get("adopt") or []),
+            *(p.get("version", 0) for p in report.get("pending") or [])]
+    if "version" in report:
+        seen.append(report["version"] or 0)
+    return max(seen, default=0)
+
+
+def require_current_image(report: dict, shipped: int) -> None:
+    """Refuse an image that predates the checkout's own steps.
+
+    The comms image is built from the checkout in the step before, so this
+    fails only when that build was skipped or served a stale layer. Without
+    this the run would finish at an older schema and tell nobody."""
+    known = known_version(report)
+    if shipped and known < shipped:
+        raise StepFailed(
+            f"the hive-comms image only knows database steps up to {known}, but this "
+            f"checkout ships step {shipped}, so the newer steps would be left out and "
+            "nothing else would say so. Rebuild it with `docker compose build --no-cache "
+            "comms` from the install's compose file, then run the installer again.")
 
 MODULE = "hive_data.migrate"
 REFUSED_EXIT = 2
@@ -85,8 +131,8 @@ def check(sh: Shell, dsn: str, timeout: float = 120) -> dict:
         return report
     if code == REFUSED_EXIT:
         problems = report.get("problems") or ["refused"]
-        raise StepFailed("the database cannot take the hive's schema: " + "; ".join(problems)
-                         + _hint(problems))
+        raise StepFailed("the database cannot take the hive's schema: " + _sentence(problems)
+                         + _noticed(report) + _hint(problems))
     raise StepFailed("the schema check could not run: " + " | ".join(stderr.strip().splitlines()[-4:]))
 
 
@@ -97,7 +143,7 @@ def apply(sh: Shell, dsn: str, timeout: float = 900) -> dict:
     if code == REFUSED_EXIT:
         problems = report.get("problems") or ["refused"]
         raise StepFailed("the schema was refused, nothing written: "
-                         + "; ".join(problems) + _hint(problems))
+                         + _sentence(problems) + _noticed(report) + _hint(problems))
     if code == FAILED_EXIT and report.get("failed"):
         f = report["failed"]
         raise StepFailed(f"schema step {f.get('version')} {f.get('name')} failed: {f.get('error')}")

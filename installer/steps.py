@@ -375,9 +375,17 @@ def start_database(ctx: Ctx):
 # ---- 8. schema check --------------------------------------------------------
 def schema_check(ctx: Ctx):
     report = migrate.check(ctx.sh, ctx.env()["HIVE_DATABASE_URL"])
+    migrate.require_current_image(report, _shipped_step(ctx))
     ctx.output("facts", _facts(ctx))
     pending = report.get("pending") or []
-    return f"{len(pending)} schema step(s) to apply" if pending else "schema current"
+    said = " ".join(report.get("notices") or [])
+    return ((f"{len(pending)} schema step(s) to apply" if pending else "schema current")
+            + (f". Read this before the schema is applied: {said}" if said else ""))
+
+
+def _shipped_step(ctx: Ctx) -> int:
+    return migrate.shipped_version(
+        ctx.home.repo("hive-data") / "hive_data" / "schema" / "steps")
 
 
 # ---- 9. refusals ------------------------------------------------------------
@@ -398,6 +406,7 @@ def refuse_collisions(ctx: Ctx):
 # ---- 10. schema apply -------------------------------------------------------
 def schema_apply(ctx: Ctx):
     report = migrate.apply(ctx.sh, ctx.env()["HIVE_DATABASE_URL"])
+    migrate.require_current_image(report, _shipped_step(ctx))
     said = " ".join(report.get("notices") or [])
     return f"schema at {report.get('version')}" + (f". {said}" if said else "")
 

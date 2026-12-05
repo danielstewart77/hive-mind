@@ -598,16 +598,29 @@ async def _rehearse(connection, step: Step, board_owner: str | None
         return [], [f"step {step.version} ({step.name}) would refuse: "
                     f"{getattr(error, 'message', None) or error}"]
     except asyncpg.PostgresError as error:
-        # The database said no before the step could answer (a lock it could
-        # not get, a role that may not alter the table). That is not a refusal
-        # about whose board it is, and it is not a prediction either way.
-        return [(f"step {step.version} ({step.name}) could not be rehearsed, "
-                 "so whose board the rows become is not shown: "
-                 f"{getattr(error, 'message', None) or error}. This is not a "
-                 "refusal about the owner; the step itself may still run.")], []
+        # The database said no before the step could answer. The check cannot
+        # do the one thing it is run for, so it says not ok.
+        return [], [_could_not_rehearse(step, error)]
     finally:
         connection.remove_log_listener(listen)
     return notices, []
+
+
+def _could_not_rehearse(step: Step, error: Exception) -> str:
+    """A problem saying what could not be rehearsed, why, and what to do."""
+    what = f"step {step.version} ({step.name}) could not be rehearsed"
+    why = getattr(error, "message", None) or str(error)
+    if isinstance(error, asyncpg.LockNotAvailableError):
+        return (f"{what}: the table is locked by another session ({why}). "
+                "Nothing was checked, including the owner name. Wait until "
+                "the console and the gateway are quiet, then run check again.")
+    if isinstance(error, asyncpg.InsufficientPrivilegeError):
+        return (f"{what}: this database account may not alter the table "
+                f"({why}). Nothing was checked, including the owner name, "
+                "and apply would be refused. Run check with the account "
+                "that owns the hive's tables.")
+    return (f"{what}: {why}. Nothing was checked, including the owner name. "
+            "Fix that and run check again.")
 
 
 def _report(plan: dict[str, Any]) -> dict[str, Any]:
@@ -683,7 +696,8 @@ async def check(dsn: str, *, chosen: list[Step] | None = None,
     `{"ok", "problems": [str], "recorded": [int], "adopt": [int],
     "pending": [{"version", "name"}], "notices": [str]}`. `notices` says
     whose board the board's existing rows would become, when that step is
-    pending; it is a refusal in `problems` when the step could not say.
+    pending; it is a refusal in `problems` when the step could not say, and
+    also when the rehearsal could not run at all (not ok, exit 2).
     """
     if board_owner is None:
         board_owner = os.environ.get(BOARD_OWNER_VAR) or None
@@ -728,7 +742,7 @@ async def apply(dsn: str, *, chosen: list[Step] | None = None,
                 said = await _ownerless_rows(connection, plan["run"])
             except asyncpg.PostgresError:
                 said = []  # the refusal already says what is wrong
-            raise MigrationRefused([*plan["problems"], *said])
+            raise MigrationRefused(plan["problems"], said)
         notices.clear()  # the rehearsal's own; the real run says it again
         await connection.execute(
             "SELECT set_config($1, $2, false)",
@@ -803,7 +817,9 @@ def main(argv: list[str] | None = None) -> int:
         emit(out, out["notices"])
         return 0
     except MigrationRefused as refused:
-        emit({"ok": False, "problems": refused.problems}, refused.problems)
+        emit({"ok": False, "problems": refused.problems,
+              "notices": refused.notices},
+             [*refused.problems, *refused.notices])
         return 2
     except MigrationFailed as failed:
         emit({"ok": False, "failed": {"version": failed.version,
