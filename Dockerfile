@@ -2,7 +2,12 @@
 FROM ubuntu:24.04 AS app-tree
 WORKDIR /tree
 COPY . .
-RUN rm -rf /tree/modules/hive-tools
+RUN rm -rf /tree/modules/hive-tools \
+    && if [ -e /tree/modules/hive-tools ] \
+       || [ -n "$(find /tree -type f \( -name auth_api.py -o -name mint_health_token.py -o -name docker_ops.py \) -print -quit)" ]; then \
+         echo "BUILD STOPPED: the Hive Tools source is still in the build tree after it was removed, at modules/hive-tools or somewhere it has moved to. Fix the removal step in this Dockerfile; no mind image may carry that source." >&2; \
+         exit 1; \
+       fi
 
 FROM ubuntu:24.04 AS mind
 
