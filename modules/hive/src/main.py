@@ -3735,9 +3735,27 @@ async def ws_canvas(websocket: WebSocket):
     await websocket.accept()
     own = auth.normalize_username(str((user or {}).get("username") or ""))
     wanted = auth.normalize_username(websocket.query_params.get("person", ""))
-    if user is None or (wanted and wanted != own and (
-            not user.get("is_admin") or not await _person_exists(wanted))):
-        await websocket.send_json({"type": "error", "detail": "No such canvas."})
+    refusal = ""
+    if user is None:
+        refusal = "No such canvas."
+    elif wanted and wanted != own:
+        if not user.get("is_admin"):
+            refusal = "No such canvas."
+        else:
+            try:
+                if not await _person_exists(wanted):
+                    refusal = "No such canvas."
+            except Exception as exc:  # noqa: BLE001 - said to the person, never a silent drop
+                log_event(log, "canvas.unavailable", level=logging.ERROR,
+                          component="hive-control-plane", error=str(exc))
+                await websocket.send_json({
+                    "type": "error",
+                    "detail": "The canvas could not be opened: the hive could "
+                              f"not look up that person ({getattr(exc, 'detail', exc)})."})
+                await websocket.close(code=1011)
+                return
+    if refusal:
+        await websocket.send_json({"type": "error", "detail": refusal})
         await websocket.close(code=route_access.CLOSE_REFUSED)
         return
     owner = wanted or own
@@ -3758,7 +3776,7 @@ async def ws_canvas(websocket: WebSocket):
             data = await websocket.receive_json()
             if not can_draw:
                 await websocket.send_json({
-                    "type": "error",
+                    "type": "not_drawn",
                     "detail": "This is another person's canvas, open to look "
                               "at and not to draw on. Nothing was drawn."})
                 continue
@@ -3771,9 +3789,9 @@ async def ws_canvas(websocket: WebSocket):
                 continue
             if handled:
                 await _broadcast_canvas(owner, data, exclude=websocket)
-    except WebSocketDisconnect:
-        _forget_canvas_watcher(owner, websocket)
-    except Exception:
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
         _forget_canvas_watcher(owner, websocket)
 
 
