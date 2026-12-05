@@ -435,6 +435,10 @@ def _tmpfs(service: dict) -> list[str]:
                 out.append(os.path.normpath(str(t["target"])))
         else:
             out.append(os.path.normpath(str(t).split(":")[0]))
+    # The long form of a volume entry that names its type: an empty mount too.
+    for entry in service.get("volumes") or []:
+        if isinstance(entry, dict) and entry.get("type") == "tmpfs" and entry.get("target"):
+            out.append(os.path.normpath(str(entry["target"])))
     return out
 
 
@@ -798,6 +802,27 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     continue
                 for why in secrets.tools_reasons(where, target, masks):
                     add(findings, "mount", text, f"reaches {why}")
+            # The image's own copy of the tools' source (story 891). The check reads
+            # no image, so it cannot know what one holds: a mind with nothing laid
+            # over the place the copy would sit is named, as holding it when its
+            # build is from a git address, as not known otherwise.
+            if not _image_copy_hidden(service):
+                try:
+                    git_context = _git_build_context(service, env)
+                    unknown = None
+                except Unresolved as exc:
+                    git_context, unknown = None, f"its image is built from a context this check cannot work out ({exc})"
+                if git_context:
+                    add(findings, "image", git_context,
+                        f"is built from {git_context}, so its image holds a copy of the Hive Tools "
+                        f"source at {IMAGE_TOOLS_PATH} and nothing hides it: lay an empty mount "
+                        f"there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
+                else:
+                    add(findings, "image", "build" if service.get("build") else "image",
+                        f"{unknown or _how_built(service)}; this check cannot tell whether that image "
+                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}, an image built "
+                        f"before the build dropped it still does, and nothing hides it: lay an empty "
+                        f"mount there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
             # The administrator credential is no mind's, the operator role or not.
             for var, text, has_value in _environment(service):
                 if var in ADMIN_ENV and has_value:
@@ -912,6 +937,41 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
             **({"not_running": sorted(set(not_running))} if live is not None else {})}
 
 
+#: Where the Hive Tools source sits inside every mind's image when the image
+#: carries a copy of the published tree (the Dockerfile's WORKDIR is
+#: /usr/src/app and the tree is copied there).
+IMAGE_TOOLS_PATH = "/usr/src/app/modules/hive-tools"
+
+_GIT_CONTEXT = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|git@|github\.com/)", re.I)
+
+
+def _git_build_context(service: dict, env: dict[str, str]) -> str | None:
+    """The git address a mind's image is built from, or None when it is built
+    from a folder or not built here. Docker skips the ignore file that leaves
+    `modules/` out for a build from a git address, so the whole tree, the tools'
+    source included, is copied into the image. Raises Unresolved when the
+    context names a variable that has no value."""
+    build = service.get("build")
+    context = build.get("context") if isinstance(build, dict) else build
+    if not isinstance(context, str) or not context.strip():
+        return None
+    context = expand(context.strip(), env)
+    return context if _GIT_CONTEXT.match(context) else None
+
+
+def _how_built(service: dict) -> str:
+    if service.get("build"):
+        return "its image is built from a folder on this host"
+    return "its container file names a ready-made image and no build"
+
+
+def _image_copy_hidden(service: dict) -> bool:
+    """Whether something laid over the image's copy of the tools' source hides it:
+    a tmpfs or a file on it or above it, or any mount at a folder above it."""
+    places = _tmpfs(service) + [os.path.normpath(t) for _s, t, _x in _volumes(service) if t]
+    return any(_within(IMAGE_TOOLS_PATH, place) for place in places)
+
+
 MASK = "size=1k,mode=0"
 
 
@@ -939,6 +999,10 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
         for key, service, _ in _mind_services(path, known):
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
                                        if os.path.normpath(s_) == "/dev/null" and t]
+            # No image can be read here, so every mind with nothing over the image's
+            # copy of the tools' source gets the empty mount, however it is built.
+            if not _image_copy_hidden(service):
+                added.setdefault(key, []).append(f"{IMAGE_TOOLS_PATH}:{MASK}")
             for source, target, text in _volumes(service):
                 try:
                     where = _norm(expand(source, env), path.parent, maps)
