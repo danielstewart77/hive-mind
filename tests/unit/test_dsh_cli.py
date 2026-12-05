@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import os
 import sys
 from pathlib import Path
@@ -1523,6 +1524,289 @@ class TestTurnTimeoutResolution:
             dsh_cli.turn_timeout({"turn_timeout_seconds": "soon"})
             == dsh_cli.DEFAULT_TURN_TIMEOUT_SECONDS
         )
+
+
+class _Clock:
+    """A clock a test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _limit(monkeypatch, seconds: float) -> None:
+    monkeypatch.setattr(
+        dsh_cli, "live_runtime", lambda: {**dsh_cli.RUNTIME, "turn_timeout_seconds": seconds}
+    )
+
+
+#: A resident process that says when a command ends, as the runner does now.
+_READY_REPORTING = json.dumps({"ready": {"sessionId": "conv-1", "mode": "create",
+                                         "model": "qwen35-131k",
+                                         "reports": ["tool_done"]}}) + "\n"
+
+
+def _reporting(lines: list[str], **kwargs: Any) -> _FakeProc:
+    """A process whose ready line says it reports a command ending."""
+    proc = _FakeProc(lines, ready=False, **kwargs)
+    proc.stdout.feed(_READY_REPORTING)
+    return proc
+
+
+def _call(call_id: str, caption: str, limit_ms: int | None = None) -> str:
+    call: dict = {"id": call_id, "name": "bash", "description": caption}
+    if limit_ms is not None:
+        call["limitMs"] = limit_ms
+    return json.dumps({"tool": call}) + "\n"
+
+
+def _ended(call_id: str) -> str:
+    return json.dumps({"tool_done": {"id": call_id}}) + "\n"
+
+
+async def test_a_turn_that_keeps_producing_output_runs_past_the_limit(dsh, monkeypatch) -> None:
+    """Daniel, 2026-12-05: "If nothing went wrong, we should not stop a good
+    run." Seven lines a tenth of a second apart outlast a quarter-second
+    limit three times over, and no gap between them reaches it."""
+    _session(dsh)
+    _limit(monkeypatch, 0.25)
+    lines = [json.dumps({"delta": {"kind": "text", "text": f"{n} "}}) + "\n" for n in range(6)]
+    lines.append(json.dumps({"sessionId": "conv-1", "text": "done", "outcome": "completed"}) + "\n")
+
+    async def spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        return _FakeProc(lines, line_delay=0.1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    started = time.monotonic()
+    events = await _drain(dsh)
+    assert time.monotonic() - started > 0.25
+    assert _result(events)["stop_reason"] == "completed"
+
+
+async def test_a_turn_that_keeps_finishing_commands_runs_past_the_limit(dsh, monkeypatch) -> None:
+    """A mind that works without a word of prose: commands starting and
+    ending are its only signs of life, and they are enough."""
+    _session(dsh)
+    _limit(monkeypatch, 0.25)
+    lines = [_call("a", "first"), _ended("a"), _call("b", "second"), _ended("b"),
+             _call("c", "third"), _ended("c"),
+             json.dumps({"sessionId": "conv-1", "text": "done", "outcome": "completed"}) + "\n"]
+
+    async def spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        return _reporting(lines, line_delay=0.1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    started = time.monotonic()
+    events = await _drain(dsh)
+    assert time.monotonic() - started > 0.25
+    assert _result(events)["stop_reason"] == "completed"
+
+
+class TestATurnIsStoppedForSilence:
+    """The limit is measured against how long nothing has happened."""
+
+    def test_silence_for_the_limit_is_a_stall_and_a_second_less_is_not(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        clock.now += 15 * 60 - 1
+        assert not progress.stalled()
+        clock.now += 1
+        assert progress.stalled()
+
+    def test_a_command_inside_its_own_limit_holds_the_clock(self) -> None:
+        """A ten-minute test run under a five-minute limit is a command still
+        running, not five minutes of nothing."""
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(5 * 60, reports_done=True, clock=clock)
+        progress.call({"id": "a", "name": "bash", "limitMs": 10 * 60 * 1000})
+        clock.now += 10 * 60 + 5 * 60 - 1
+        assert not progress.stalled()
+        clock.now += 1
+        assert progress.stalled()
+
+    def test_a_command_ending_starts_the_silence_again(self) -> None:
+        """A command with no limit of its own runs nearly the whole limit and
+        ends, and the model then thinks for nearly the whole limit. Neither
+        silence reached it; only counted from the command's start do they."""
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        progress.call({"id": "a", "name": "agent"})
+        clock.now += 15 * 60 - 1
+        progress.done("a")
+        clock.now += 15 * 60 - 1
+        assert not progress.stalled()
+
+    def test_a_command_starting_starts_the_silence_again(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=False, clock=clock)
+        clock.now += 15 * 60 - 1
+        progress.call({"id": "a", "name": "bash"})
+        clock.now += 15 * 60 - 1
+        assert not progress.stalled()
+
+    def test_a_runner_that_never_reports_an_ending_is_not_waited_on_for_one(self) -> None:
+        """An older runner announces a call and nothing after. Holding the
+        clock for its command would hold it for good."""
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(5 * 60, reports_done=False, clock=clock)
+        progress.call({"id": "a", "name": "bash", "limitMs": 10 * 60 * 1000})
+        clock.now += 5 * 60
+        assert progress.stalled()
+
+
+class TestTheStopSaysWhatItWaitedOn:
+    def test_a_silent_model_is_named_with_how_long_it_was_silent(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        progress.call({"id": "a", "name": "bash", "description": "List the folder"})
+        progress.done("a")
+        clock.now += 15 * 60
+        said = progress.describe()
+        assert ("the model produced no output for 15 minutes after its last command"
+                " finished") in said
+
+    def test_a_turn_that_never_wrote_a_line_does_not_blame_the_model(self) -> None:
+        """Nothing was heard at all, so nothing is known about what was slow."""
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        clock.now += 15 * 60
+        said = progress.describe()
+        assert "nothing came from the harness for 15 minutes" in said
+        assert "model" not in said
+
+    def test_a_command_that_never_returned_is_named_with_how_long_it_ran(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        progress.call({"id": "a", "name": "bash", "description": "Run the whole suite",
+                       "limitMs": 10 * 60 * 1000})
+        clock.now += 25 * 60
+        said = progress.describe()
+        assert 'the command bash ("Run the whole suite") was started 25 minutes ago' in said
+        assert "never returned" in said
+        assert "its own limit is 10 minutes" in said
+
+    def test_what_had_finished_is_listed_newest_first(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        for call_id, caption in (("a", "Save the answers"), ("b", "Update the ledger")):
+            progress.call({"id": call_id, "name": "bash", "description": caption})
+            progress.done(call_id)
+        clock.now += 15 * 60
+        said = progress.describe()
+        assert ('it had finished 2 commands, most recently bash ("Update the ledger"),'
+                ' bash ("Save the answers").') in said
+
+    def test_a_turn_that_finished_nothing_says_so(self) -> None:
+        clock = _Clock()
+        progress = dsh_cli.TurnProgress(15 * 60, reports_done=True, clock=clock)
+        clock.now += 15 * 60
+        assert "It had finished no commands." in progress.describe()
+
+
+async def test_a_stalled_turn_tells_the_person_what_it_waited_on_and_what_was_done(
+    dsh, monkeypatch
+) -> None:
+    """The whole path: what the runner wrote is what the person is told.
+    Daniel, 2026-12-05, on the message this replaces: "the most useless
+    non-informative message"."""
+    _session(dsh)
+    _limit(monkeypatch, 0.1)
+    lines = [_call("a", "Save the answers"), _ended("a"),
+             _call("b", "Run the whole suite", limit_ms=50)]
+
+    async def spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        return _reporting(lines, hold_report=True)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    events = await _drain(dsh)
+    assert _result(events)["error_code"] == "TURN_TIMEOUT"
+    said = _assistant_texts(events)[-1]
+    assert 'the command bash ("Run the whole suite")' in said
+    assert "never returned" in said
+    assert 'it had finished 1 command, most recently bash ("Save the answers").' in said
+
+
+class _LinesThenHangs(_FakeStdout):
+    """A one-shot process that writes its lines and then never ends its output."""
+
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__()
+        for line in lines:
+            self.feed(line)
+
+    async def readline(self) -> bytes:
+        if self.unread:
+            return await super().readline()
+        await asyncio.sleep(30)
+        return b""
+
+
+def _dispatch(monkeypatch, dsh, limit: float, lines: list[str]) -> None:
+    """A goal dispatch, which is the one-shot process, under this limit."""
+    live = {**dsh.RUNTIME, "goal_rounds": 4, "turn_timeout_seconds": limit}
+    monkeypatch.setattr(dsh, "live_runtime", lambda: live)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid + 1000)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)
+
+    async def spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        proc = _FakeProc([], resident=False)
+        proc.stdout = _LinesThenHangs(lines)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+
+async def test_a_stalled_dispatch_tells_the_person_what_it_waited_on_and_what_was_done(
+    dsh, monkeypatch
+) -> None:
+    """The dispatch is its own process and its own loop, so it is stopped and
+    described by its own reading of the same lines."""
+    _session(dsh)
+    _dispatch(monkeypatch, dsh, 0.1, [
+        _call("a", "Save the answers"), _ended("a"),
+        _call("b", "Run the whole suite", limit_ms=50)])
+
+    events = await _drain(dsh, goal_rounds=4)
+
+    assert _result(events)["error_code"] == "TURN_TIMEOUT"
+    said = _assistant_texts(events)[-1]
+    assert 'the command bash ("Run the whole suite")' in said
+    assert "never returned" in said
+    assert 'it had finished 1 command, most recently bash ("Save the answers").' in said
+
+
+async def test_a_dispatch_that_reported_its_turn_is_not_called_stalled(dsh, monkeypatch) -> None:
+    """The turn was reported and only the process lingered, a child holding
+    its output open. The report is the answer; calling that a stall would
+    throw away a finished turn."""
+    _session(dsh)
+    _dispatch(monkeypatch, dsh, 0.1, [_report(text="all of it is done")])
+
+    events = await _drain(dsh, goal_rounds=4)
+
+    assert _result(events)["stop_reason"] == "completed"
+    assert "all of it is done" in _assistant_text(events)
+
+
+async def test_a_dispatch_that_keeps_finishing_commands_runs_past_the_limit(
+    dsh, monkeypatch
+) -> None:
+    _session(dsh)
+    live = {**dsh.RUNTIME, "goal_rounds": 4, "turn_timeout_seconds": 0.25}
+    monkeypatch.setattr(dsh, "live_runtime", lambda: live)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid + 1000)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)
+    lines = [_call("a", "first"), _ended("a"), _call("b", "second"), _ended("b"),
+             _call("c", "third"), _ended("c"), _report()]
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _Spawn(lines, line_delay=0.1))
+
+    started = time.monotonic()
+    events = await _drain(dsh, goal_rounds=4)
+
+    assert time.monotonic() - started > 0.25
+    assert _result(events)["stop_reason"] == "completed"
 
 
 async def test_a_turn_the_console_unbounded_is_not_killed(dsh, monkeypatch) -> None:

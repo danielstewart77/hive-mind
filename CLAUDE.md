@@ -285,7 +285,10 @@ the adapter relays with the goal's objective and rounds left.
 from the file on **every turn** (`dsh_cli.live_runtime`), so a value the
 console writes takes effect on the next turn rather than on the next container
 start — otherwise the panel would be a form whose every edit waited on a
-restart. A timeout of zero means no bound at all, which is why it is resolved
+restart. The timeout is how long a turn may be silent — nothing from the
+harness, and no command still inside its own time limit — never how long it
+may run; a turn stopped for it says what it was waiting on and what it had
+finished. A timeout of zero means no bound at all, which is why it is resolved
 through `turn_timeout` rather than `float(raw or 1800)`: that expression read
 zero as absent and handed back a tighter bound than the default it was trying
 to escape.
