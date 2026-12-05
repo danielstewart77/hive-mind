@@ -10,10 +10,12 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 
 import store
-from auth_api import require_api_token
+from auth_api import (ACCOUNT_CHANGED, account_for, require_api_token,
+                      require_own_accounts_token, the_account, use_account,
+                      with_fresh_sign_in)
 
 log = logging.getLogger(__name__)
 
@@ -129,10 +131,40 @@ async def _check_hitl(
     tool_path: str | None = None,
     tool_body: str | None = None,
     gone: Callable[[], Awaitable[bool]] | None = None,
+    service: str | None = None,
+) -> str:
+    """The gate, then for a person's own account a sign-in that is good now.
+
+    The renewal comes last, after any wait for a yes, so a call held for
+    minutes still runs on a sign-in that is good when it does.
+    """
+    caller = await _gate(tool_name, caller_mind, params_json, tool_method,
+                         tool_path, tool_body, gone, service)
+    if service:
+        await with_fresh_sign_in(the_account())
+    return caller
+
+
+async def _gate(
+    tool_name: str,
+    caller_mind: str,
+    params_json: str = "{}",
+    tool_method: str | None = None,
+    tool_path: str | None = None,
+    tool_body: str | None = None,
+    gone: Callable[[], Awaitable[bool]] | None = None,
+    service: str | None = None,
 ) -> str:
     """Core HITL logic. Returns caller_mind once the call is allowed (at once, or
     when a person approves the held call); raises HITLRefused if it is denied
-    or times out."""
+    or times out.
+
+    `service` is `gmail`, `calendar` or `linkedin` for a tool that is a
+    person's own connected account. The account is the mind's owner's and is
+    settled first, before the mode is read: a mind whose owner has connected
+    nothing is refused in plain words and nobody is asked. The request, and
+    any standing permission it earns, are made for that owner and that
+    connection; a yes is used only while it is still that connection."""
     # Checked here rather than at each gated route, so a route added later
     # cannot ship without it. Before the mode is read, because a call that
     # cannot be captured is refused whether or not it would have been gated
@@ -140,6 +172,12 @@ async def _check_hitl(
     # whether the same body is accepted.
     params_json = _capturable(params_json, "parameters") or "{}"
     tool_body = _capturable(tool_body, "body")
+
+    account = await account_for(caller_mind, service) if service else None
+    if account is not None:
+        use_account(account)
+    owner = account.owner if account else None
+    connection_id = account.connection_id if account else None
 
     row = await store.setting(tool_name)
 
@@ -153,7 +191,8 @@ async def _check_hitl(
 
     if mode == "sudo":
         now = int(time.time())
-        grant = await store.active_grant(tool_name, caller_mind, now)
+        grant = await store.active_grant(tool_name, caller_mind, now,
+                                         owner, connection_id)
         if grant is not None:
             return caller_mind
 
@@ -167,7 +206,7 @@ async def _check_hitl(
 
     await store.create_request(
         request_id, tool_name, caller_mind, params_json, now, expires_at,
-        tool_method, tool_path, tool_body,
+        tool_method, tool_path, tool_body, owner, connection_id,
     )
 
     try:
@@ -182,6 +221,16 @@ async def _check_hitl(
 
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":
+        if account is not None:
+            # The yes was given to a call on one person's account. If that
+            # account is no longer the one this mind would use, nothing runs.
+            now_account = await account_for(caller_mind, service)
+            if (now_account.owner != account.owner
+                    or now_account.connection_id != account.connection_id):
+                raise HTTPException(status_code=403, detail=ACCOUNT_CHANGED.format(
+                    owner=account.owner, name=_NAMES[service],
+                    holder=caller_mind))
+            use_account(now_account)
         return caller_mind
     await _unconfirm_stuck()
     # A person who denied it plainly knew of it, so a notice the bot had not
@@ -295,7 +344,11 @@ async def close_waiting_requests() -> int:
     return closed
 
 
-def hitl_gate(tool_name: str, who=None):
+#: What each connected account is called, for the words a mind is told.
+_NAMES = {"gmail": "Google", "calendar": "Google", "linkedin": "LinkedIn"}
+
+
+def hitl_gate(tool_name: str, who=None, service: str | None = None):
     """Factory that returns a FastAPI dependency for HITL checks.
 
     Side effect: records `tool_name` in `_REGISTERED_TOOLS` at import time so
@@ -304,12 +357,21 @@ def hitl_gate(tool_name: str, who=None):
     `who` is the dependency that names the caller: a mind's key by default;
     the routes the hive site calls for a person pass one that also takes a
     person's own key.
+
+    `service` marks a tool that is a person's own connected account (`gmail`,
+    `calendar`, `linkedin`). Its caller is any mind with a key, and the
+    account it uses is its owner's. Every other tool keeps the default, which
+    refuses the mind of anyone who is not an administrator.
     """
     _REGISTERED_TOOLS.add(tool_name)
+    if service is not None and who is not None:
+        raise ValueError("a tool on a person's own account names its caller "
+                         "itself; `who` and `service` are not both given")
 
     async def _check(
         request: Request,
-        caller_mind: str = Depends(who or require_api_token),
+        caller_mind: str = Depends(
+            who or (require_own_accounts_token if service else require_api_token)),
     ) -> str:
         body_bytes = await request.body()
         return await _check_hitl(
@@ -319,6 +381,7 @@ def hitl_gate(tool_name: str, who=None):
             tool_path=str(request.url.path),
             tool_body=body_bytes.decode("utf-8", errors="replace"),
             gone=request.is_disconnected,
+            service=service,
         )
 
     return _check
@@ -460,15 +523,22 @@ async def respond_to_hitl(
 
     if new_status == "approved":
         # Asked again at the decision, not only when the call was made: a
-        # request raised before a mind's owner changed must not run one
-        # person's integrations for another's mind. Such a request is
-        # denied, never run.
-        from auth_api import owner_refusal
+        # request raised before a mind's owner changed, or before the account
+        # it would use was disconnected or connected again, must not run one
+        # person's account for another's mind. Such a request is denied,
+        # never run.
+        from auth_api import account_changed, owner_refusal
 
         pending = await store.request(request_id)
-        if pending is not None and await owner_refusal(
-                str(pending.get("caller_mind") or "")):
-            new_status = "denied"
+        if pending is not None:
+            mind = str(pending.get("caller_mind") or "")
+            if pending.get("owner") is not None:
+                if await account_changed(
+                        mind, _service_of(str(pending["tool_name"])),
+                        str(pending["owner"]), pending.get("connection_id")):
+                    new_status = "denied"
+            elif await owner_refusal(mind):
+                new_status = "denied"
 
     async with store.transaction():
         row = await store.decide_request(request_id, new_status, now, now,
@@ -492,7 +562,8 @@ async def respond_to_hitl(
                 timeout_minutes = int(setting["sudo_timeout_minutes"])
                 await store.grant_sudo(
                     row["tool_name"], row["caller_mind"], now,
-                    now + timeout_minutes * 60)
+                    now + timeout_minutes * 60, row.get("owner"),
+                    row.get("connection_id"))
 
     result = {
         "hitl_request_id": request_id,
@@ -508,6 +579,11 @@ async def respond_to_hitl(
     if wake is not None:
         wake.set()
     return result
+
+
+def _service_of(tool_name: str) -> str:
+    """The connected account a tool runs on: `gmail_send_email` is `gmail`."""
+    return tool_name.split("_", 1)[0]
 
 
 def approval_url(request_id: str) -> str:

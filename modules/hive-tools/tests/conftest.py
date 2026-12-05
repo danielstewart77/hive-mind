@@ -45,6 +45,41 @@ def _on_the_scratch_database(scratch_database, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_test_reaches_google_or_linkedin_or_anything_off_this_machine(monkeypatch):
+    """Every connection that is not to this machine is refused, so a test
+    that forgot to stand in for Google's client fails here instead of
+    reaching Google with a stand-in sign-in. The scratch database and the
+    in-process app are on loopback and are unaffected."""
+    import ipaddress
+    import socket
+
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def refuse_unless_local(address):
+        if isinstance(address, tuple) and address:
+            host = str(address[0])
+            try:
+                local = ipaddress.ip_address(host.split("%")[0]).is_loopback
+            except ValueError:
+                local = host == "localhost"
+            if not local:
+                raise ConnectionRefusedError(
+                    f"the tools suite connects to nothing off this machine: {host}")
+
+    def connect(self, address):
+        refuse_unless_local(address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        refuse_unless_local(address)
+        return real_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _a_gated_call_is_not_held_unless_the_test_holds_it(monkeypatch):
     """A gated call is held open for a person's yes, 110 seconds by default.
     A test that makes one without meaning to hold it would sit there; with the

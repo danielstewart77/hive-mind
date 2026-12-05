@@ -19,7 +19,8 @@ import pytest
 import store
 from hive_data import broker_ops, core, tools
 from tests.held import LABEL, an_app, bearer, the_waiting_request
-from tests.scratch import RawSQL, generate_person_key, generate_token
+from tests.scratch import (RawSQL, connect_accounts, generate_person_key,
+                           generate_token)
 
 WAIT = 110
 
@@ -37,6 +38,7 @@ async def _a_mind(name: str, owner: str, *, chat: str | None) -> str:
         await broker_ops.link_surface_account(
             surface="telegram", account_ref=chat, username=owner,
             linked_at=now)
+    await connect_accounts(owner, admin=True)
     return await generate_token(name)
 
 

@@ -1,0 +1,143 @@
+"""A person's own Google and LinkedIn sign-ins, as the tools use them.
+
+What is kept for a connection is the sign-in text the account handed back
+when its person consented, in the same shape the tools have always read from a
+file: Google's authorized-user JSON, and LinkedIn's token JSON. Nothing here
+prints one, and no route of the tools answers with one.
+
+Two things happen here and nowhere else: telling whether a sign-in is still
+good, and renewing it. Renewing is done by `store.renewed_connection` under a
+lock the database holds, so two minds of one person asking at the same moment
+renew once.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from store import ConnectionStopped
+
+LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
+
+#: How long before it runs out a LinkedIn sign-in is renewed.
+LINKEDIN_RENEW_BEFORE_SECONDS = 60
+
+
+class Unreachable(Exception):
+    """The account could not be reached to renew a sign-in. Not a stopped
+    connection: the sign-in may be fine, and nothing is marked."""
+
+
+def parse(token: str) -> dict[str, Any]:
+    info = json.loads(token)
+    if not isinstance(info, dict):
+        raise ValueError("the stored sign-in is not an object")
+    return info
+
+
+# ------------------------------------------------------------------ Google
+
+def google_credentials(token: str, scopes: list[str]) -> Any:
+    from google.oauth2.credentials import Credentials
+
+    return Credentials.from_authorized_user_info(parse(token), scopes)
+
+
+def google_is_fresh(row: dict[str, Any]) -> bool:
+    """Whether the stored access can be used as it is. One with no access
+    token or no expiry is not: google-auth reads a missing expiry as never
+    expiring, which would send an empty token to Google."""
+    try:
+        info = parse(str(row["token"]))
+        creds = google_credentials(str(row["token"]), [])
+    except Exception:  # noqa: BLE001 - not readable is not fresh; renewal says why
+        return False
+    return bool(info.get("token")) and bool(info.get("expiry")) \
+        and not creds.expired
+
+
+async def renew_google(row: dict[str, Any]) -> str:
+    """The renewed Google sign-in, as text. Google answering that the
+    renewal token is no good (withdrawn, or expired) stops the connection;
+    Google not answering does not."""
+    import asyncio
+
+    from google.auth.exceptions import RefreshError, TransportError
+    from google.auth.transport.requests import Request
+
+    try:
+        creds = google_credentials(str(row["token"]), [])
+    except Exception as exc:  # noqa: BLE001
+        raise ConnectionStopped(
+            "the stored Google sign-in cannot be read") from exc
+    if not creds.refresh_token:
+        raise ConnectionStopped("Google gave no way to renew it")
+    try:
+        await asyncio.to_thread(creds.refresh, Request())
+    except RefreshError as exc:
+        raise ConnectionStopped(
+            "Google refused to renew it, so the access was withdrawn or has "
+            "expired") from exc
+    except TransportError as exc:
+        raise Unreachable("Google could not be reached") from exc
+    return creds.to_json()
+
+
+# ---------------------------------------------------------------- LinkedIn
+
+def linkedin_is_fresh(row: dict[str, Any], now: float | None = None) -> bool:
+    try:
+        info = parse(str(row["token"]))
+    except Exception:  # noqa: BLE001
+        return False
+    moment = time.time() if now is None else now
+    return float(info.get("expires_at", 0)) > moment + LINKEDIN_RENEW_BEFORE_SECONDS
+
+
+async def renew_linkedin(row: dict[str, Any]) -> str:
+    """The renewed LinkedIn sign-in, as text. LinkedIn hands back a new
+    renewal token with each renewal and the old one stops working, which is
+    why this runs under a lock and the result is kept before anyone else
+    reads it."""
+    import httpx
+
+    try:
+        info = parse(str(row["token"]))
+    except Exception as exc:  # noqa: BLE001
+        raise ConnectionStopped(
+            "the stored LinkedIn sign-in cannot be read") from exc
+    refresh = info.get("refresh_token")
+    if not refresh:
+        raise ConnectionStopped(
+            "its access has run out and LinkedIn gave no way to renew it")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                LINKEDIN_TOKEN_URL,
+                data={"grant_type": "refresh_token", "refresh_token": refresh,
+                      "client_id": info.get("client_id"),
+                      "client_secret": info.get("client_secret")},
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+    except httpx.HTTPError as exc:
+        raise Unreachable("LinkedIn could not be reached") from exc
+    if resp.status_code in (400, 401, 403):
+        raise ConnectionStopped(
+            f"LinkedIn refused to renew it ({resp.status_code}), so the "
+            "access was withdrawn or has expired")
+    if resp.status_code != 200:
+        raise Unreachable(f"LinkedIn answered {resp.status_code} to the renewal")
+    data = resp.json()
+    now = int(time.time())
+    info["access_token"] = data["access_token"]
+    info["expires_at"] = now + int(data.get("expires_in", 5184000))
+    if data.get("refresh_token"):
+        info["refresh_token"] = data["refresh_token"]
+    return json.dumps(info)
+
+
+FRESH = {"gmail": google_is_fresh, "calendar": google_is_fresh,
+         "linkedin": linkedin_is_fresh}
+RENEW = {"gmail": renew_google, "calendar": renew_google,
+         "linkedin": renew_linkedin}

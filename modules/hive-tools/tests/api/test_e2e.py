@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.scratch import generate_token
+from tests.scratch import a_minds_key
 from tests.scratch import db, run
 
 
@@ -55,7 +55,7 @@ def test_full_hitl_flow_off_mode(
 ) -> None:
     """Create token, call calendar endpoint (off mode), assert 200."""
     mock_svc.return_value = _mock_calendar_service()
-    raw = run(generate_token("ada"))
+    raw = run(a_minds_key("ada", "daniel", admin=True))
     headers = {"Authorization": f"Bearer {raw}"}
 
     # calendar_list_events defaults to off

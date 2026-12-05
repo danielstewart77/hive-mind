@@ -226,6 +226,21 @@ TABLE.add(
     "POST /approvals/{request_id}/decision",
 )
 
+# A person's own Google and LinkedIn: any signed-in person, and every handler
+# acts on the signed-in person only. The one exception is an administrator
+# opening another person's page to read it (`?person=`), which the handler
+# decides and refuses for anyone else.
+TABLE.add(
+    Rule(USER),
+    "GET /connections",
+    "GET /connections/{name}/callback",
+)
+TABLE.add(
+    Rule(USER, lands_on="/connections"),
+    "POST /connections/{name}/connect",
+    "POST /connections/{name}/disconnect",
+)
+
 # Shells and listings: any signed-in user, each listing filtered to what the
 # user owns by the handler (route_access.visible_minds / visible_sessions).
 TABLE.add(

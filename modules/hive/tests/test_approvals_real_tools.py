@@ -36,6 +36,12 @@ def real_tools(scratch_database, monkeypatch):
         "HIVE_DATABASE_URL": scratch_database.dsn,
         "HIVE_SITE_PUBLIC_URL": "https://site.test",
         "COMMS_URL": "http://127.0.0.1:9",
+        # The tools are a process of their own, outside this suite's refusal
+        # to reach the network. Anything they send to Google or LinkedIn goes
+        # to a closed local port instead, so no test ever reaches either.
+        "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9",
+        "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
         # A held call waits this long for a person; long enough for a test to
         # decide it, short enough that a test that forgets to would not hang.
         "HITL_WAIT_SECONDS": "60",
@@ -67,8 +73,12 @@ def real_tools(scratch_database, monkeypatch):
 
 
 def _mind_with_a_key(name: str, owner: str) -> str:
-    """A mind owned by `owner`, and its own key in the one record."""
-    from hive_data import access, core
+    """A mind owned by `owner`, and its own key in the one record. The owner
+    has connected a Google of their own (a stand-in sign-in), as a mind's call
+    on Google needs."""
+    import json
+
+    from hive_data import access, core, tools
 
     key = secrets.token_urlsafe(24)
 
@@ -80,6 +90,13 @@ def _mind_with_a_key(name: str, owner: str) -> str:
         await core.upsert_credential(
             holder=name, username=owner, role="mind", token_sha=access.digest(key),
             created_at=now, revoked_at=None)
+        person = await core.get_user(owner)
+        await tools.save_connection(
+            int(person["id"]), "gmail",
+            json.dumps({"token": "stand-in", "refresh_token": "stand-in",
+                        "client_id": "c", "client_secret": "s",
+                        "expiry": "2999-01-01T00:00:00Z"}),
+            None, int(now))
 
     testing.run(make())
     return key
@@ -184,8 +201,9 @@ def test_the_training_page_reaches_the_real_tools_with_the_signed_in_persons_own
 def test_an_administrator_approving_on_the_site_releases_the_minds_open_call_and_it_gets_the_tools_answer(asked):
     """Across the wire: the approval the person gives on the site is what
     releases the mind's own call. The tool then runs (no Gmail here, so its own
-    answer is that it is not authenticated) and that answer is the reply to the
-    call that was held."""
+    answer is whatever it says when Google cannot be reached: the test's tools
+    are given nowhere to send it) and that answer is the reply to the call that
+    was held."""
     admin, _, request_id, url, ada, reply, caller = asked
 
     decided = admin.post(f"/approvals/{request_id}/decision", data={"action": "approve"})
@@ -194,5 +212,5 @@ def test_an_administrator_approving_on_the_site_releases_the_minds_open_call_and
     assert decided.status_code == 200 and "Approved" in decided.text and "by daniel" in decided.text
     released = reply["response"]
     assert released.status_code == 200
-    assert released.json() == {"error": "Gmail not authenticated"}
+    assert set(released.json()) == {"error"}
     assert _status(url, request_id, ada)["status"] == "approved"

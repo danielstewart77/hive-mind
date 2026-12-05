@@ -98,10 +98,10 @@ def test_the_queue_lists_newest_first_without_the_captured_bodies() -> None:
     # the body the replayed tool answered with, and the notice text, which
     # only the bot collecting it needs.
     assert columns == ["announce_at", "announce_detail", "announce_state",
-                       "caller_mind", "created_at", "decided_at",
-                       "decided_by", "expires_at", "id", "outcome_at", "outcome_ok",
-                       "outcome_status", "status", "tool_method",
-                       "tool_name", "tool_path"]
+                       "caller_mind", "connection_id", "created_at",
+                       "decided_at", "decided_by", "expires_at", "id",
+                       "outcome_at", "outcome_ok", "outcome_status", "owner",
+                       "status", "tool_method", "tool_name", "tool_path"]
     # Newest first, and the tie-break is the id so the same list comes back
     # twice. Three requests one second apart, so no tie here - the ordering
     # that matters is the direction.

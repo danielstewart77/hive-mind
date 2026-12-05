@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.scratch import generate_token
+from tests.scratch import a_minds_key
 from tests.scratch import db, run
 
 
@@ -33,7 +33,7 @@ def client(app: FastAPI) -> Generator[TestClient, None, None]:
 
 @pytest.fixture()
 def auth_header(client: TestClient) -> dict[str, str]:
-    raw = run(generate_token("ada"))
+    raw = run(a_minds_key("ada", "daniel", admin=True))
     return {"Authorization": f"Bearer {raw}"}
 
 
@@ -42,14 +42,11 @@ def test_post_linkedin_requires_auth(client: TestClient) -> None:
     assert resp.status_code == 401
 
 
-@patch("tools.linkedin._load_token")
 def test_post_linkedin_hitl_on_refuses_when_nobody_approves(
-    mock_load: MagicMock,
     app: FastAPI,
     client: TestClient,
     auth_header: dict[str, str],
 ) -> None:
-    mock_load.return_value = {"access_token": "tok", "expires_at": 9999999999, "user_id": "u1"}
     db.execute(
         "INSERT INTO tool_hitl_settings (tool_name, mode) VALUES (?, ?) "
         "ON CONFLICT (tool_name) DO UPDATE SET mode = excluded.mode, "
@@ -66,33 +63,13 @@ def test_post_linkedin_hitl_on_refuses_when_nobody_approves(
     assert resp.status_code == 408
 
 
-@patch("tools.linkedin._load_token")
-def test_post_linkedin_no_token_file_returns_error(
-    mock_load: MagicMock,
-    client: TestClient,
-    auth_header: dict[str, str],
-) -> None:
-    mock_load.return_value = None
-    resp = client.post(
-        "/linkedin/post",
-        json={"content": "Hello LinkedIn"},
-        headers=auth_header,
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "error" in data
-
-
-@patch("tools.linkedin._load_token")
 @patch("tools.linkedin._post_to_linkedin_impl")
 def test_post_linkedin_success_returns_post_id(
     mock_post: MagicMock,
-    mock_load: MagicMock,
     app: FastAPI,
     client: TestClient,
     auth_header: dict[str, str],
 ) -> None:
-    mock_load.return_value = {"access_token": "tok", "expires_at": 9999999999, "user_id": "u1"}
     mock_post.return_value = {"ok": True, "post_id": "urn:li:share:123", "message": "Posted successfully."}
     # Disable HITL so the call goes through to the mocked implementation
     db.execute(

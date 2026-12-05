@@ -41,6 +41,11 @@ REQUESTS = "tools.hitl_requests"
 GRANTS = "tools.sudo_grants"
 SETTINGS = "tools.tool_hitl_settings"
 USERS = "tools.users"
+CONNECTIONS = "tools.connections"
+
+#: The accounts a person can connect (step 27). Connecting Google writes the
+#: first two from one consent.
+SERVICES = ("gmail", "calendar", "linkedin")
 
 #: The one status a request can be decided from. Written here rather than at
 #: each call site because it is the guard in `decide_request`'s statement as
@@ -56,14 +61,21 @@ async def create_request(request_id: str, tool_name: str, caller_mind: str,
                          tool_method: str | None = None,
                          tool_path: str | None = None,
                          tool_body: str | None = None,
+                         owner: str | None = None,
+                         connection_id: int | None = None,
                          unit: Unit | None = None) -> Row:
-    """Record a call waiting on a person."""
+    """Record a call waiting on a person.
+
+    `owner` and `connection_id` are whose mind asked and which connected
+    account the call would use, as they were when it asked: a yes is only for
+    that person's account, never for one that replaced it."""
     sql, args = _sql.insert(REQUESTS, {
         "id": request_id, "tool_name": tool_name, "caller_mind": caller_mind,
         "params_json": params_json, "status": status,
         "created_at": created_at, "expires_at": expires_at,
         "tool_method": tool_method, "tool_path": tool_path,
-        "tool_body": tool_body,
+        "tool_body": tool_body, "owner": owner,
+        "connection_id": connection_id,
     })
     return await _execute(unit, sql, *args)
 
@@ -178,7 +190,8 @@ async def decide_request(request_id: str, status: str, decided_at: int,
         REQUESTS, values, {"id": request_id},
         extra_where=f'{clause} AND "expires_at" >= ${len(values) + 3}',
         returning=("id", "tool_name", "caller_mind", "params_json",
-                   "tool_method", "tool_path", "tool_body"))
+                   "tool_method", "tool_path", "tool_body", "owner",
+                   "connection_id"))
     return await _execute_returning(unit, sql, *args, *extra_args, now)
 
 
@@ -329,27 +342,37 @@ async def unconfirm_stuck_announcements(now: int, *,
 # ------------------------------------------------------------------- grants
 
 async def grant_sudo(tool_name: str, caller_mind: str, granted_at: int,
-                     expires_at: int, *, unit: Unit | None = None) -> Row:
-    """Record that a mind may call a tool without asking, until a time."""
+                     expires_at: int, *, owner: str | None = None,
+                     connection_id: int | None = None,
+                     unit: Unit | None = None) -> Row:
+    """Record that a mind may call a tool without asking, until a time, for
+    the person who owned it and the account it would use at that moment."""
     sql, args = _sql.insert(GRANTS, {
         "tool_name": tool_name, "caller_mind": caller_mind,
         "granted_at": granted_at, "expires_at": expires_at,
+        "owner": owner, "connection_id": connection_id,
     }, returning=("id",))
     return await _execute_returning(unit, sql, *args)
 
 
 async def active_grant(tool_name: str, caller_mind: str, now: int, *,
+                       owner: str | None = None,
+                       connection_id: int | None = None,
                        unit: Unit | None = None) -> Row | None:
-    """A grant still live at `now`, or None.
+    """A grant still live at `now` for this owner and this account, or None.
 
     Strictly after `now`, which is what hive-tools asks today: a grant whose
-    expiry is this instant has run out.
+    expiry is this instant has run out. A grant made for another owner, for
+    an account since replaced or disconnected, or before grants recorded
+    either, is not this one: it does not match and the call asks again.
     """
     return await _fetch_one(
         unit,
         f"SELECT {select_list(GRANTS)} FROM {qualified(GRANTS)} "
-        "WHERE tool_name = $1 AND caller_mind = $2 AND expires_at > $3",
-        tool_name, caller_mind, now)
+        "WHERE tool_name = $1 AND caller_mind = $2 AND expires_at > $3 "
+        'AND "owner" IS NOT DISTINCT FROM $4 '
+        'AND "connection_id" IS NOT DISTINCT FROM $5',
+        tool_name, caller_mind, now, owner, connection_id)
 
 
 # ----------------------------------------------------------------- settings
@@ -634,3 +657,96 @@ async def disable_user(username: str, at: int, *,
     sql, args = _sql.update(USERS, {"disabled_at": at},
                             {"username": username})
     return await _execute(unit, sql, *args)
+
+
+# -------------------------------------------------------------- connections
+#
+# A person's own Google and LinkedIn (step 27). One row for each person and
+# each account; a row goes with its person.
+
+def _checked_service(service: str) -> str:
+    if service not in SERVICES:
+        raise ValueRefused(
+            f"{service!r} is not an account a person can connect. The "
+            f"accounts are {', '.join(SERVICES)}.")
+    return service
+
+
+async def connection(person_id: int, service: str, *,
+                     unit: Unit | None = None) -> Row | None:
+    """One person's connection to one account, sign-in included, or None.
+
+    The one read that names the private column: the tools use it to act as
+    the person at Google or LinkedIn, and nothing that lists connections
+    does.
+    """
+    _checked_service(service)
+    columns = ("id", "person_id", "service", "token", "account",
+               "connected_at", "refreshed_at", "broken_at", "broken_reason")
+    return await _fetch_one(
+        unit,
+        f"SELECT {select_list(CONNECTIONS, columns)} "
+        f"FROM {qualified(CONNECTIONS)} "
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)
+
+
+async def connections_of(person_id: int, *,
+                         unit: Unit | None = None) -> list[Row]:
+    """What a person has connected, without any sign-in: the page's listing."""
+    return await _fetch(
+        unit,
+        f"SELECT {select_list(CONNECTIONS)} FROM {qualified(CONNECTIONS)} "
+        'WHERE "person_id" = $1 ORDER BY "service"', person_id)
+
+
+async def save_connection(person_id: int, service: str, token: str,
+                          account: str | None, now: int, *,
+                          unit: Unit | None = None) -> Row:
+    """Connect an account, or connect it again: the person's one row for it
+    takes the new sign-in and is no longer marked as stopped. A new id is
+    issued when the account is replaced, so anything made under the old
+    connection (a yes, a standing permission) no longer matches it."""
+    _checked_service(service)
+    if unit is None:
+        from .unit import transaction
+        async with transaction() as own:
+            return await save_connection(person_id, service, token, account,
+                                         now, unit=own)
+    await unit.execute(
+        f'DELETE FROM {qualified(CONNECTIONS)} '
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)
+    sql, args = _sql.insert(CONNECTIONS, {
+        "person_id": person_id, "service": service, "token": token,
+        "account": account, "connected_at": now,
+    }, returning=("id",))
+    return await unit.execute_returning(sql, *args)
+
+
+async def refresh_connection(connection_id: int, token: str, now: int, *,
+                             unit: Unit | None = None) -> Row:
+    """Keep the sign-in the account handed back when it was renewed."""
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(CONNECTIONS)} SET "token" = $2, '
+        '"refreshed_at" = $3 WHERE "id" = $1', connection_id, token, now)
+
+
+async def break_connection(connection_id: int, now: int, reason: str, *,
+                           unit: Unit | None = None) -> Row:
+    """Record that a connection stopped working, and why, so the person's
+    minds are told and the page says so until they connect again."""
+    return await _execute(
+        unit,
+        f'UPDATE {qualified(CONNECTIONS)} SET "broken_at" = $2, '
+        '"broken_reason" = $3 WHERE "id" = $1 AND "broken_at" IS NULL',
+        connection_id, now, reason)
+
+
+async def remove_connection(person_id: int, service: str, *,
+                            unit: Unit | None = None) -> Row:
+    """Disconnect one account; reports how many rows went."""
+    _checked_service(service)
+    return await _execute(
+        unit,
+        f'DELETE FROM {qualified(CONNECTIONS)} '
+        'WHERE "person_id" = $1 AND "service" = $2', person_id, service)

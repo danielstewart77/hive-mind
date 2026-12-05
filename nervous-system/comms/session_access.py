@@ -165,8 +165,6 @@ TABLE.add(
     "GET /secrets/scopes/{mind_name}",
     "GET /sms/inbound/enabled",
     "PUT /sms/inbound/enabled",
-    "GET /linkedin/auth",
-    "GET /linkedin/callback",
     # A harness reporting its own sub-agents. Addressed by the mind and the
     # harness's own agent id rather than by a conversation, so there is
     # nothing here for an owner check to scope; the handler holds the write

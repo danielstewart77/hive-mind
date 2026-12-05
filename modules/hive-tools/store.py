@@ -200,6 +200,71 @@ async def mind_owner(name: str) -> str | None:
     return None
 
 
+async def person(username: str) -> Row | None:
+    """The account of the person `username`, or None; disabled ones included,
+    so the caller can say a person is switched off rather than missing."""
+    wanted = username.strip().lower()
+    for row in await core.list_users(unit=_live()):
+        if str(row["username"]).strip().lower() == wanted:
+            return row
+    return None
+
+
+# -------------------------------------------------------------- connections
+#
+# A person's own Google and LinkedIn (step 27). The sign-in is read here, for
+# the tools to act as that person, and nowhere else.
+
+class ConnectionStopped(Exception):
+    """A connection that cannot be renewed because the account has expired it
+    or the person withdrew it. Carries the plain reason."""
+
+
+async def connection(person_id: int, service: str) -> Row | None:
+    return await tools.connection(person_id, service, unit=_live())
+
+
+async def break_connection(connection_id: int, reason: str) -> int:
+    import time
+    return int((await tools.break_connection(
+        connection_id, int(time.time()), reason, unit=_live()))["rows"])
+
+
+async def renewed_connection(person_id: int, service: str, fresh, renew
+                             ) -> Row | None:
+    """The person's connection, renewed if `fresh` says it is not.
+
+    One renewal at a time for one person's one account, under a lock the
+    database holds: LinkedIn hands back a new renewal token each time and the
+    old one stops working, so two minds of one person renewing at the same
+    moment would leave the connection holding a token already spent. The
+    second waits, reads what the first wrote, finds it fresh and uses it.
+
+    `renew` is given the row and answers the new sign-in as text, or raises
+    `ConnectionStopped` with the plain reason; the connection is then marked
+    stopped (in a write of its own, so the rollback does not take it back)
+    and the exception goes on to the caller.
+    """
+    import time
+    stopped: ConnectionStopped | None = None
+    row: Row | None = None
+    try:
+        async with transaction():
+            await _live().hold(f"tools:connection:{person_id}:{service}")
+            row = await tools.connection(person_id, service, unit=_live())
+            if row is None or row["broken_at"] is not None or fresh(row):
+                return row
+            new = await renew(row)
+            await tools.refresh_connection(row["id"], new, int(time.time()),
+                                           unit=_live())
+            return {**row, "token": new}
+    except ConnectionStopped as exc:
+        stopped = exc
+    assert row is not None
+    await break_connection(int(row["id"]), str(stopped))
+    raise stopped
+
+
 # ------------------------------------------------------------------- tokens
 
 async def create_token(name: str, token_hash: str, created_at: int) -> None:
@@ -264,11 +329,13 @@ async def seed_setting(tool_name: str, mode: str,
 async def create_request(request_id: str, tool_name: str, caller_mind: str,
                          params_json: str, created_at: int, expires_at: int,
                          tool_method: str | None, tool_path: str | None,
-                         tool_body: str | None) -> None:
+                         tool_body: str | None, owner: str | None = None,
+                         connection_id: int | None = None) -> None:
     await tools.create_request(
         request_id, tool_name, caller_mind, params_json, created_at,
         expires_at, tool_method=tool_method, tool_path=tool_path,
-        tool_body=tool_body, unit=_live())
+        tool_body=tool_body, owner=owner, connection_id=connection_id,
+        unit=_live())
 
 
 async def request(request_id: str) -> Row | None:
@@ -345,14 +412,18 @@ async def unconfirm_stuck_announcements(now: int) -> list[Row]:
 
 # ------------------------------------------------------------------- grants
 
-async def active_grant(tool_name: str, caller_mind: str,
-                       now: int) -> Row | None:
-    """A sudo grant still live at `now`, for this mind and this tool."""
-    return await tools.active_grant(tool_name, caller_mind, now,
-                                    unit=_live())
+async def active_grant(tool_name: str, caller_mind: str, now: int,
+                       owner: str | None = None,
+                       connection_id: int | None = None) -> Row | None:
+    """A sudo grant still live at `now`, for this mind and this tool, made for
+    this owner and this connected account."""
+    return await tools.active_grant(tool_name, caller_mind, now, owner=owner,
+                                    connection_id=connection_id, unit=_live())
 
 
 async def grant_sudo(tool_name: str, caller_mind: str, granted_at: int,
-                     expires_at: int) -> None:
+                     expires_at: int, owner: str | None = None,
+                     connection_id: int | None = None) -> None:
     await tools.grant_sudo(tool_name, caller_mind, granted_at, expires_at,
+                           owner=owner, connection_id=connection_id,
                            unit=_live())
