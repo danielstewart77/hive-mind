@@ -136,3 +136,8 @@ def test_a_standalone_task_is_a_top_level_row_of_the_backlog(monkeypatch):
     assert drawn["Stand alone"] == 1
     assert drawn["A feature"] == 2
     assert drawn["Under the task"] == 2
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("browser")

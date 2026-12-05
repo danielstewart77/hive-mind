@@ -12,7 +12,7 @@ from hive_site.testing import run
 
 def _client(monkeypatch, tmp_path):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = run(auth.create_user("editor", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     return client
@@ -42,3 +42,8 @@ def test_the_save_button_is_the_first_control_rendered_in_the_form(tmp_path, mon
     save_index = html.index('type="submit"', form_start)
     title_field_index = html.index('name="title"', form_start)
     assert save_index < title_field_index
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

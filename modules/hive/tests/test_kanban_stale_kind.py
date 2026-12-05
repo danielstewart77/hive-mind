@@ -12,7 +12,7 @@ def test_a_feature_changed_to_an_epic_still_saves_through_its_old_feature_url(tm
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
     epic = run(store.create_epic("Desktop"))
     feature = run(store.create_feature(epic["id"], "Restart"))
-    user = run(auth.create_user("stale", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     assert client.patch(f"/api/kanban/features/{feature['id']}", json={"type": "epic"}).status_code == 200

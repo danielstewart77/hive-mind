@@ -1093,10 +1093,27 @@ async def get_tree(*, chief: str | None = None, now: float | None = None,
     _lend_activity(nodes, parent)
     _lend_warning(nodes, parent)
 
+    # A ledger task whose board item exists but is not on this person's
+    # board is said to be so, rather than drawn as if it had no item at all.
+    unseen = {node["board_item"] for node in nodes.values()
+              if node.get("board_item")
+              and node["board_item"] not in by_id
+              and node["board_item"] not in board_tasks}
+    elsewhere = {item for item in unseen if await store.work_item(item)}
+    for node in nodes.values():
+        if node.get("board_item") in elsewhere:
+            node["item_elsewhere"] = True
+            node["tile"] = _tile(
+                "", "On a board you cannot see: " + node["label"].strip())
+            node["tile_name"] = node["tile"]
+
     # What each tile says. A ledger task on a board item is called by that
     # item's ID, so the name beside it is that item's name too: an ID and a
     # name that belong to different things would be two labels, not one.
     for node_id, node in nodes.items():
+        if node.get("item_elsewhere"):
+            node["item_number"] = None
+            continue
         item_id = node.get("board_item") or node_id
         item = by_id.get(item_id) or board_tasks.get(item_id)
         node["item_number"] = item.get("item_number") if item else None

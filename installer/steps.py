@@ -398,7 +398,8 @@ def refuse_collisions(ctx: Ctx):
 # ---- 10. schema apply -------------------------------------------------------
 def schema_apply(ctx: Ctx):
     report = migrate.apply(ctx.sh, ctx.env()["HIVE_DATABASE_URL"])
-    return f"schema at {report.get('version')}"
+    said = " ".join(report.get("notices") or [])
+    return f"schema at {report.get('version')}" + (f". {said}" if said else "")
 
 
 # ---- 11. the first admin ----------------------------------------------------

@@ -15,7 +15,7 @@ from hive_site.testing import run
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = run(auth.create_user("board-editor", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     test_client = TestClient(main_mod.app)
     test_client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     return test_client

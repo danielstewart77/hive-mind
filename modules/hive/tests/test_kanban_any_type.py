@@ -26,3 +26,8 @@ async def test_an_epic_can_be_given_a_parent_when_it_changes_type(tmp_path, monk
     feature = await store.create_feature(epic["id"], "Feature")
     await store.change_type(feature["id"], "epic", epic["id"])
     assert (await store.item_relations(feature["id"]))["parent"]["id"] == epic["id"]
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

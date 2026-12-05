@@ -20,7 +20,7 @@ A_SCREENSHOT = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(range(256)) * 4
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = accounts.make_user("kanban", "secret-pass", is_admin=True, replace=True)
+    user = accounts.make_user("board-test-person", "secret-pass", is_admin=True, replace=True)
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
     return client
@@ -136,3 +136,8 @@ async def test_a_standalone_task_carries_a_file_and_it_comes_back_with_it():
     assert [a["id"] for a in opened["attachments"]] == [kept["id"]]
     got = await kanban_data.get_attachment(task["id"], kept["id"])
     assert got["content"] == A_SCREENSHOT
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

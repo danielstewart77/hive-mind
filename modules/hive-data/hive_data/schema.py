@@ -126,7 +126,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "item_number",
         #: When its status moved into done (step 15), stamped by the
         #: database and cleared when the item is reopened. Nobody sets it.
-        "done_at"),
+        "done_at",
+        #: Whose board the row is on (step 24): a username in lower case.
+        "owner"),
     #: The files a work item carries (step 12), keyed by the item's id.
     "board.work_item_attachments": (
         "id", "item_id", "filename", "content_type", "size_bytes", "content",

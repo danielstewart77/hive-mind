@@ -260,3 +260,8 @@ async def test_each_kind_is_identifiable_from_its_id():
     feature = await store.create_feature(epic["id"], "Feature")
     story = await store.create_story("Story", feature_id=feature["id"])
     assert (epic["id"][0], feature["id"][0], story["id"][0]) == ("e", "f", "s")
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

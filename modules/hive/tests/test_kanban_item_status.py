@@ -12,7 +12,7 @@ from hive_site.testing import run
 
 def _client(monkeypatch, tmp_path):
     monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
-    user = run(auth.create_user("status-editor", "secret-pass", is_admin=True, replace=True))
+    user = run(auth.create_user("board-test-person", "secret-pass", is_admin=True, replace=True))
     client = TestClient(main_mod.app)
     client.cookies.set(auth.SESSION_COOKIE_NAME, run(auth.create_session_token(user)))
     return client
@@ -41,3 +41,8 @@ def test_an_epics_item_page_carries_its_status(tmp_path, monkeypatch):
     epic = run(store.create_epic("Epic"))
     html = client.get(f"/kanban/item/{epic['id']}").text
     assert 'data-item-status="backlog"' in html
+
+
+import board_person  # noqa: E402
+
+_the_board_is = board_person.fixture("board-test-person")

@@ -234,8 +234,9 @@ def board_transaction() -> transaction:
 MIN_POSITION = 1
 
 
-async def work_items(kind: str | None = None) -> list[Row]:
-    return await board.work_items(kind=kind, unit=_live())
+async def work_items(owner: str, kind: str | None = None) -> list[Row]:
+    """One person's board. `owner` is required: no read here is everybody's."""
+    return await board.work_items(owner=owner, kind=kind, unit=_live())
 
 
 async def work_item(item_id: str) -> Row | None:
@@ -267,13 +268,13 @@ async def first_position() -> int:
 
 
 async def create_work_item(item_id: str, kind: str, title: str, position: int,
-                           *, parent_id: str | None = None,
+                           *, owner: str, parent_id: str | None = None,
                            status: str = "backlog", subtype: str = "",
                            description: str = "", requirements: str = "",
                            acceptance_criteria: str = "",
                            qa_tests: str = "") -> int:
     written = await board.create_work_item(
-        item_id, kind, title, position, parent_id=parent_id,
+        item_id, kind, title, position, owner=owner, parent_id=parent_id,
         status=status, subtype=subtype, description=description,
         requirements=requirements,
         acceptance_criteria=acceptance_criteria, qa_tests=qa_tests,
