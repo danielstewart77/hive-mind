@@ -8,10 +8,18 @@ and hold no administrator credential.
 
 from __future__ import annotations
 
+import contextvars
+from dataclasses import dataclass, field
+from typing import Any
+
+import logging
+
 from fastapi import HTTPException, Request
 from hive_data import access
 
 import store
+
+log = logging.getLogger(__name__)
 
 
 #: What a mind is told when it tries to decide a gate.
@@ -120,14 +128,25 @@ async def require_api_token_or_administrator(request: Request) -> str:
     return who
 
 
-#: What a mind owned by someone other than this hive-tools' admin is told.
-#: Refused outright, before any tool runs or any approval is raised: the
-#: approval would go to the person whose accounts these are, who is not the
-#: mind's owner.
+#: What a mind owned by someone who is not an administrator is told when it
+#: reaches for a tool that is not a person's own connected account. Refused
+#: outright, before any tool runs or any approval is raised.
 NOT_THE_OWNERS_TOOLS = (
-    "{holder} belongs to {owner}, and the accounts this hive-tools holds are "
-    "not {owner}'s, so the call is refused. {owner} has not connected "
-    "integrations of their own yet.")
+    "{holder} belongs to {owner}, who is not an administrator, so this tool "
+    "is closed to {owner}'s minds. The machine's containers, the browser, "
+    "text messages and local models are open only to an administrator's "
+    "minds; Google and LinkedIn are open to {owner}'s minds, on accounts "
+    "{owner} has connected. The call did not run.")
+
+
+#: What a mind nobody owns is told. An approval is announced to the person
+#: who owns the mind that asked, and a mind with no owner has nobody to
+#: announce to or to decide, so the call is refused before anything is held.
+NO_OWNER = (
+    "{holder} has no owner, so there is nobody to ask for approval of this "
+    "call and nobody whose accounts it could use. The call did not run. Tell "
+    "the person you work for that {holder} needs an owner before it can make "
+    "this call.")
 
 
 async def owner_refusal(holder: str) -> str | None:
@@ -147,22 +166,216 @@ async def owner_refusal(holder: str) -> str | None:
                    "is refused") from exc
     if owner in admins:
         return None
-    return NOT_THE_OWNERS_TOOLS.format(holder=holder, owner=owner or "nobody")
+    if not owner:
+        return NO_OWNER.format(holder=holder)
+    return NOT_THE_OWNERS_TOOLS.format(holder=holder, owner=owner)
 
 
 async def _refuse_a_mind_of_someone_else(holder: str) -> None:
-    """Refuse a mind whose owner is not the person whose integrations these are.
+    """Refuse a mind whose owner is not an administrator, for a tool that is
+    not a person's own connected account.
 
-    DECIDED 2026-11-15 (Daniel): Daniel's Google tools and every other
-    credential he set up are usable by his minds only; until a user can
-    connect their own (hive story 2.1.16), a call from a mind whose owner is
-    not the owner of the tool credentials is refused outright, never routed
-    to Daniel for approval. A holder that is no mind - one minted for a
-    service - is unchanged. A database that cannot answer refuses.
+    DECIDED 2026-11-15 (Daniel), kept: the machine's containers, the browser,
+    text messages and local models are an administrator's, and a call from
+    the mind of anyone else is refused outright, never routed to anyone for
+    approval. Google and LinkedIn are not among them: they are reached with
+    `require_own_accounts_token`, and each person's minds use that person's
+    own. A holder that is no mind - one minted for a service - is
+    unchanged. A database that cannot answer refuses.
     """
     refused = await owner_refusal(holder)
     if refused:
         raise HTTPException(status_code=403, detail=refused)
+
+
+async def require_own_accounts_token(request: Request) -> str:
+    """FastAPI dependency for Google and LinkedIn: a mind's key, whoever owns
+    the mind. Which account it may use is decided by `account_for`, from the
+    person who owns it, so this takes no view on whether the owner is an
+    administrator."""
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    name = await validate_token(bearer_value(auth_header))
+    if name is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked token")
+    return name
+
+
+# ------------------------------------------------- a person's own accounts
+
+#: What each account is called to the mind that is told about it.
+_WHAT = {"gmail": "a Google account", "calendar": "a Google account",
+         "linkedin": "a LinkedIn account"}
+_NAME = {"gmail": "Google", "calendar": "Google", "linkedin": "LinkedIn"}
+
+NOT_A_PERSONS_MIND = (
+    "{holder} is not the mind of any person, so there is no person's account "
+    "for it to use. The call did not run.")
+
+OWNER_SWITCHED_OFF = (
+    "{owner}, who owns {holder}, is switched off or removed, so {holder}'s "
+    "calls on {owner}'s accounts are refused. The call did not run.")
+
+NOTHING_CONNECTED = (
+    "{holder} belongs to {owner}, and {owner} has not connected {what}. "
+    "Nothing was used and nobody was asked. Tell {owner} to connect it on "
+    "the Connections page of the hive site, then try again.")
+
+CONNECTION_STOPPED = (
+    "{owner}'s {name} connection has stopped working: {reason}. Nothing was "
+    "used. Tell {owner} to connect {name} again on the Connections page of "
+    "the hive site.")
+
+ACCOUNT_CHANGED = (
+    "{owner}'s {name} connection changed while this request waited (it was "
+    "disconnected, connected again, or {holder} changed hands), so the "
+    "approval is not used and nothing ran. Ask again if it is still wanted.")
+
+
+@dataclass(frozen=True)
+class Account:
+    """The connected account a mind's call is made on: its owner's, and no
+    one else's. The sign-in is in `connection` and is never printed."""
+
+    mind: str
+    owner: str
+    person_id: int
+    service: str
+    connection: dict[str, Any] = field(repr=False)
+
+    @property
+    def connection_id(self) -> int:
+        return int(self.connection["id"])
+
+    @property
+    def token(self) -> str:
+        return str(self.connection["token"])
+
+
+async def account_for(mind: str, service: str) -> Account:
+    """The account `mind` may use for `service`: its owner's connection.
+
+    Read on the call, so a disconnect, a switched-off person or a mind given
+    to someone else takes effect on the next request. Refused with the plain
+    reason, as 403, when the mind has no owner, the owner is switched off,
+    the owner has connected nothing, or the connection has stopped working;
+    503 when whose it is cannot be read.
+    """
+    try:
+        owner = await store.mind_owner(mind)
+        person = await store.person(owner) if owner else None
+        connection = (await store.connection(int(person["id"]), service)
+                      if person is not None and person["disabled_at"] is None
+                      else None)
+    except Exception as exc:  # noqa: BLE001 - fail closed, said why
+        raise HTTPException(
+            status_code=503,
+            detail="hive-tools could not read whose accounts these are, so "
+                   "the call is refused") from exc
+    if owner is None:
+        raise HTTPException(403, NOT_A_PERSONS_MIND.format(holder=mind))
+    if not owner:
+        raise HTTPException(403, NO_OWNER.format(holder=mind))
+    if person is None or person["disabled_at"] is not None:
+        raise HTTPException(403, OWNER_SWITCHED_OFF.format(
+            owner=owner, holder=mind))
+    if connection is None:
+        raise HTTPException(403, NOTHING_CONNECTED.format(
+            holder=mind, owner=owner, what=_WHAT[service]))
+    if connection["broken_at"] is not None:
+        raise HTTPException(403, CONNECTION_STOPPED.format(
+            owner=owner, name=_NAME[service],
+            reason=str(connection["broken_reason"] or "it was refused")))
+    return Account(mind=mind, owner=owner, person_id=int(person["id"]),
+                   service=service, connection=connection)
+
+
+async def account_changed(mind: str, service: str, owner: str,
+                          connection_id: int | None) -> bool:
+    """Whether the account a request was made on is no longer the one its
+    mind would use now: another owner, or a connection disconnected, stopped
+    or made again since. Asked when a yes arrives. When whose account it is
+    cannot be read (503), that is not a change: it is raised, so the yes is not
+    recorded and the person is told something failed."""
+    try:
+        now = await account_for(mind, service)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            log.error("a yes for %s's %s request could not be checked: whose "
+                      "account it is could not be read; the yes was not "
+                      "recorded", mind, service)
+            raise
+        return True
+    return now.owner != owner or now.connection_id != connection_id
+
+
+async def with_fresh_sign_in(account: Account) -> Account:
+    """The account with a sign-in that is good now, renewed first if it was
+    not, under the lock that makes one renewal of it at a time. A connection
+    the account refuses to renew is marked stopped and the mind is told so; an
+    account that could not be reached is said so and nothing is marked."""
+    import connections
+
+    service = account.service
+    try:
+        row = await store.renewed_connection(
+            account.person_id, service, connections.FRESH[service],
+            connections.RENEW[service])
+    except store.ConnectionStopped as exc:
+        raise HTTPException(403, CONNECTION_STOPPED.format(
+            owner=account.owner, name=_NAME[service], reason=str(exc))) from exc
+    except connections.Unreachable as exc:
+        log.warning("renewing %s's %s sign-in failed: %s", account.owner,
+                    service, exc)
+        raise HTTPException(503, (
+            f"{exc}, so {account.owner}'s {_NAME[service]} sign-in could not "
+            "be renewed. Nothing was used. Try again in a moment, and tell "
+            f"{account.owner} if it keeps failing.")) from exc
+    except Exception as exc:  # noqa: BLE001 - said in words, never a bare 500
+        log.error("renewing %s's %s sign-in failed: %s", account.owner,
+                  service, type(exc).__name__, exc_info=True)
+        raise HTTPException(503, (
+            f"{account.owner}'s {_NAME[service]} sign-in could not be "
+            "renewed just now (the hive's database or the account did not "
+            "answer in time). Nothing was used. Try again in a moment, and "
+            f"tell {account.owner} if it keeps failing.")) from exc
+    if row is not None and row["broken_at"] is not None:
+        # Stopped by another of this person's minds while this call waited.
+        raise HTTPException(403, CONNECTION_STOPPED.format(
+            owner=account.owner, name=_NAME[service],
+            reason=str(row["broken_reason"] or "it was refused")))
+    if row is None or int(row["id"]) != account.connection_id:
+        raise HTTPException(403, ACCOUNT_CHANGED.format(
+            owner=account.owner, name=_NAME[service], holder=account.mind))
+    fresh = Account(mind=account.mind, owner=account.owner,
+                    person_id=account.person_id, service=service,
+                    connection=row)
+    use_account(fresh)
+    return fresh
+
+
+#: The account the call in hand is on, set once by the gate and read by the
+#: tool that makes the call. A context variable, so it ends with the request
+#: and never reaches another one (the board does the same with whose it is).
+_ACCOUNT: contextvars.ContextVar[Account | None] = contextvars.ContextVar(
+    "account", default=None)
+
+
+def use_account(account: Account) -> None:
+    _ACCOUNT.set(account)
+
+
+def the_account() -> Account:
+    """The account this call is on. A tool reaching for one when the gate has
+    not named it is a route added without its gate, and refuses."""
+    account = _ACCOUNT.get()
+    if account is None:
+        raise RuntimeError(
+            "a tool on a person's own account ran with no account named. "
+            "Its route must take `hitl_gate(..., service=...)`, which names "
+            "the mind's owner's connection before anything runs.")
+    return account
 
 
 async def require_person(request: Request) -> str:

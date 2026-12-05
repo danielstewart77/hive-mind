@@ -23,7 +23,8 @@ import pytest
 import hitl
 import store
 from tests.held import LABEL, Clock, an_app, bearer, the_waiting_request
-from tests.scratch import RawSQL, generate_person_key, generate_token
+from tests.scratch import (RawSQL, connect_accounts, generate_person_key,
+                           generate_token)
 
 WAIT = 110
 
@@ -44,6 +45,7 @@ async def _mind_and_people(db_conn: RawSQL) -> dict[str, str]:
     await core.upsert_mind(mind_id="m-ada", name="ada", gateway_url="http://x",
                            model="m", harness="h", registered_at=now,
                            last_seen=now, owner="daniel")
+    await connect_accounts("daniel", admin=True)
     return {
         "ada": await generate_token("ada"),
         "daniel": await generate_person_key("daniel", admin=True),
@@ -210,35 +212,6 @@ async def test_someone_who_may_not_decide_leaves_the_call_held(
     service.users().labels().create.assert_not_called()
 
 
-async def test_an_owner_who_is_no_longer_an_administrator_can_decide_but_the_call_is_refused(
-        db_conn: RawSQL, held_for_five_minutes: None) -> None:
-    """daniel owns ada; he is then taken out of the administrators, so only
-    his owning ada lets him decide. Deleting the owner branch of `may_decide`
-    turns his 200 into a 403. The integrations are an administrator's, so an
-    approval by the owner of a mind that is no longer an administrator's lands
-    denied, and the call is refused."""
-    from hive_data import access, core
-
-    keys = await _mind_and_people(db_conn)
-    _, client = await an_app()
-    service = _gmail_that_creates_label_nine()
-    with patch("tools.gmail._get_gmail_service", return_value=service):
-        call, request_id = await _hold_a_label_call(client, keys)
-        daniel = next(u for u in await core.list_users()
-                      if str(u["username"]) == "daniel")
-        await core.remove_group_member(group_name=access.ADMINS_GROUP,
-                                       user_id=daniel["id"])
-        assert await access.person_is_administrator("daniel") is False
-        decided = await client.post(
-            f"/hitl/{request_id}/respond", json={"action": "approve"},
-            headers=bearer(keys["daniel"]))
-        reply = await asyncio.wait_for(call, 5)
-
-    assert decided.status_code == 200 and decided.json()["decided_by"] == "daniel"
-    assert reply.status_code == 403
-    service.users().labels().create.assert_not_called()
-
-
 async def test_a_call_whose_caller_hung_up_is_closed_so_a_late_yes_runs_nothing(
         db_conn: RawSQL, held_for_five_minutes: None) -> None:
     keys = await _mind_and_people(db_conn)
@@ -347,3 +320,39 @@ async def test_a_mind_of_a_person_who_is_not_an_administrator_is_refused_before_
     waiting = (await client.get("/hitl/waiting",
                                 headers=bearer(keys["daniel"]))).json()["waiting"]
     assert waiting == []
+
+
+async def test_a_yes_for_a_closed_tool_after_the_mind_changed_hands_runs_nothing_and_is_not_read_as_a_no(
+        db_conn: RawSQL, held_for_five_minutes: None) -> None:
+    """ada, daniel's mind, asks to use the browser and waits. She then changes
+    hands to sam, who is no administrator, and daniel says yes. The browser
+    does not run. ada is told the yes was not used and why, not that daniel
+    refused; daniel is told his yes was recorded and will not be used."""
+    from hive_data import core
+
+    keys = await _mind_and_people(db_conn)
+    _, client = await an_app()
+    await store.set_setting("browser_navigate", "sudo", 30)
+    call = asyncio.create_task(client.post(
+        "/browser/navigate", json={"url": "https://example.invalid/"},
+        headers=bearer(keys["ada"])))
+    request_id = await the_waiting_request(5.0)
+    now = time.time()
+    await core.upsert_mind(mind_id="m-ada", name="ada", gateway_url="http://x",
+                           model="m", harness="h", registered_at=now,
+                           last_seen=now, owner="sam")
+
+    decided = await client.post(
+        f"/hitl/{request_id}/respond", json={"action": "approve"},
+        headers=bearer(keys["daniel"]))
+    reply = await asyncio.wait_for(call, 5)
+
+    assert reply.status_code == 403
+    assert "A person approved this request, but it was not used" in reply.json()["detail"]
+    assert "ada belongs to sam, who is not an administrator" in reply.json()["detail"]
+    assert "denied" not in reply.json()["detail"]
+    assert decided.json()["status"] == "approved"
+    assert "nothing will run" in decided.json()["note"]
+    assert (await store.request(request_id))["status"] == "approved"
+    assert await store.active_grant("browser_navigate", "ada", int(time.time()),
+                                    None, None) is None

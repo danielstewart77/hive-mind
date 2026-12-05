@@ -10,7 +10,6 @@ import contextlib
 import json
 import os
 import re
-import secrets as _secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,8 +19,9 @@ from urllib.parse import urlencode
 import aiohttp
 import hive_data
 from hive_data import broker_ops, core, staff
+from hive_data import tools as tools_ops
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from comms.config import config
@@ -349,6 +349,21 @@ async def _own_mind_keys_or_refuse(request: Request) -> set[str] | None:
     if caller.role != user_access.MIND:
         raise HTTPException(401, "Invalid token")
     return await user_access.holder_keys(caller)
+
+
+async def _minds_own_keys_or_refuse(request: Request) -> set[str]:
+    """For the two routes only a mind's own bot may call: the keys naming the
+    one mind that presented its own credential. Everyone else is refused 401,
+    whatever the gate let through: an administrator's key, a person's key, the
+    key of the person who owns the mind, a service's key and an unknown caller.
+    """
+    caller = _caller(request)
+    if caller.role != user_access.MIND or caller.sees_everything():
+        raise HTTPException(401, "Invalid token")
+    keys = await user_access.holder_keys(caller)
+    if not keys:
+        raise HTTPException(401, "Invalid token")
+    return keys
 
 
 async def _names_own_mind(caller: user_access.Caller, mind_id: object) -> bool:
@@ -1472,6 +1487,121 @@ async def get_mind_wake_state(request: Request, mind_id: str, since: float | Non
         # Asked by name, answered by the id its sessions are stored under.
         mind_id = row["mind_id"]
     return await session_mgr.mind_idle_state(mind_id, since=since)
+
+
+_BOT_KEY = re.compile(r"(?i)(bot)?\d{6,}:[A-Za-z0-9_-]{20,}")
+_CHAT_NUMBER = re.compile(r"-?\d{6,}")
+
+
+def _announcement_words(detail: str | None, chat_ref: str | None = None) -> str:
+    """Telegram's own words for a failed notice, with anything that is a bot
+    key or a chat number taken out, and cut to a length a page can show. The
+    owner's own chat number is taken out whatever its length."""
+    text = _BOT_KEY.sub("[removed]", str(detail or ""))
+    if chat_ref and len(str(chat_ref)) >= 3:
+        # Only the number on its own: never digits inside a longer number.
+        text = re.sub(r"(?<!\d)" + re.escape(str(chat_ref)) + r"(?!\d)",
+                      "[removed]", text)
+    text = _CHAT_NUMBER.sub("[removed]", text)
+    return " ".join(text.split())[:500]
+
+
+async def _settle_failed_announcement(request_id: str, mind_name: str,
+                                      detail: str,
+                                      chat_ref: str | None = None) -> bool:
+    """Record a failed notice and, only if this settled it, put one error on
+    the Hive Errors page. A notice settles once, so a repeat report, or a
+    request that asks again, adds nothing. Returns whether it settled."""
+    words = _announcement_words(detail, chat_ref)
+    changed = await tools_ops.settle_announcement(
+        request_id, False, words or None, caller_mind=mind_name)
+    settled = int(changed["rows"]) == 1
+    if settled:
+        log.error("%s asked for approval (request %s), and its owner was not "
+                  "told on chat. %s", mind_name, request_id,
+                  words or "No reason was given by the chat bot.")
+    return settled
+
+
+@app.get("/minds/{mind_id}/announcements")
+async def get_mind_announcements(request: Request, mind_id: str):
+    """The approval notices waiting to be said on this mind's own bot.
+
+    Asked by the mind's own bot with the mind's own key, and answered only for
+    that mind. Every other key is refused 401, twice over: the gate refuses a
+    person's key (an administrator's too), and this handler refuses anything
+    that is not a mind's own key (a service's included). Another mind's key
+    is refused 404. The gateway sends
+    nothing to Telegram and holds no bot's token: this hands the notice to the
+    program that does, the bot, with the chat to say it in. The chat is the
+    one the person who owns the mind opened on this mind's bot, read now; if
+    there is none (the owner changed, the bot was released), the notice is
+    settled as not delivered with that reason instead of being sent anywhere
+    else. Each notice is handed out once.
+    """
+    keys = await _minds_own_keys_or_refuse(request)
+    row = await core.get_mind_by_id_or_name(mind_id)
+    if not row or not user_access.mind_is_named_in(keys, row["mind_id"]):
+        raise HTTPException(404, "No such mind")
+    for stuck in await tools_ops.unconfirm_stuck_announcements(int(time.time())):
+        log.warning("approval notice %s for %s was taken by a bot and never "
+                    "reported on", stuck["id"], stuck["caller_mind"])
+    waiting = await tools_ops.claim_announcements(str(row["name"]), int(time.time()))
+    if not waiting:
+        return []
+    try:
+        where = await broker_ops.announcement_chat(row["mind_id"])
+    except Exception as exc:  # noqa: BLE001 - settled and said, never stuck
+        # The notices are already taken; leaving them taken would lose them
+        # without a word. Each is settled as not delivered, with the reason.
+        reason = (f"the gateway could not look up the chat to announce to "
+                  f"({type(exc).__name__}).")
+        for item in waiting:
+            await _settle_failed_announcement(
+                item["id"], str(row["name"]), reason)
+        # Answered with nothing to send, not a 500: the middleware would log
+        # one more error on top of the one each notice already has.
+        return []
+    out = []
+    for item in waiting:
+        if not where["chat_ref"]:
+            await _settle_failed_announcement(
+                item["id"], str(row["name"]), where["reason"])
+            continue
+        out.append({"request_id": item["id"], "chat_id": where["chat_ref"],
+                    "text": item["announce_text"]})
+    return out
+
+
+class AnnouncementResult(BaseModel):
+    delivered: bool
+    detail: str | None = None
+
+
+@app.post("/minds/{mind_id}/announcements/{request_id}/result")
+async def post_mind_announcement_result(
+    request: Request, mind_id: str, request_id: str, body: AnnouncementResult,
+):
+    """The mind's bot says whether Telegram took a notice. A failure is
+    recorded with its reason on the request, where the mind that asked reads
+    it, and put once on the Hive Errors page."""
+    keys = await _minds_own_keys_or_refuse(request)
+    row = await core.get_mind_by_id_or_name(mind_id)
+    if not row or not user_access.mind_is_named_in(keys, row["mind_id"]):
+        raise HTTPException(404, "No such mind")
+    if body.delivered:
+        changed = await tools_ops.settle_announcement(
+            request_id, True, None, caller_mind=str(row["name"]))
+        return {"settled": int(changed["rows"]) == 1}
+    try:
+        chat_ref = (await broker_ops.announcement_chat(row["mind_id"]))["chat_ref"]
+    except Exception as exc:  # noqa: BLE001 - the six-digit scrub still applies
+        log.warning("could not look up the chat to scrub from a failed notice "
+                    "(%s)", type(exc).__name__)
+        chat_ref = None
+    settled = await _settle_failed_announcement(
+        request_id, str(row["name"]), body.detail or "", chat_ref)
+    return {"settled": settled}
 
 
 @app.get("/sessions/{session_id}/answer")
@@ -3272,103 +3402,6 @@ async def secrets_list_scopes(mind_name: str, request: Request):
 
     keys = await get_secret_scopes(mind_name)
     return {"mind_name": mind_name, "secret_keys": keys}
-
-
-# ---------------------------------------------------------------------------
-# LinkedIn OAuth
-# ---------------------------------------------------------------------------
-_LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
-_LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
-_LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
-_LINKEDIN_REDIRECT_URI = config.linkedin.get("redirect_uri", "") if hasattr(config, "linkedin") else os.environ.get("LINKEDIN_REDIRECT_URI", "")
-_LINKEDIN_SCOPES = "openid profile email w_member_social"
-_LINKEDIN_TOKEN_PATH = Path(os.environ.get("LINKEDIN_TOKEN_PATH", "credentials/linkedin_token.json"))
-
-_linkedin_oauth_states: set[str] = set()
-
-
-def _get_linkedin_creds() -> tuple[str | None, str | None]:
-    try:
-        import keyring as _kr
-        cid = _kr.get_password("hive-mind", "LINKEDIN_CLIENT_ID")
-        csec = _kr.get_password("hive-mind", "LINKEDIN_CLIENT_SECRET")
-        return cid, csec
-    except Exception:
-        return os.getenv("LINKEDIN_CLIENT_ID"), os.getenv("LINKEDIN_CLIENT_SECRET")
-
-
-@app.get("/linkedin/auth")
-async def linkedin_auth():
-    """Redirect browser to LinkedIn OAuth authorization page."""
-    client_id, _ = _get_linkedin_creds()
-    if not client_id:
-        return JSONResponse({"error": "LINKEDIN_CLIENT_ID not configured"}, status_code=500)
-    state = _secrets.token_urlsafe(16)
-    _linkedin_oauth_states.add(state)
-    params = urlencode({
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": _LINKEDIN_REDIRECT_URI,
-        "scope": _LINKEDIN_SCOPES,
-        "state": state,
-    })
-    return RedirectResponse(f"{_LINKEDIN_AUTH_URL}?{params}")
-
-
-@app.get("/linkedin/callback")
-async def linkedin_callback(code: str | None = None, state: str | None = None, error: str | None = None):
-    """Handle LinkedIn OAuth callback — exchange code for tokens and store them."""
-    if error:
-        return JSONResponse({"error": f"LinkedIn auth error: {error}"}, status_code=400)
-    if state not in _linkedin_oauth_states:
-        return JSONResponse({"error": "Invalid or expired OAuth state"}, status_code=400)
-    _linkedin_oauth_states.discard(state)
-
-    client_id, client_secret = _get_linkedin_creds()
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            _LINKEDIN_TOKEN_URL,
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": _LINKEDIN_REDIRECT_URI,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        ) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                return JSONResponse({"error": f"Token exchange failed: {text}"}, status_code=400)
-            token_data = await resp.json()
-
-    access_token = token_data["access_token"]
-
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            _LINKEDIN_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"},
-        ) as resp:
-            userinfo = await resp.json()
-
-    now = int(time.time())
-    token_file = {
-        "access_token": access_token,
-        "refresh_token": token_data.get("refresh_token"),
-        "expires_at": now + token_data.get("expires_in", 5184000),
-        "refresh_token_expires_at": now + token_data.get("refresh_token_expires_in", 31536000),
-        "user_id": userinfo.get("sub"),
-        "name": userinfo.get("name"),
-        "client_id": client_id,
-        "client_secret": client_secret,
-    }
-
-    _LINKEDIN_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _LINKEDIN_TOKEN_PATH.write_text(json.dumps(token_file, indent=2))
-    log.info("LinkedIn tokens stored for user: %s", token_file.get("name"))
-
-    return {"ok": True, "message": f"LinkedIn authorized for {token_file['name']}. You can close this tab."}
 
 
 # ---------------------------------------------------------------------------

@@ -167,6 +167,29 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
    restart run `check` again to see any "board rows have no owner" line. The
    installer takes the name from `HIVE_BOARD_OWNER` in its own environment and
    never chooses one.
+    **Carry the first administrator's Google and LinkedIn over** (the release
+    that carries step 27; once, by you, after the step is applied and the
+    tools are rebuilt, before anyone's mind calls Google or LinkedIn). Until
+    you do, no mind has a Google or LinkedIn account, and each is told so in
+    plain words. First `docker exec hive-tools python carry_over.py --check`,
+    which writes nothing and says what it would connect; then the same without
+    `--check`. Add `--person NAME` (an enabled account, normally Daniel's)
+    when the hive has more than one administrator: with several or none it
+    refuses, naming them, and writes nothing, and it never picks by who was
+    made first. It reads `token.json`, `calendar_token.json` and
+    `linkedin_token.json` in the tools' credentials folder, changes no file,
+    prints the account's name and a count and never a sign-in, and is safe to
+    run twice (an account already connected is left as it is). It refuses,
+    writing nothing, when a file is missing the parts a sign-in needs or is
+    not readable. Afterwards the Connections page shows those accounts as
+    connected and his. The files stay where they are; nothing reads them.
+    Registering or widening the application with Google and with LinkedIn so a
+    second person can consent is the operator's step on the day a second
+    person is added (board item 977): set `HIVE_GOOGLE_CLIENT_ID`,
+    `HIVE_GOOGLE_CLIENT_SECRET`, `HIVE_GOOGLE_REDIRECT_URL` and the three
+    `HIVE_LINKEDIN_` ones in the hive site's `.env`; the redirect address is
+    `https://<the site>/connections/google/callback` (and `linkedin`). Until
+    they are set the Connections page says Connect is not set up.
 10. **The operator restart.** Recreate the services that run new code. The
     console and the terminal are separate projects, so recreating one never
     restarts the other, and an open terminal session survives a console update.
@@ -178,7 +201,7 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
     create a mind (loudly, and undoes the creation), because creating one
     registers its key with the tools.
 12. **Tag the packages.** After merge, someone with push rights cuts
-    `hive-data-v0.6.0` and `hive-surfaces-v0.2.0` (tag equals the package's
+    `hive-data-v0.8.0` and `hive-surfaces-v0.3.0` (tag equals the package's
     `pyproject.toml`), copies `docs/setup/workflows/*.yml.txt` to
     `.github/workflows/` (the push token cannot write there), then tags the
     release. The edge minds' pin moves to the surfaces wheel after that.
@@ -188,7 +211,7 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
 - `scripts/release.sh status` shows the commit and the one it would go back to.
 - **The bots run the in-repo surfaces.** A bot container that was not rebuilt keeps
   the code it was built with. For each bot, run
-  `docker exec <bot> /opt/venv/bin/python3 -m surfaces.version --expect 0.2.0`
+  `docker exec <bot> /opt/venv/bin/python3 -m surfaces.version --expect 0.3.0`
   (the version in `modules/hive-surfaces/pyproject.toml`): it prints the installed
   version and exits 1 when the package is missing or is another version. Each bot
   also logs `surface <name> starting on hive-surfaces <version>` when it starts.

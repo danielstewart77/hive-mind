@@ -313,6 +313,42 @@ async def test_an_account_linked_to_one_person_is_never_relinked_to_another(
     assert stored["linked_at"] == clock
 
 
+async def _an_owned_mind_whose_bot_was_claimed(owner, claimed_ref, clock):
+    name = _name("erinmind-")
+    await core.upsert_mind(
+        mind_id=f"m-{name}", name=name, gateway_url="http://x", model="m",
+        harness="h", registered_at=clock, last_seen=clock, owner=owner)
+    await core.upsert_claim(
+        mind_id=f"m-{name}", surface="telegram", claimed_ref=claimed_ref,
+        claimed_at=clock)
+    return name
+
+
+async def test_an_approval_notice_goes_only_to_a_chat_of_the_owner_who_claimed_the_mind_bot(
+        connected, clock):
+    # Behaviour: an approval request is announced to the owner of the mind that
+    # asked and to nobody else. The bot's claiming chat must be the owner's.
+    ref_of_owner = _name("tg-")
+    ref_of_other = _name("tg-")
+    ref_of_nobody = _name("tg-")
+    await broker_ops.link_surface_account(
+        surface="telegram", account_ref=ref_of_owner, username="erin",
+        linked_at=clock)
+    await broker_ops.link_surface_account(
+        surface="telegram", account_ref=ref_of_other, username="daniel",
+        linked_at=clock)
+
+    mine = await _an_owned_mind_whose_bot_was_claimed("erin", ref_of_owner, clock)
+    by_other = await _an_owned_mind_whose_bot_was_claimed("erin", ref_of_other, clock)
+    by_nobody = await _an_owned_mind_whose_bot_was_claimed("erin", ref_of_nobody, clock)
+
+    assert (await broker_ops.announcement_chat(mine))["chat_ref"] == ref_of_owner
+    refused = await broker_ops.announcement_chat(by_other)
+    assert refused["chat_ref"] is None and refused["reason"]
+    unlinked = await broker_ops.announcement_chat(by_nobody)
+    assert unlinked["chat_ref"] is None and unlinked["reason"]
+
+
 async def test_one_account_id_on_two_surfaces_is_two_accounts(
         connected, inspector, clock):
     ref = _name("id-")
