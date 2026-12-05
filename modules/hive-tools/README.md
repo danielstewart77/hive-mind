@@ -140,30 +140,12 @@ are disabled deliberately: an exposed OpenAPI spec is a machine-readable map of
 every route and schema, and this service's routes reach real mail and real
 phones.
 
-### Whose Google and LinkedIn
-
-`gmail`, `calendar` and `linkedin` act on **the account of the person who owns
-the mind that calls**, and nobody else's. A person connects their own Google
-and LinkedIn on the hive site's Connections page; the sign-in is kept in the
-hive's database (`tools.connections`), a column no listing returns, in a
-database no mind's container is given. A mind whose owner has connected
-nothing is refused in plain words and nobody is asked. An expired or withdrawn
-connection is marked stopped and the mind is told so, never answered from
-another account. Every other tool (`docker_ops`, `browser`, `sms`, `ollama`,
-`training`, `schema`) stays closed to the minds of anyone who is not an
-administrator. A request waiting for a yes, and a standing permission, carry
-the owner and the connection they were made under, and are never used on
-another. `carry_over.py` carries the administrator's old sign-in files into
-connections once, at the merge (see the one-repository setup notes).
-
 ### Security notes
 
 - This service has no pages or sign-in of its own (no `HT_SECRET_KEY`, no
   `HT_ADMIN_PASSWORD`): a person acts with their own key from the hive site.
 - `credentials/` and `data/` are ignored wholesale, not by file extension —
-  OAuth tokens and service-account JSON never enter git. Nothing reads the
-  Google and LinkedIn files in `credentials/` any more; the folder is mounted
-  read-only for `carry_over.py` alone.
+  OAuth tokens and service-account JSON never enter git.
 - The Docker socket is mounted for the `docker_ops` router. That is root-
   equivalent access to the host daemon. Run this service only on a host you
   trust it with, and keep `9421` off the public internet.

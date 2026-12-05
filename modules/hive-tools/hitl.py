@@ -10,12 +10,10 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, Request
 
 import store
-from auth_api import (ACCOUNT_CHANGED, account_for, require_api_token,
-                      require_own_accounts_token, the_account, use_account,
-                      with_fresh_sign_in)
+from auth_api import require_api_token
 
 log = logging.getLogger(__name__)
 
@@ -90,8 +88,7 @@ class HITLRefused(Exception):
     """
 
     def __init__(self, request_id: str, status: str, decided_by: str | None,
-                 waited: int, unannounced: str | None = None,
-                 unconfirmed: str | None = None) -> None:
+                 waited: int) -> None:
         self.request_id = request_id
         self.status = status
         self.decided_by = decided_by
@@ -106,20 +103,6 @@ class HITLRefused(Exception):
                 "seconds, so it timed out. The call did not run. Tell the "
                 "person you work for it is waiting for their approval on the "
                 "hive site, and try again only if they ask.")
-        if unannounced:
-            # The mind is told, in plain words, that the owner was never
-            # told on chat, so it says so rather than leaving a person
-            # waiting for a message that was never sent.
-            self.message += (
-                f" The approval request could not be announced on chat: "
-                f"{unannounced.rstrip('.')}. Say so, so it can be fixed.")
-        elif unconfirmed:
-            # The site does not know either way, so the mind is not told the
-            # owner was not told: it is told that it is not known.
-            self.message += (
-                f" It is not known whether the owner was told on chat: "
-                f"{unconfirmed.rstrip('.')}. Do not say the owner was not "
-                "told; say it is not confirmed, so it can be fixed.")
         super().__init__(self.message)
 
 
@@ -131,40 +114,10 @@ async def _check_hitl(
     tool_path: str | None = None,
     tool_body: str | None = None,
     gone: Callable[[], Awaitable[bool]] | None = None,
-    service: str | None = None,
-) -> str:
-    """The gate, then for a person's own account a sign-in that is good now.
-
-    The renewal comes last, after any wait for a yes, so a call held for
-    minutes still runs on a sign-in that is good when it does.
-    """
-    caller = await _gate(tool_name, caller_mind, params_json, tool_method,
-                         tool_path, tool_body, gone, service)
-    if service:
-        await with_fresh_sign_in(the_account())
-    return caller
-
-
-async def _gate(
-    tool_name: str,
-    caller_mind: str,
-    params_json: str = "{}",
-    tool_method: str | None = None,
-    tool_path: str | None = None,
-    tool_body: str | None = None,
-    gone: Callable[[], Awaitable[bool]] | None = None,
-    service: str | None = None,
 ) -> str:
     """Core HITL logic. Returns caller_mind once the call is allowed (at once, or
     when a person approves the held call); raises HITLRefused if it is denied
-    or times out.
-
-    `service` is `gmail`, `calendar` or `linkedin` for a tool that is a
-    person's own connected account. The account is the mind's owner's and is
-    settled first, before the mode is read: a mind whose owner has connected
-    nothing is refused in plain words and nobody is asked. The request, and
-    any standing permission it earns, are made for that owner and that
-    connection; a yes is used only while it is still that connection."""
+    or times out."""
     # Checked here rather than at each gated route, so a route added later
     # cannot ship without it. Before the mode is read, because a call that
     # cannot be captured is refused whether or not it would have been gated
@@ -172,12 +125,6 @@ async def _gate(
     # whether the same body is accepted.
     params_json = _capturable(params_json, "parameters") or "{}"
     tool_body = _capturable(tool_body, "body")
-
-    account = await account_for(caller_mind, service) if service else None
-    if account is not None:
-        use_account(account)
-    owner = account.owner if account else None
-    connection_id = account.connection_id if account else None
 
     row = await store.setting(tool_name)
 
@@ -191,8 +138,7 @@ async def _gate(
 
     if mode == "sudo":
         now = int(time.time())
-        grant = await store.active_grant(tool_name, caller_mind, now,
-                                         owner, connection_id)
+        grant = await store.active_grant(tool_name, caller_mind, now)
         if grant is not None:
             return caller_mind
 
@@ -206,49 +152,18 @@ async def _gate(
 
     await store.create_request(
         request_id, tool_name, caller_mind, params_json, now, expires_at,
-        tool_method, tool_path, tool_body, owner, connection_id,
+        tool_method, tool_path, tool_body,
     )
 
     try:
-        await announce_approval(tool_name, caller_mind, request_id)
-    except asyncio.CancelledError:
-        # The caller hung up while the announcement was being written, before
-        # the hold below began. The hold is what lets a request run out when
-        # its caller goes, so it is done here too: a yes given afterwards
-        # must not run a tool nobody is waiting on.
-        await asyncio.shield(_abandon(request_id))
-        raise
+        notify_daniel(tool_name, caller_mind, params_json, request_id)
+    except Exception:
+        log.warning("HITL notification failed for %s", request_id, exc_info=True)
 
     status, decided_by = await _held(request_id, expires_at, gone)
     if status == "approved":
-        if account is not None:
-            # The yes was given to a call on one person's account. If that
-            # account is no longer the one this mind would use, nothing runs.
-            now_account = await account_for(caller_mind, service)
-            if (now_account.owner != account.owner
-                    or now_account.connection_id != account.connection_id):
-                raise HTTPException(status_code=403, detail=ACCOUNT_CHANGED.format(
-                    owner=account.owner, name=_NAMES[service],
-                    holder=caller_mind))
-            use_account(now_account)
-        else:
-            # A closed tool: the yes was given while the mind was an
-            # administrator's. If it has changed hands since, nothing runs.
-            from auth_api import owner_refusal
-            refused = await owner_refusal(caller_mind)
-            if refused:
-                raise HTTPException(status_code=403, detail=(
-                    f"A person approved this request, but it was not used: "
-                    f"{refused}"))
         return caller_mind
-    await _unconfirm_stuck()
-    # A person who denied it plainly knew of it, so a notice the bot had not
-    # yet sent is no fault worth telling the mind; one that failed is.
-    said = await _unannounced(request_id, only_failed=status == "denied")
-    kind, why = said if said else (None, None)
-    raise HITLRefused(request_id, status, decided_by, wait_seconds(),
-                      unannounced=why if kind == "failed" else None,
-                      unconfirmed=why if kind == "unconfirmed" else None)
+    raise HITLRefused(request_id, status, decided_by, wait_seconds())
 
 
 def wait_seconds() -> int:
@@ -310,7 +225,6 @@ async def _held(request_id: str, expires_at: int,
             if row is None:
                 return "expired", None
             now = _now()
-            await _unconfirm_stuck()
             status = effective_status(row, now)
             if status != "pending":
                 return status, row.get("decided_by")
@@ -353,11 +267,7 @@ async def close_waiting_requests() -> int:
     return closed
 
 
-#: What each connected account is called, for the words a mind is told.
-_NAMES = {"gmail": "Google", "calendar": "Google", "linkedin": "LinkedIn"}
-
-
-def hitl_gate(tool_name: str, who=None, service: str | None = None):
+def hitl_gate(tool_name: str, who=None):
     """Factory that returns a FastAPI dependency for HITL checks.
 
     Side effect: records `tool_name` in `_REGISTERED_TOOLS` at import time so
@@ -366,21 +276,12 @@ def hitl_gate(tool_name: str, who=None, service: str | None = None):
     `who` is the dependency that names the caller: a mind's key by default;
     the routes the hive site calls for a person pass one that also takes a
     person's own key.
-
-    `service` marks a tool that is a person's own connected account (`gmail`,
-    `calendar`, `linkedin`). Its caller is any mind with a key, and the
-    account it uses is its owner's. Every other tool keeps the default, which
-    refuses the mind of anyone who is not an administrator.
     """
     _REGISTERED_TOOLS.add(tool_name)
-    if service is not None and who is not None:
-        raise ValueError("a tool on a person's own account names its caller "
-                         "itself; `who` and `service` are not both given")
 
     async def _check(
         request: Request,
-        caller_mind: str = Depends(
-            who or (require_own_accounts_token if service else require_api_token)),
+        caller_mind: str = Depends(who or require_api_token),
     ) -> str:
         body_bytes = await request.body()
         return await _check_hitl(
@@ -390,7 +291,6 @@ def hitl_gate(tool_name: str, who=None, service: str | None = None):
             tool_path=str(request.url.path),
             tool_body=body_bytes.decode("utf-8", errors="replace"),
             gone=request.is_disconnected,
-            service=service,
         )
 
     return _check
@@ -529,33 +429,19 @@ async def respond_to_hitl(
             "spelling of approve denied the request and answered 200.") \
             from None
     now = _now()
-    earns_no_grant = False
-    account_moved = False
 
     if new_status == "approved":
-        # Asked again at the decision: a request on one of the closed tools
-        # made before the mind's owner changed must not run for a mind of
-        # someone who is not an administrator. The person's yes is still
-        # recorded as a yes; it is not turned into a no. The held call looks
-        # again when the yes arrives, runs nothing and tells the mind in words
-        # that say so, and no standing permission is made from it.
-        from auth_api import account_changed, owner_refusal
+        # Asked again at the decision, not only when the call was made: a
+        # request raised before a mind's owner changed must not run one
+        # person's integrations for another's mind. Such a request is
+        # denied, never run.
+        from auth_api import owner_refusal
 
         pending = await store.request(request_id)
-        if (pending is not None and pending.get("owner") is None
-                and await owner_refusal(str(pending.get("caller_mind") or ""))):
-            earns_no_grant = True
-        # A request made on a person's own account is likewise left a yes:
-        # the held call looks again and says the account changed. And no
-        # standing permission is made from it, so a yes that was not used
-        # leaves nothing behind for the account's first owner to run on.
-        elif (pending is not None and pending.get("owner") is not None
-                and await account_changed(
-                    str(pending.get("caller_mind") or ""),
-                    _service_of(str(pending.get("tool_name") or "")),
-                    str(pending["owner"]), pending.get("connection_id"))):
-            earns_no_grant = True
-            account_moved = True
+        if pending is not None and await owner_refusal(
+                str(pending.get("caller_mind") or "")):
+            new_status = "denied"
+
     async with store.transaction():
         row = await store.decide_request(request_id, new_status, now, now,
                                          decided_by)
@@ -572,14 +458,13 @@ async def respond_to_hitl(
                         "current_status": existing["status"]}
             return {"error": "already_resolved", "current_status": "expired"}
 
-        if new_status == "approved" and not earns_no_grant:
+        if new_status == "approved":
             setting = await store.setting(row["tool_name"])
             if setting and setting["mode"] == "sudo":
                 timeout_minutes = int(setting["sudo_timeout_minutes"])
                 await store.grant_sudo(
                     row["tool_name"], row["caller_mind"], now,
-                    now + timeout_minutes * 60, row.get("owner"),
-                    row.get("connection_id"))
+                    now + timeout_minutes * 60)
 
     result = {
         "hitl_request_id": request_id,
@@ -589,30 +474,12 @@ async def respond_to_hitl(
         "decided_at": now,
         "decided_by": decided_by,
     }
-    if account_moved:
-        result["note"] = (
-            "Your yes is recorded, but the account this request was made on "
-            "has changed since (the mind changed hands, or the account was "
-            "disconnected or connected again), so nothing will run on it and "
-            "no standing permission is made. If the mind's call is still waiting it "
-            "is told so; if not, nothing runs.")
-    elif earns_no_grant:
-        result["note"] = (
-            "Your yes is recorded, but the mind that asked now belongs to "
-            "someone who is not an administrator, so this tool is closed to "
-            "it: nothing will run. If the mind's call is still waiting it is told "
-            "so.")
     # The call that asked is held open on this request: wake it to read the
     # decision. Only after the decision has committed.
     wake = _WAKE.get(request_id)
     if wake is not None:
         wake.set()
     return result
-
-
-def _service_of(tool_name: str) -> str:
-    """The connected account a tool runs on: `gmail_send_email` is `gmail`."""
-    return tool_name.split("_", 1)[0]
 
 
 def approval_url(request_id: str) -> str:
@@ -655,104 +522,47 @@ async def review_of(request_id: str, now: int) -> dict[str, Any] | None:
     }
 
 
-def approval_notice(tool_name: str, caller_mind: str, request_id: str) -> str:
-    """The words announced to the owner. No buttons: a decision is made on the
-    hive site, signed in as the person, so the notice says where."""
-    _TOOL_ICONS = {
-        "gmail": "📧",
-        "calendar": "📅",
-        "docker": "🐳",
-        "linkedin": "💼",
-    }
-    prefix = tool_name.split("_")[0]
-    icon = _TOOL_ICONS.get(prefix, "🔧")
-    label = tool_name.replace(f"{prefix}_", "").replace("_", " ").title()
-    return (f"{icon} {label}\nRequested by: {caller_mind}\n"
-            f"Approve or deny it on the hive site, signed in: "
-            f"{approval_url(request_id)}")
+def notify_daniel(
+    tool_name: str,
+    caller_mind: str,
+    params_json: str,
+    request_id: str,
+) -> None:
+    """Send a Telegram notification with inline keyboard buttons."""
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_OWNER_CHAT_ID")
 
+    if not bot_token or not chat_id:
+        log.warning(
+            "HITL notification skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_OWNER_CHAT_ID not set"
+        )
+        return
 
-async def announce_approval(tool_name: str, caller_mind: str,
-                            request_id: str) -> None:
-    """Announce a request to the person who owns the mind that asked, on that
-    mind's own bot, and to nobody else.
-
-    The tools hold no bot and no chat. Which chat is that person's is the
-    gateway's record, read through the shared data package; the notice is
-    written onto the request, and the mind's own bot collects it from the
-    gateway and sends it, because the bot is the only program holding the
-    bot's key and Telegram will not let a bot write to someone who never
-    opened it. When there is no chat to announce to, that is recorded on the
-    request with the reason, and logged; it never falls back to another
-    person's chat. The request is still waiting on the hive site.
-    """
     try:
-        where = await store.announcement_chat(caller_mind)
-        text = approval_notice(tool_name, caller_mind, request_id)
-        reason = None if where["chat_ref"] else where["reason"]
-        await store.announce_request(request_id, text, reason)
-        if reason:
-            log.warning("HITL request %s was not announced: %s",
-                        request_id, reason)
-    except Exception as exc:  # noqa: BLE001 - recorded and said, never silent
-        log.warning("HITL announcement failed for %s", request_id,
-                    exc_info=True)
-        reason = (f"the hive could not look up where to announce "
-                  f"({type(exc).__name__}).")
-        try:
-            await store.announce_request(
-                request_id, approval_notice(tool_name, caller_mind, request_id),
-                reason)
-        except Exception:  # noqa: BLE001
-            log.warning("HITL request %s: the failure to announce could not "
-                        "be recorded either", request_id, exc_info=True)
+        import httpx
 
+        _TOOL_ICONS = {
+            "gmail": "📧",
+            "calendar": "📅",
+            "docker": "🐳",
+            "linkedin": "💼",
+        }
+        prefix = tool_name.split("_")[0]
+        icon = _TOOL_ICONS.get(prefix, "🔧")
+        label = tool_name.replace(f"{prefix}_", "").replace("_", " ").title()
 
-async def _unconfirm_stuck() -> None:
-    """Record every notice the bot took and never reported on, past the time
-    allowed, as unconfirmed, and log each where it will be seen. The mind that
-    asked reads it from the record when its request ends. A failure to do so
-    is logged, never swallowed quietly."""
-    try:
-        for row in await store.unconfirm_stuck_announcements(_now()):
-            log.warning("HITL request %s: the bot took the notice for %s and "
-                        "never reported whether it was sent",
-                        row["id"], row["caller_mind"])
-    except Exception:  # noqa: BLE001
-        log.warning("HITL: could not check for notices the bot never "
-                    "reported on", exc_info=True)
+        # No buttons: a decision is made on the hive site, signed in as the
+        # person, so the notice says where.
+        text = (f"{icon} {label}\nRequested by: {caller_mind}\n"
+                f"Approve or deny it on the hive site, signed in: "
+                f"{approval_url(request_id)}")
 
+        payload = {"chat_id": chat_id, "text": text}
 
-async def _unannounced(request_id: str, only_failed: bool = False
-                       ) -> tuple[str, str] | None:
-    """What is known of how the owner was told on chat about a request that
-    ended without a yes: `("failed", why)` when the notice is known not to
-    have gone, `("unconfirmed", why)` when it is not known either way, or None
-    when they were told. Said to the mind that asked."""
-    try:
-        row = await store.request(request_id)
-    except Exception:  # noqa: BLE001
-        log.warning("HITL request %s: could not read how its announcement "
-                    "went", request_id, exc_info=True)
-        return None
-    if row is None:
-        return None
-    state = row.get("announce_state")
-    if state == "delivered":
-        return None
-    if state == "failed":
-        return "failed", str(row.get("announce_detail") or
-                             "no reason was recorded.")
-    if state == "unconfirmed":
-        return "unconfirmed", str(row.get("announce_detail") or
-                                  "the bot never said whether it was sent.")
-    if only_failed:
-        return None
-    if state == "sending":
-        return "unconfirmed", ("the mind's chat bot took the notice and had "
-                               "not said whether it was sent before this "
-                               "ended.")
-    if state == "queued":
-        return "unconfirmed", ("the mind's chat bot had not collected the "
-                               "notice before this ended.")
-    return None
+        httpx.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json=payload,
+            timeout=10,
+        )
+    except Exception:
+        log.warning("Failed to send HITL Telegram notification", exc_info=True)

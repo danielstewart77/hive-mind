@@ -1,6 +1,6 @@
 """Which version of the chat surfaces this container really runs (story 935).
 
-    python -m surfaces.version [--expect 0.3.0]
+    python -m surfaces.version [--expect 0.2.0]
 
 Run inside a bot's container (`docker exec`). It prints the installed
 `hive-surfaces` version as JSON and exits 0, or exits 1 when the package is not

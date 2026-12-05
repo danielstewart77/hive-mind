@@ -96,16 +96,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "id", "tool_name", "caller_mind", "params_json", "status",
         "created_at", "expires_at", "decided_at", "tool_method", "tool_path",
         "tool_body", "outcome_ok", "outcome_status", "outcome_body",
-        "outcome_at", "decided_by", "announce_state", "announce_text",
-        "announce_detail", "announce_at", "owner", "connection_id"),
+        "outcome_at", "decided_by"),
     "tools.sudo_grants": (
-        "id", "tool_name", "caller_mind", "granted_at", "expires_at", "owner",
-        "connection_id"),
-    #: A person's own connected Google and LinkedIn (step 27). `token` is the
-    #: sign-in itself and is private: only the operation that uses it names it.
-    "tools.connections": (
-        "id", "person_id", "service", "token", "account", "connected_at",
-        "refreshed_at", "broken_at", "broken_reason"),
+        "id", "tool_name", "caller_mind", "granted_at", "expires_at"),
     "tools.tool_hitl_settings": ("tool_name", "mode", "sudo_timeout_minutes"),
     "tools.users": (
         "id", "username", "password_hash", "is_admin", "created_at",
@@ -257,9 +250,6 @@ PRIVATE: dict[str, frozenset[str]] = {
     #: bearer digest a caller authenticates with, and a password hash.
     "tools.api_tokens": frozenset({"token_hash"}),
     "tools.users": frozenset({"password_hash"}),
-    #: A person's sign-in at Google or LinkedIn. Reading it is acting as that
-    #: person at a third party; the listing the hive site shows leaves it out.
-    "tools.connections": frozenset({"token"}),
     #: What a gated call was actually called with. The approvals queue is a
     #: listing, and these two are the captured request body of every tool
     #: call a person was asked to approve — on live data the newest fifty
@@ -271,7 +261,7 @@ PRIVATE: dict[str, frozenset[str]] = {
     #: answered, which for a browser or a mail read can be a page of text,
     #: and the queue shows none of it. `request_outcome` names it.
     "tools.hitl_requests": frozenset({"params_json", "tool_body",
-                                      "outcome_body", "announce_text"}),
+                                      "outcome_body"}),
     #: The 4096 floats. Private because no caller reading memories wants
     #: them: lucent has never returned an embedding, and a listing that
     #: included one hands back 4096 numbers per row, as a 50,000-character
@@ -306,7 +296,6 @@ GENERATED: dict[str, frozenset[str]] = {
     "tools.api_tokens": frozenset({"id"}),
     "tools.sudo_grants": frozenset({"id"}),
     "tools.users": frozenset({"id"}),
-    "tools.connections": frozenset({"id"}),
     "board.design_notices": frozenset({"id"}),
     "board.work_item_attachments": frozenset({"id"}),
     "board.roles": frozenset({"id"}),

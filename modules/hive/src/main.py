@@ -9,7 +9,6 @@ import base64
 import hashlib
 import ipaddress
 import json
-import hmac
 import logging
 import os
 import re
@@ -47,7 +46,6 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import auth
 import features
 import hive_errors
-import connected_accounts
 import console_access
 import credential_registry
 import dashboard_data
@@ -77,7 +75,6 @@ import skill_submissions
 import sentinel_review
 import sso
 import store
-import hive_data
 from hive_data import core
 from hive_data.errors import HiveDataError, ValueRefused
 from auth import (
@@ -5939,190 +5936,11 @@ async def approval_decision(request: Request, request_id: str, action: str = For
         "POST", f"/hitl/{urllib.parse.quote(request_id, safe='')}/respond",
         {"action": action})
     notice = ""
-    if response.status_code == 200 and response.json().get("note"):
-        notice = str(response.json()["note"])
     if response.status_code == 409:
         notice = "This request was already decided or has expired; nothing was changed."
-    elif response.status_code == 503:
-        notice = ("Something failed while the hive checked your answer, so it "
-                  "was not recorded. Nothing ran. Try again in a moment, and "
-                  "tell an administrator if it keeps failing.")
     elif response.status_code >= 400 and response.status_code not in (403, 404):
         notice = f"The tools refused the decision ({response.status_code})."
     return await _approval_page(request, request_id, notice=notice)
-
-
-# ── A person's own Google and LinkedIn (feature 981, story 942) ─────────
-# Everything here is the signed-in person's own: there is no route that takes
-# another person's name except the administrator's read-only view, and no
-# route a mind's key reaches. What is kept, and where, is connected_accounts.py.
-
-_CONNECT_NOTICES = {
-    "connected": "Connected.",
-    "disconnected-google": (
-        "Disconnected. Your minds are refused from their next request, and the "
-        "hive has deleted its copy of your Google sign-in. Google has not been "
-        "told: the hive still shows as having access in your Google account "
-        "under third-party access, until you remove it there yourself."),
-    "disconnected-linkedin": (
-        "Disconnected. Your minds are refused from their next request, and the "
-        "hive has deleted its copy of your LinkedIn sign-in. LinkedIn has not "
-        "been told: the hive still shows as having access in your LinkedIn "
-        "settings under permitted services, until you remove it there yourself."),
-}
-
-
-async def _connections_page(request: Request, user: dict, *, person: str,
-                            notice: str = "", error: str = "", status: int = 200):
-    from hive_data import tools as tools_ops
-
-    row = await core.get_user(auth.normalize_username(person))
-    if row is None:
-        raise HTTPException(status_code=404, detail="No such person.")
-    rows = await tools_ops.connections_of(int(row["id"]))
-    own = auth.normalize_username(person) == auth.normalize_username(
-        str(user.get("username") or ""))
-    response = await _console_page(
-        request, "connections.html", accounts=connected_accounts.summary(rows),
-        person=row["username"], own=own, notice=notice, error=error)
-    response.status_code = status
-    return response
-
-
-@app.get("/connections", response_class=HTMLResponse)
-async def connections_page(request: Request, person: str = "", notice: str = ""):
-    user = await get_current_user_from_request(request)
-    if not user:
-        return _login_redirect_for(request)
-    mine = auth.normalize_username(str(user.get("username") or ""))
-    wanted = auth.normalize_username(person) or mine
-    if wanted != mine and not user.get("is_admin"):
-        # Someone else's connections are not shown, and not described.
-        raise HTTPException(
-            status_code=403,
-            detail="Only an administrator can open another person's connections.")
-    return await _connections_page(
-        request, user, person=wanted, notice=_CONNECT_NOTICES.get(notice, ""))
-
-
-def _connect_provider_or_404(name: str) -> str:
-    if name not in connected_accounts.PROVIDERS:
-        raise HTTPException(status_code=404, detail="No such account to connect.")
-    return name
-
-
-@app.post("/connections/{name}/connect", response_class=HTMLResponse)
-async def connections_connect(request: Request, name: str):
-    user = await get_current_user_from_request(request)
-    if not user:
-        return _login_redirect_for(request)
-    key = _connect_provider_or_404(name)
-    config = connected_accounts.provider(key)
-    if config is None:
-        return await _connections_page(
-            request, user, person=str(user["username"]),
-            error=connected_accounts.not_set_up(key), status=409)
-    location, flow = connected_accounts.begin(config)
-    flow["person"] = auth.normalize_username(str(user["username"]))
-    response = RedirectResponse(url=location, status_code=303)
-    response.set_cookie(
-        connected_accounts.FLOW_COOKIE, await auth.sign_flow(flow),
-        max_age=connected_accounts.FLOW_MAX_AGE, path=connected_accounts.FLOW_PATH,
-        httponly=True, secure=auth.request_is_https(request), samesite="lax")
-    return response
-
-
-@app.get("/connections/{name}/callback", response_class=HTMLResponse)
-async def connections_callback(request: Request, name: str, code: str = "",
-                               state: str = "", error: str = ""):
-    from hive_data import tools as tools_ops
-
-    user = await get_current_user_from_request(request)
-    if not user:
-        return _login_redirect_for(request)
-    key = _connect_provider_or_404(name)
-    me = auth.normalize_username(str(user["username"]))
-    config = connected_accounts.provider(key)
-    flow = await auth.read_flow(
-        request.cookies.get(connected_accounts.FLOW_COOKIE, ""))
-
-    async def refused(message: str, status: int = 400, *, ours: bool = True):
-        page = await _connections_page(request, user, person=me, error=message,
-                                       status=status)
-        if ours:
-            # The person's own flow has ended. A callback that was not theirs
-            # leaves it alone, so a stray request cannot end a real one.
-            page.delete_cookie(connected_accounts.FLOW_COOKIE,
-                               path=connected_accounts.FLOW_PATH)
-        return page
-
-    if config is None:
-        return await refused(connected_accounts.not_set_up(key), 409)
-    if (not flow or flow.get("provider") != key or not state
-            or not hmac.compare_digest(str(flow.get("state")).encode(),
-                                       state.encode())
-            or flow.get("person") != me):
-        # Not started from this browser by this person: nothing is connected.
-        return await refused(
-            f"That {connected_accounts.NAME[key]} sign-in was not started by "
-            "you from this browser, so nothing was connected. Start again "
-            "from Connect.", ours=False)
-    if error or not code:
-        return await refused(
-            f"{connected_accounts.NAME[key]} did not give access "
-            f"({error or 'cancelled'}), so nothing was connected.")
-    try:
-        token, account = await connected_accounts.finish(
-            config, code, str(flow.get("verifier")))
-    except connected_accounts.ConnectFailed as exc:
-        log_event(log, "connections.connect.failed", level=logging.WARNING,
-                  **_actor_fields(user), provider=key, reason=str(exc)[:200])
-        return await refused(str(exc), 502)
-    person_row = await core.get_user(me)
-    now = int(time.time())
-    try:
-        async with hive_data.transaction() as unit:
-            for service in connected_accounts.ACCOUNTS[key]:
-                await tools_ops.save_connection(
-                    int(person_row["id"]), service, token, account, now,
-                    unit=unit)
-    except HiveDataError as exc:
-        log_event(log, "connections.save.failed", level=logging.ERROR,
-                  **_actor_fields(user), provider=key, reason=type(exc).__name__)
-        return await refused(
-            "The connection was made but could not be saved, so nothing is "
-            "connected. Try again; if it keeps failing, tell the person who "
-            "runs the hive.", 500)
-    log_event(log, "connections.connected", **_actor_fields(user), provider=key)
-    response = RedirectResponse(url="/connections?notice=connected", status_code=303)
-    response.delete_cookie(connected_accounts.FLOW_COOKIE,
-                           path=connected_accounts.FLOW_PATH)
-    return response
-
-
-@app.post("/connections/{name}/disconnect", response_class=HTMLResponse)
-async def connections_disconnect(request: Request, name: str):
-    from hive_data import tools as tools_ops
-
-    user = await get_current_user_from_request(request)
-    if not user:
-        return _login_redirect_for(request)
-    key = _connect_provider_or_404(name)
-    row = await core.get_user(auth.normalize_username(str(user["username"])))
-    try:
-        async with hive_data.transaction() as unit:
-            for service in connected_accounts.ACCOUNTS[key]:
-                await tools_ops.remove_connection(int(row["id"]), service,
-                                                  unit=unit)
-    except HiveDataError as exc:
-        log_event(log, "connections.disconnect.failed", level=logging.ERROR,
-                  **_actor_fields(user), provider=key, reason=type(exc).__name__)
-        return await _connections_page(
-            request, user, person=str(user["username"]), status=500,
-            error="Could not disconnect just now, so it is still connected. "
-                  "Try again.")
-    log_event(log, "connections.disconnected", **_actor_fields(user), provider=key)
-    return RedirectResponse(url=f"/connections?notice=disconnected-{key}", status_code=303)
 
 
 # Curate and export walk the whole corpus; on a corpus of ~9k turns curation

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 
-from auth_api import the_account
 from hitl import hitl_gate
 from schemas import CalendarCreateRequest
 
@@ -20,19 +20,50 @@ SCOPES = ["https://www.googleapis.com/auth/calendar"]
 
 
 def _get_calendar_service() -> Any:
-    """Build and return a Calendar API service on the Google account of the
-    mind's owner, or None. The account is the one the gate named for this
-    call; see `tools.gmail._get_gmail_service`."""
+    """Build and return an authenticated Calendar API service, or None."""
     try:
+        from google.auth.exceptions import RefreshError
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
-
-        import connections
     except ImportError:
         log.error("Google API libraries not installed")
         return None
 
+    token_paths = [
+        Path("credentials/calendar_token.json"),
+        Path.home() / ".gmail-mcp" / "calendar_token.json",
+    ]
+
+    creds = None
+    for path in token_paths:
+        if path.exists():
+            try:
+                creds = Credentials.from_authorized_user_file(str(path), SCOPES)
+            except Exception as e:
+                log.error("Could not read Calendar token from %s: %s", path, e)
+                return None
+            break
+
+    if creds is None:
+        log.error("No Calendar token found")
+        return None
+
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            for path in token_paths:
+                if path.exists():
+                    try:
+                        path.write_text(creds.to_json())
+                    except OSError:
+                        log.warning("Could not persist refreshed token to %s", path)
+                    break
+        except RefreshError:
+            log.error("Calendar refresh token expired")
+            return None
+
     try:
-        creds = connections.google_credentials(the_account().token, SCOPES)
         return build("calendar", "v3", credentials=creds)
     except Exception as e:
         log.error("Failed to build Calendar service: %s", e)
@@ -76,7 +107,7 @@ async def list_events(
     time_max: str = "",
     max_results: int = 25,
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_list_events", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_list_events")),
 ) -> Any:
     """List/search calendar events."""
     service = _get_calendar_service()
@@ -114,7 +145,7 @@ async def list_events(
 async def get_event(
     event_id: str,
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_get_event", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_get_event")),
 ) -> Any:
     """Get a single calendar event by ID."""
     service = _get_calendar_service()
@@ -131,7 +162,7 @@ async def get_event(
 
 @router.get("/list")
 async def list_calendars(
-    caller: str = Depends(hitl_gate("calendar_list", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_list")),
 ) -> Any:
     """List all calendars the user has access to."""
     service = _get_calendar_service()
@@ -160,7 +191,7 @@ async def check_availability(
     time_min: str = Query(...),
     time_max: str = Query(...),
     calendar_ids: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_check_availability", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_check_availability")),
 ) -> Any:
     """Check free/busy availability."""
     service = _get_calendar_service()
@@ -195,7 +226,7 @@ async def check_availability(
 @router.post("/events")
 async def create_event(
     body: CalendarCreateRequest,
-    caller: str = Depends(hitl_gate("calendar_create_event", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_create_event")),
 ) -> Any:
     """Create a new calendar event."""
     service = _get_calendar_service()
@@ -237,7 +268,7 @@ async def create_event(
 async def quick_add(
     text: str = Query(...),
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_quick_add", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_quick_add")),
 ) -> Any:
     """Create an event from natural language."""
     service = _get_calendar_service()
@@ -269,7 +300,7 @@ async def update_event(
     location: str = "",
     timezone: str = "",
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_update_event", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_update_event")),
 ) -> Any:
     """Update an existing calendar event."""
     service = _get_calendar_service()
@@ -316,7 +347,7 @@ async def update_event(
 async def delete_event(
     event_id: str,
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_delete_event", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_delete_event")),
 ) -> Any:
     """Delete a calendar event."""
     service = _get_calendar_service()
@@ -340,7 +371,7 @@ async def invite_to_event(
     event_id: str,
     attendee_emails: str = Query(...),
     calendar_id: str = "primary",
-    caller: str = Depends(hitl_gate("calendar_invite", service="calendar")),
+    caller: str = Depends(hitl_gate("calendar_invite")),
 ) -> Any:
     """Add attendees to an existing event."""
     emails = [e.strip() for e in attendee_emails.split(",") if e.strip()]

@@ -15,13 +15,12 @@ once, on top of these operations.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import os
 from typing import Any
 
 import hive_data
-from hive_data import broker_ops, core, tools
+from hive_data import core, tools
 
 #: The variable naming the database. Without it there is nothing to open.
 DSN_VAR = "HIVE_DATABASE_URL"
@@ -201,128 +200,6 @@ async def mind_owner(name: str) -> str | None:
     return None
 
 
-async def person(username: str) -> Row | None:
-    """The account of the person `username`, or None; disabled ones included,
-    so the caller can say a person is switched off rather than missing."""
-    wanted = username.strip().lower()
-    for row in await core.list_users(unit=_live()):
-        if str(row["username"]).strip().lower() == wanted:
-            return row
-    return None
-
-
-# -------------------------------------------------------------- connections
-#
-# A person's own Google and LinkedIn (step 27). The sign-in is read here, for
-# the tools to act as that person, and nowhere else.
-
-class ConnectionStopped(Exception):
-    """A connection that cannot be renewed because the account has expired it
-    or the person withdrew it. Carries the plain reason."""
-
-
-async def connection(person_id: int, service: str) -> Row | None:
-    return await tools.connection(person_id, service, unit=_live())
-
-
-async def break_connection(connection_id: int, reason: str) -> int:
-    import time
-    return int((await tools.break_connection(
-        connection_id, int(time.time()), reason, unit=_live()))["rows"])
-
-
-async def renewed_connection(person_id: int, service: str, fresh, renew
-                             ) -> Row | None:
-    """The person's connection, renewed if `fresh` says it is not.
-
-    One renewal at a time for one person's one account, under a lock the
-    database holds: LinkedIn hands back a new renewal token each time and the
-    old one stops working, so two minds of one person renewing at the same
-    moment would leave the connection holding a token already spent. The
-    second waits, reads what the first wrote, finds it fresh and uses it.
-
-    `renew` is given the row and answers the new sign-in as text, or raises
-    `ConnectionStopped` with the plain reason; the connection is then marked
-    stopped (in a write of its own, so the rollback does not take it back)
-    and the exception goes on to the caller.
-    """
-    import time
-    stopped: ConnectionStopped | None = None
-    row: Row | None = None
-    rotated = False
-    try:
-        async with transaction():
-            await _live().hold(f"tools:connection:{person_id}:{service}")
-            row = await tools.connection(person_id, service, unit=_live())
-            if row is None or row["broken_at"] is not None or fresh(row):
-                return row
-            new = await renew(row)
-            rotated = _renewal_token(new) != _renewal_token(row["token"])
-            try:
-                kept = await tools.refresh_connection(
-                    row["id"], new, int(time.time()), unit=_live())
-            except Exception as exc:  # noqa: BLE001 - said in words below
-                if rotated:
-                    # The account handed back a new renewal token and the old
-                    # one no longer works; the new one was not kept. Trying
-                    # again would only be refused, so the connection is
-                    # stopped now, with the reason, and the person and the
-                    # mind are told it rather than "try again".
-                    raise ConnectionStopped(
-                        "the account renewed it but the hive could not save "
-                        "the new sign-in, so the old one no longer works") from exc
-                raise
-            if int(kept["rows"]) != 1:
-                # Disconnected (or made again) while this renewal ran: the
-                # call that waited on it does not go on.
-                return None
-            return {**row, "token": new}
-    except ConnectionStopped as exc:
-        stopped = exc
-    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
-        # The commit itself failed, or the call was cancelled mid-renewal.
-        if not rotated:
-            raise
-        if isinstance(exc, asyncio.CancelledError):
-            await asyncio.shield(_break_in_words(row))
-            raise
-        # The account renewed and handed back a new renewal token, and the
-        # write did not commit: the old one is spent and the new one is gone.
-        stopped = ConnectionStopped(
-            "the account renewed it but the hive could not save the new "
-            "sign-in, so the old one no longer works")
-        stopped.__cause__ = exc
-    assert row is not None
-    try:
-        await break_connection(int(row["id"]), str(stopped))
-    except Exception:  # noqa: BLE001 - said in the log; the mind is told below
-        import logging
-        logging.getLogger(__name__).error(
-            "could not mark connection %s stopped (%s)", row["id"], stopped,
-            exc_info=True)
-    raise stopped
-
-
-async def _break_in_words(row: Row) -> None:
-    try:
-        await break_connection(int(row["id"]), (
-            "the account renewed it but the hive could not save the new "
-            "sign-in, so the old one no longer works"))
-    except Exception:  # noqa: BLE001
-        import logging
-        logging.getLogger(__name__).error(
-            "could not mark connection %s stopped", row["id"], exc_info=True)
-
-
-def _renewal_token(sign_in: Any) -> Any:
-    """The renewal token inside a stored sign-in, or None when unreadable."""
-    import json
-    try:
-        return json.loads(str(sign_in)).get("refresh_token")
-    except Exception:  # noqa: BLE001
-        return None
-
-
 # ------------------------------------------------------------------- tokens
 
 async def create_token(name: str, token_hash: str, created_at: int) -> None:
@@ -387,13 +264,11 @@ async def seed_setting(tool_name: str, mode: str,
 async def create_request(request_id: str, tool_name: str, caller_mind: str,
                          params_json: str, created_at: int, expires_at: int,
                          tool_method: str | None, tool_path: str | None,
-                         tool_body: str | None, owner: str | None = None,
-                         connection_id: int | None = None) -> None:
+                         tool_body: str | None) -> None:
     await tools.create_request(
         request_id, tool_name, caller_mind, params_json, created_at,
         expires_at, tool_method=tool_method, tool_path=tool_path,
-        tool_body=tool_body, owner=owner, connection_id=connection_id,
-        unit=_live())
+        tool_body=tool_body, unit=_live())
 
 
 async def request(request_id: str) -> Row | None:
@@ -441,47 +316,16 @@ async def run_out(request_id: str, now: int) -> int:
                                             unit=_live()))["rows"])
 
 
-# ------------------------------------------------------------ announcements
-
-async def announcement_chat(mind: str) -> Row:
-    """Where a notice for the person who owns `mind` can go, on that mind's
-    own bot: `{"owner", "chat_ref", "reason"}`. The chat is the gateway's
-    record, read through the shared data package; the tools hold none."""
-    return await broker_ops.announcement_chat(mind, unit=_live())
-
-
-async def announce_request(request_id: str, text: str,
-                           cannot: str | None = None) -> None:
-    await tools.announce_request(request_id, text, cannot=cannot,
-                                 unit=_live())
-
-
-async def settle_announcement(request_id: str, delivered: bool,
-                              detail: str | None = None) -> int:
-    """Close a notice that was never confirmed; report how many changed."""
-    return int((await tools.settle_announcement(
-        request_id, delivered, detail, unit=_live()))["rows"])
-
-
-async def unconfirm_stuck_announcements(now: int) -> list[Row]:
-    """Record notices the bot took and never reported on as unconfirmed."""
-    return await tools.unconfirm_stuck_announcements(now, unit=_live())
-
-
 # ------------------------------------------------------------------- grants
 
-async def active_grant(tool_name: str, caller_mind: str, now: int,
-                       owner: str | None = None,
-                       connection_id: int | None = None) -> Row | None:
-    """A sudo grant still live at `now`, for this mind and this tool, made for
-    this owner and this connected account."""
-    return await tools.active_grant(tool_name, caller_mind, now, owner=owner,
-                                    connection_id=connection_id, unit=_live())
+async def active_grant(tool_name: str, caller_mind: str,
+                       now: int) -> Row | None:
+    """A sudo grant still live at `now`, for this mind and this tool."""
+    return await tools.active_grant(tool_name, caller_mind, now,
+                                    unit=_live())
 
 
 async def grant_sudo(tool_name: str, caller_mind: str, granted_at: int,
-                     expires_at: int, owner: str | None = None,
-                     connection_id: int | None = None) -> None:
+                     expires_at: int) -> None:
     await tools.grant_sudo(tool_name, caller_mind, granted_at, expires_at,
-                           owner=owner, connection_id=connection_id,
                            unit=_live())
