@@ -54,9 +54,15 @@ def shipped_version(steps_dir) -> int:
     import re
     from pathlib import Path
     folder = Path(steps_dir)
-    found = [int(m[1]) for p in folder.iterdir() if (m := re.match(r"(\d+)_", p.name))] \
-        if folder.is_dir() else []
-    return max(found, default=0)
+    if not folder.is_dir():
+        raise StepFailed(f"the checkout ships no database steps folder at {folder}, so it cannot "
+                         "be told whether the hive-comms image is current. Check that the "
+                         "hive-mind checkout the installer uses is whole, then run it again.")
+    found = [int(m[1]) for p in folder.iterdir() if (m := re.match(r"(\d+)_", p.name))]
+    if not found:
+        raise StepFailed(f"{folder} holds no database steps, so the checkout is not whole. "
+                         "Check the hive-mind checkout the installer uses, then run it again.")
+    return max(found)
 
 
 def known_version(report: dict) -> int:

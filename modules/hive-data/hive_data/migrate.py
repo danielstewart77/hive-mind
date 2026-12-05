@@ -568,7 +568,7 @@ async def _rehearse(connection, step: Step, board_owner: str | None
     The rehearsal runs the step's `ALTER TABLE` and so briefly takes the
     strongest lock on `board.work_items` (waiting at most the step's own ten
     seconds for it) before the rollback. If the database refuses that (lock
-    not got, read-only or unprivileged role) the answer is a notice saying the
+    not got, read-only or unprivileged role) the answer is a problem saying the
     rehearsal could not run, never a "would refuse".
     """
     present = await connection.fetchval(
@@ -614,7 +614,8 @@ def _could_not_rehearse(step: Step, error: Exception) -> str:
         return (f"{what}: the table is locked by another session ({why}). "
                 "Nothing was checked, including the owner name. Wait until "
                 "the console and the gateway are quiet, then run check again.")
-    if isinstance(error, asyncpg.InsufficientPrivilegeError):
+    if isinstance(error, (asyncpg.InsufficientPrivilegeError,
+                                asyncpg.ReadOnlySQLTransactionError)):
         return (f"{what}: this database account may not alter the table "
                 f"({why}). Nothing was checked, including the owner name, "
                 "and apply would be refused. Run check with the account "
