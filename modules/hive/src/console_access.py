@@ -152,12 +152,25 @@ BOARD = "board"
 BOARD_PLANNER = "board_planner"
 ROLES = "roles"
 
+async def owner_of_mind_or_pending_rename(key: str) -> str | None:
+    """The owner of a mind by its registry entry; when the registry has nothing
+    under the address (a mind is nowhere in it while its rename is under way),
+    the owner the unfinished rename records. A mind the registry does hold is
+    never answered from the record, so a name another mind now holds is that
+    mind's."""
+    owner = await owner_of_mind(key)
+    if owner is not None:
+        return owner
+    import mind_rename
+    return mind_rename.owner_of_pending(key)
+
+
 # ── the table ──────────────────────────────────────────────────────────
 
 TABLE = RouteTable(
     resolvers={
         "name": owner_of_mind,
-        "mind_id": owner_of_mind,
+        "mind_id": owner_of_mind_or_pending_rename,
         "session_id": owner_of_session,
         "request_id": requester_of,
     },

@@ -18,6 +18,7 @@ import configuration_data
 import holder_credentials
 import mind_mounts
 import mind_creation
+import mind_key_files
 import mind_runtime
 from fastapi import HTTPException
 import provider_data
@@ -78,13 +79,151 @@ def latest(mind_id):
     return max(records, key=lambda row: row['created_at']) if records else None
 
 
+async def lookup(key, user):
+    """The newest rename of the mind the page's address names (its id or its
+    name). A mind that is in the registry is found there and answers by its id
+    only, so a different mind that now carries a name an earlier mind held never
+    shows that mind's rename. Only when the registry has nothing under the
+    address (it is mid-change) is the record asked, by the names it holds, and
+    then only for its owner or an administrator."""
+    row = await core.get_mind_by_id_or_name(key)
+    if row:
+        return latest(row['mind_id'])
+    records = [json.loads(path.read_text()) for path in RENAME_DIR.glob('*.json')]
+    allowed = bool(user.get('is_admin')) if user else False
+    records = [r for r in records if key in (r['mind_id'], r.get('old'), r.get('new'))
+               and (allowed or (user and r.get('owner') == user.get('username')))]
+    return max(records, key=lambda r: r['created_at']) if records else None
+
+
+def owner_of_pending(key):
+    """Who owns the mind whose rename is under way and is addressed by `key` (its
+    id, its old name or its new name), or None when no unfinished rename names
+    it. The gate asks this only when the registry has nothing under the address,
+    which is how a mind looks while it is being moved; it answers with the owner
+    and the gate still compares that owner with the person asking."""
+    for path in RENAME_DIR.glob('*.json'):
+        row = json.loads(path.read_text())
+        if row['status'] not in FINAL and key in (row['mind_id'], row.get('old'), row.get('new')):
+            return str(row.get('owner') or '').strip().lower() or None
+    return None
+
+
 def reserved(name):
     return any(row['status'] not in FINAL and name in (row['old'], row['new'])
                for row in (json.loads(path.read_text()) for path in RENAME_DIR.glob('*.json')))
 
 
 def public(operation):
-    return {key: operation[key] for key in ('operation_id', 'mind_id', 'old', 'new', 'status', 'detail', 'hitl_request_id') if key in operation}
+    return {key: operation[key] for key in ('operation_id', 'mind_id', 'old', 'new', 'status', 'detail', 'hitl_request_id', 'key_folder_note') if key in operation}
+
+
+def _words(exc):
+    """Why something failed, in a sentence a person can read: the text of the
+    error, never a credential (nothing here ever puts one in an error)."""
+    text = str(exc).strip().rstrip('.')
+    return text if text else type(exc).__name__
+
+
+def _key_names(name):
+    return (('key', False), ('inference-key', True))
+
+
+def prepare_key_folder(new):
+    """The destination's key folder must be clear before a rename is accepted.
+
+    A failed try can leave an empty folder under the new name (Docker makes
+    one, owned by root, when a container is started with a mount that is not
+    there). An empty one is removed; one with anything in it, or one that
+    cannot be removed, refuses the rename with the reason, and nothing has been
+    changed. The caller makes no change before this answers."""
+    if not mind_key_files.configured():
+        return
+    folder = mind_key_files.folder(new)
+    if not os.path.lexists(folder):
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f'{folder} is in the way of the new name and is not a folder; remove it on the host, then try again')
+    try:
+        entries = list(folder.iterdir())
+    except OSError as exc:
+        raise ValueError(f'The key folder {folder} left from an earlier try could not be looked into ({_words(exc)}); remove it on the host, then try again') from None
+    if entries:
+        raise ValueError(f'A key folder named {new} already exists and is not empty, so this name is taken by something else; choose another name')
+    try:
+        folder.rmdir()
+    except OSError as exc:
+        raise ValueError(f'An empty key folder for {new}, left from an earlier try, could not be removed ({_words(exc)}); remove {folder} on the host, then try again') from None
+
+
+def copy_key_folder(operation):
+    """Give the renamed mind its key where its new compose line looks for it.
+
+    This console holds the key root and the tools service does not, so the
+    copy is made here, with the key's own owner and modes (`mind_key_files`),
+    before the tools stop the original. The original stays where it is until
+    the rename is committed, so the original mind can always be started again.
+    Returns whether a folder was made."""
+    old, new = operation['old'], operation['new']
+    if not mind_key_files.configured() or old not in mind_key_files.names():
+        return False
+    made = False
+    try:
+        for name, inference in _key_names(old):
+            value = mind_key_files.read(old, inference=inference)
+            if value:
+                mind_key_files.write(new, value, inference=inference)
+                made = True
+    except mind_key_files.KeyFileError as exc:
+        remove_new_key_folder(operation, made_here=True)
+        raise ValueError(f'This mind\'s key could not be copied to the new name: {_words(exc)}') from None
+    return made
+
+
+def remove_new_key_folder(operation, made_here=False):
+    """Take the copy away again when the rename is undone. Only a folder this
+    rename made is removed."""
+    if not (made_here or operation.get('key_folder') in ('copying', 'copied')):
+        return
+    mind_key_files.remove(operation['new'])
+    if os.path.lexists(mind_key_files.folder(operation['new'])):
+        raise ValueError(f'The new name\'s key folder could not be removed from {mind_key_files.folder(operation["new"])}')
+
+
+def finish_key_folder(operation):
+    """A rename that is committed: the mind runs from its copy, so the old key
+    folder is a key nothing mounts. It is removed here, wherever the rename is
+    seen to be committed (the step itself, or a later recovery after the site
+    stopped), and when it cannot be removed the record says so and where the
+    folder is, so the page shows it. Safe to run again."""
+    if operation.get('key_folder') not in ('copying', 'copied'):
+        return
+    old = operation['old']
+    try:
+        mind_key_files.remove(old)
+        leftover = os.path.lexists(mind_key_files.folder(old))
+        problem = 'it is still there after the removal' if leftover else ''
+    except Exception as exc:  # noqa: BLE001 - said in the record, never fatal to a finished rename
+        leftover, problem = True, _words(exc)
+    if leftover:
+        operation['key_folder_note'] = (f'The old key folder {mind_key_files.folder(old)} could not be removed '
+                                        f'({problem}); it holds a copy of this mind\'s key, remove it on the host')
+    else:
+        operation['key_folder'] = 'moved'
+        operation.pop('key_folder_note', None)
+
+
+def _renamed_detail(operation):
+    notes = [operation.get(name) for name in ('key_folder_note', 'start_copies_note') if operation.get(name)]
+    return 'Renamed. Everything else was preserved' + ''.join(f'. {note}' for note in notes)
+
+
+def _note_start_copies(operation, tools):
+    """The tools could not remove the copies of the start files they kept for
+    the undo (hook and settings files, no key): said on the page of a rename
+    that succeeded, where a person sees it."""
+    if tools.get('leftover'):
+        operation['start_copies_note'] = str(tools['leftover']) + '; remove them on the host'
 
 
 async def _request(method, url, headers, body=None, params=None, timeout=15):
@@ -187,6 +326,7 @@ async def request_rename(mind_id, new, user, key):
             raise ValueError('Rename requires a Mind managed by this Hive’s local stack')
         if await asyncio.to_thread(configuration_data.name_is_a_host_already, new):
             raise ValueError('That name already addresses another host on the Hive network')
+        await asyncio.to_thread(prepare_key_folder, new)
         operation = {'operation_id': str(uuid.uuid4()), 'mind_id': mind_id,
                      'old': row['name'], 'new': new, 'owner': row['owner'],
                      'requester': user['username'], 'created_at': time.time(),
@@ -211,18 +351,42 @@ async def request_rename(mind_id, new, user, key):
         return public(operation)
 
 
-async def _recover(operation, detail, key):
-    operation.update(status='recovering', detail=detail)
+def _reason(tools):
+    """What the tools recorded as the cause of a failed step, in their words
+    (a sentence this service wrote or the system's error text; never Docker's
+    output, which the tools do not relay)."""
+    parts = []
+    if tools.get('failure'):
+        parts.append(str(tools['failure']))
+    if tools.get('leftover'):
+        parts.append(str(tools['leftover']))
+    if tools.get('left_alone'):
+        parts.append('Left as they were, because they lead outside the mind\'s own folder: '
+                     + ', '.join(str(p) for p in tools['left_alone']) + '.')
+    if tools.get('problems'):
+        parts.append('Undoing it: ' + '; '.join(str(p) for p in tools['problems']))
+    return ' '.join(parts)
+
+
+async def _recover(operation, detail, key, why=''):
+    """Undo a rename that did not finish and say, in the record the page shows,
+    what failed and why. `why` is what the caller knows; the tools' own record
+    of the failure is added when it is there. Nothing is dropped quietly: a
+    reason that could not be found is said as that."""
+    operation.update(status='recovering', detail=detail + ('. ' + why if why else ''))
     save(operation)
     try:
         try:
             tools = await _tools(operation, 'GET', key)
         except RenameServiceError as exc:
             if exc.status == 404 and not operation.get('gate_prepared'):
-                operation.update(status='failed', detail=detail + '. The original Mind was unchanged')
+                operation.update(status='failed', detail=detail + ('. ' + why if why else '') + '. The original Mind was unchanged')
                 save(operation)
                 return public(operation)
             raise
+        said = _reason(tools)
+        if said:
+            why = (why + ' ' if why else '') + said
         if tools['stage'] == 'committed':
             # Confirmation landed before the website lost its response. This
             # is a completed rename, never a reason to undo somebody’s Mind.
@@ -230,19 +394,31 @@ async def _recover(operation, detail, key):
             if row['name'] != operation['new']:
                 raise ValueError('The confirmed host rename disagrees with the registry')
             await _broker(operation, 'release', key)
-            operation.update(status='success', detail='Renamed. Everything else was preserved')
+            await asyncio.to_thread(finish_key_folder, operation)
+            _note_start_copies(operation, tools)
+            operation.update(status='success', detail=_renamed_detail(operation))
         else:
             row = await core.get_mind(operation['mind_id'])
             if row['name'] == operation['new']:
                 async with provider_data._LOCK:
                     await core.rename_mind(operation['mind_id'], operation['new'], operation['old'])
-            await _tools(operation, 'POST', key, '/rollback')
+            undone = await _tools(operation, 'POST', key, '/rollback')
+            # What the undo itself found (the renamed container's state, kept
+            # before it was removed) is part of the reason.
+            more = _reason(undone)
+            if more and more not in why:
+                why = (why + ' ' if why else '') + more
             if tools['stage'] not in ('reserved', 'authorized', 'cancelled'):
                 await _runtime(operation, operation['old'])
+            await asyncio.to_thread(remove_new_key_folder, operation)
+            operation.pop('key_folder', None)
             await _broker(operation, 'release', key)
-            operation.update(status='failed', detail=detail + '. The original Mind was restored')
-    except (ValueError, OSError, KeyError):
-        operation.update(status='recovery_required', detail='Rename recovery is pending. The Mind remains protected; retry recovery from this page')
+            operation.update(status='failed', detail=detail + ('. ' + why if why else '. No reason was recorded; the tools\' record of this rename has none') + '. The original Mind was restored and is running')
+    except (ValueError, OSError, KeyError) as exc:
+        operation.update(status='recovery_required',
+                         detail='Rename recovery is pending (' + _words(exc) + '). '
+                                + ('It failed because: ' + why + '. ' if why else '')
+                                + 'The Mind remains protected; retry recovery from this page')
     save(operation)
     return public(operation)
 
@@ -297,6 +473,16 @@ async def advance(operation_id, key):
                 operation.update(status='transitioning', detail='Moving this Mind and restarting its runtime')
                 operation['gate_prepared'] = True
                 save(operation)
+                if operation.get('key_folder') not in ('copying', 'copied'):
+                    # Recorded before the copy is made: a stop in between is
+                    # then undone or finished, never forgotten.
+                    operation['key_folder'] = 'copying'
+                    save(operation)
+                    if await asyncio.to_thread(copy_key_folder, operation):
+                        operation['key_folder'] = 'copied'
+                    else:
+                        operation.pop('key_folder')
+                    save(operation)
                 tools = await _tools(operation, 'POST', key, '/continue')
                 stage = tools['stage']
             if stage == 'running':
@@ -307,19 +493,20 @@ async def advance(operation_id, key):
                     await core.rename_mind(operation['mind_id'], operation['old'], operation['new'])
                 operation.update(status='confirming', detail='Verifying the completed rename')
                 save(operation)
-                await _tools(operation, 'POST', key, '/confirm')
+                _note_start_copies(operation, await _tools(operation, 'POST', key, '/confirm'))
                 stage = 'committed'
             if stage == 'committed':
                 row = await core.get_mind(operation['mind_id'])
                 if row['name'] != operation['new']:
                     raise ValueError('The renamed runtime disagrees with the registry')
                 await _broker(operation, 'release', key)
-                operation.update(status='success', detail='Renamed. Everything else was preserved')
+                await asyncio.to_thread(finish_key_folder, operation)
+                operation.update(status='success', detail=_renamed_detail(operation))
                 save(operation)
                 return public(operation)
             return await _recover(operation, 'The host transition was interrupted', key)
-        except (ValueError, OSError, KeyError):
-            return await _recover(operation, 'The rename could not finish', key)
+        except (ValueError, OSError, KeyError) as exc:
+            return await _recover(operation, 'The rename could not finish', key, _words(exc))
 
 
 def waits_for(operation):

@@ -148,43 +148,9 @@ def test_rename_is_held_for_approval_then_runs_as_the_same_call_and_requires_idl
     assert not (project / 'minds/renamed').exists()
 
 
-def test_a_renamed_mind_takes_its_key_folder_with_it_and_mounts_it_by_its_new_name(project, tmp_path):
-    """Requirement 21: a mind's key is a file in a folder named for it. The
-    rename moves that folder and its compose line, so the console (which looks
-    the key up by name) and the container (which mounts it) both still find it,
-    and no other mind's folder is touched."""
-    from tools import mind_rename
-    keys = tmp_path / 'keys'
-    (keys / 'original').mkdir(parents=True)
-    (keys / 'original' / 'key').write_text('the-minds-key-0123456789\n')
-    (keys / 'other').mkdir()
-    (keys / 'other' / 'key').write_text('another-key-0123456789\n')
-    with (project / '.env').open('a') as stream:
-        stream.write(f'HOST_KEY_DIR={keys}\n')
-    compose_path = project / 'minds' / 'original' / 'container' / 'compose.yaml'
-    document = yaml.safe_load(compose_path.read_text())
-    document['services']['original']['volumes'].append('${HOST_KEY_DIR}/original:/run/mind-key:ro')
-    compose_path.write_text(yaml.safe_dump(document))
-
-    operation = mind_rename.reserve(project, 'op-k', 'uuid-kept', 'original', 'renamed', 'hive-site')
-    mind_rename.rename_files(project, operation)
-
-    assert (keys / 'renamed' / 'key').read_text() == 'the-minds-key-0123456789\n'
-    assert not (keys / 'original').exists()
-    assert (keys / 'other' / 'key').read_text() == 'another-key-0123456789\n'
-    service = yaml.safe_load((project / 'minds' / 'renamed' / 'container' / 'compose.yaml'
-                              ).read_text())['services']['renamed']
-    assert '${HOST_KEY_DIR}/renamed:/run/mind-key:ro' in service['volumes']
-
-    mind_rename.rollback_files(project, operation)
-
-    assert (keys / 'original' / 'key').read_text() == 'the-minds-key-0123456789\n'
-    assert not (keys / 'renamed').exists()
-
-
 # --- a failed rename leaves the mind running; the stack validates without the approver file (story 892) ---
 
-def _engine(project, monkeypatch, *, up_fails=False, fail_write=False):
+def _engine(project, monkeypatch, *, up_fails=False, fail_write=False, start_writes=None):
     """The docker engine, the one place the process stops being ours."""
     from tools import mind_rename
     state = {'original_running': True, 'calls': []}
@@ -202,6 +168,8 @@ def _engine(project, monkeypatch, *, up_fails=False, fail_write=False):
         elif command[1] == 'stop':
             state['original_running'] = False
         elif 'up' in command and up_fails:
+            if start_writes:
+                start_writes()   # the renamed mind's start-up command ran before it failed
             rc = 1
         elif command[1:3] == ['inspect', 'hive-mind-renamed']:
             rc = 1
@@ -287,24 +255,68 @@ def test_the_renamed_mind_is_validated_and_started_from_a_file_that_names_no_app
     assert mind_rename.load(project, 'op-b')['stage'] == 'running'
 
 
-def test_a_key_folder_that_cannot_be_moved_back_is_reported_and_the_original_mind_still_runs(
+def test_a_rename_that_fails_after_the_renamed_mind_started_leaves_nothing_of_the_new_name_in_the_files_the_mind_reads_at_start(
         project, monkeypatch):
+    """Story 892, 10:22 on 5 December: the renamed mind's start wrote its new
+    folder into the mind's hook file, the undo left those lines, and the mind
+    restarted over and over under its old name. The hook file here is a link,
+    and the start also writes a file in a folder nobody listed."""
     from tools import mind_rename
-    state = _engine(project, monkeypatch, up_fails=True)
+    mind = project / 'minds' / 'original'
+    (mind / '.dsh' / 'shared').mkdir(parents=True)
+    real = mind / '.dsh' / 'shared' / 'hooks.json'
+    original = json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command',
+        'command': 'python3 /usr/src/app/minds/original/.dsh/hooks/rotation_check.py'}]}]}}, indent=2) + '\n'
+    real.write_text(original)
+    (mind / '.dsh' / 'hooks.json').symlink_to('shared/hooks.json')
+    (mind / '.claude').mkdir()   # the first start under the new name creates its settings
+
+    def start_under_the_new_name():
+        folder = project / 'minds' / 'renamed'
+        text = (folder / '.dsh' / 'hooks.json').read_text()
+        (folder / '.dsh' / 'hooks.json').write_text(
+            text.replace('"Stop": [', '"Stop": [{"hooks": [{"type": "command", "command": '
+                         '"python3 /usr/src/app/minds/renamed/.dsh/hooks/rotation_check.py"}]},'))
+        (folder / '.claude' / 'settings.json').write_text('{"hooks": "/usr/src/app/minds/renamed/.claude"}')
+        (folder / '.dsh' / 'role-hooks' / 'deep').mkdir(parents=True)
+        (folder / '.dsh' / 'role-hooks' / 'deep' / 'hook.sh').write_text('. /usr/src/app/minds/renamed/.dsh/x\n')
+    state = _engine(project, monkeypatch, up_fails=True, start_writes=start_under_the_new_name)
     operation = _authorized(project)
-    real = mind_rename._move_key_folder
-    calls = []
 
-    def move_that_fails_back(root, old, new):
-        calls.append((old, new))
-        if len(calls) > 1:
-            raise PermissionError('Operation not permitted')
-        return real(root, old, new)
-    monkeypatch.setattr(mind_rename, '_move_key_folder', move_that_fails_back)
-
-    with pytest.raises(ValueError, match="key folder"):
+    with pytest.raises(ValueError):
         mind_rename.transition(project, operation)
 
+    assert (mind / '.dsh' / 'hooks.json').is_symlink()
+    assert real.read_text() == original
+    assert not (mind / '.claude' / 'settings.json').exists()
+    assert not (mind / '.dsh' / 'role-hooks' / 'deep' / 'hook.sh').exists()
+    assert not any(b'/minds/renamed/' in p.read_bytes() for p in mind.rglob('*') if p.is_file())
     assert state['original_running'] is True
-    saved = mind_rename.load(project, 'op-b')
-    assert saved['stage'] == 'recovering' and 'key folder' in ' '.join(saved['problems'])
+    assert mind_rename.load(project, 'op-b')['stage'] == 'rolled_back'
+    # The copies kept for the undo are gone once it has ended.
+    assert not (project / 'updates' / 'mind-renames' / 'op-b' / 'start-files').exists()
+
+
+def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_says_so(project, monkeypatch):
+    """A link in the start folders that leads out of the mind's folder reaches
+    something shared; the undo must not rewrite or delete it."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    (mind / '.dsh').mkdir()
+    shared = project / 'shared-hooks.json'
+    outside = '{"hook": "/usr/src/app/minds/renamed/.dsh/x"}'
+    shared.write_text(outside)
+    (mind / '.dsh' / 'hooks.json').symlink_to(shared)
+
+    def start_under_the_new_name():
+        (project / 'minds' / 'renamed' / '.dsh' / 'inside.json').write_text('/usr/src/app/minds/renamed/.dsh/')
+    state = _engine(project, monkeypatch, up_fails=True, start_writes=start_under_the_new_name)
+    operation = _authorized(project)
+
+    with pytest.raises(ValueError):
+        mind_rename.transition(project, operation)
+
+    assert shared.read_text() == outside
+    assert not (mind / '.dsh' / 'inside.json').exists()
+    assert state['original_running'] is True
+    assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])

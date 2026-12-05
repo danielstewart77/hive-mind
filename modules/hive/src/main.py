@@ -6289,13 +6289,13 @@ async def api_mind_rename(mind_id: str, request: Request, user: dict = Depends(r
 
 @app.get('/api/minds/{mind_id}/rename')
 async def api_mind_rename_status(mind_id: str, user: dict = Depends(require_auth)):
-    operation = mind_rename.latest(mind_id)
+    operation = await mind_rename.lookup(mind_id, user)
     return mind_rename.public(operation) if operation else {'status': 'none'}
 
 
 @app.post('/api/minds/{mind_id}/rename/recover')
 async def api_mind_rename_recover(mind_id: str, user: dict = Depends(require_auth)):
-    operation = mind_rename.latest(mind_id)
+    operation = await mind_rename.lookup(mind_id, user)
     if not operation:
         raise HTTPException(404, 'Rename not found')
     mind_rename.kick(operation['operation_id'], route_access.acting_key())
@@ -6304,7 +6304,7 @@ async def api_mind_rename_recover(mind_id: str, user: dict = Depends(require_aut
 
 @app.post('/api/minds/{mind_id}/rename/cancel')
 async def api_mind_rename_cancel(mind_id: str, user: dict = Depends(require_auth)):
-    operation = mind_rename.latest(mind_id)
+    operation = await mind_rename.lookup(mind_id, user)
     if not operation:
         raise HTTPException(404, 'Rename not found')
     try:
