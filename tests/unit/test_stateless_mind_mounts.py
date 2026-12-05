@@ -49,12 +49,15 @@ def _install(tmp_path: Path, minds=("ada", "bea")) -> Path:
     return root
 
 
-def _fragment(root: Path, name: str, volumes: list[str], environment=()) -> Path:
+def _fragment(root: Path, name: str, volumes: list[str], environment=(), image_hidden=True) -> Path:
     path = root / "minds" / name / "container" / "compose.yaml"
+    # The empty mount over the image's copy of the tools' source is on every mind
+    # here, so the tests that are about something else are not about that.
     path.write_text(yaml.safe_dump({"services": {name: {
         "environment": [f"MIND_NAME={name}", f"MIND_ID=id-{name}",
                         "MIND_KEY_FILE=/run/mind-key/key", *environment],
         "volumes": volumes,
+        **({"tmpfs": ["/usr/src/app/modules/hive-tools:size=1k,mode=0"]} if image_hidden else {}),
     }}}, sort_keys=False))
     return path
 
@@ -297,12 +300,15 @@ def _operator_things(root: Path) -> None:
                    ".git", "minds/skippy"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     (root / "docker-compose.yml").write_text("services: {}\n")
+    for name in TOP_FOUR:
+        (root / name).write_text("")
     (root / ".git" / "config").write_text("[core]\n")
     (root.parent / "hive-edge-minds").mkdir(exist_ok=True)
     (root / "minds" / "skippy" / "runtime.yaml").write_text("name: skippy\nmind_id: id-skippy\n")
 
 
-OVER = ("scripts", "installer", "docker-compose.yml", "tools/stateless/mind_mounts", ".git",
+TOP_FOUR = ("compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml")
+OVER = ("scripts", "installer", "docker-compose.yml", *TOP_FOUR, "tools/stateless/mind_mounts", ".git",
         "minds/skippy", "modules/hive-tools", "minds/ada/container")
 
 
@@ -618,7 +624,7 @@ def test_a_tmpfs_over_the_tools_source_makes_the_same_mount_pass(tmp_path, capsy
     _with_tools(root)
     path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
     doc = yaml.safe_load(path.read_text())
-    doc["services"]["ada"]["tmpfs"] = [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    doc["services"]["ada"]["tmpfs"].append(f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0")
     path.write_text(yaml.safe_dump(doc))
 
     code, report = _check(root, "--operators", "id-ada", capsys=capsys)
@@ -630,18 +636,20 @@ def test_hide_tools_adds_the_hiding_entry_to_a_container_file_and_changes_nothin
         tmp_path, capsys):
     root = _install(tmp_path, minds=("ada",))
     _with_tools(root)
-    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")])
+    path = _fragment(root, "ada", [f"{root.parent}:/mnt/dev:rw", *_own(root, "ada")], image_hidden=False)
     before = path.read_text()
 
     code = mind_mounts.main(["hide-tools", "--root", str(root)])
     dry = json.loads(capsys.readouterr().out)
     assert code == 0 and path.read_text() == before          # a dry run writes nothing
-    assert dry["changes"][0]["add"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    assert sorted(dry["changes"][0]["add"]) == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0",
+                                                "/usr/src/app/modules/hive-tools:size=1k,mode=0"]
 
     mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
     capsys.readouterr()
     after = yaml.safe_load(path.read_text())
-    assert after["services"]["ada"]["tmpfs"] == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0"]
+    assert sorted(after["services"]["ada"]["tmpfs"]) == [f"/mnt/dev/{root.name}/modules/hive-tools:size=1k,mode=0",
+                                                         "/usr/src/app/modules/hive-tools:size=1k,mode=0"]
     assert after["services"]["ada"]["volumes"] == yaml.safe_load(before)["services"]["ada"]["volumes"]
 
     mind_mounts.main(["hide-tools", "--root", str(root), "--write"])      # nothing more to add
@@ -905,3 +913,186 @@ def test_a_git_pointer_file_is_refused_loudly_rather_than_laid_as_a_single_file_
 
     code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
     assert code == 2 and "pointer file" in report["error"]
+
+
+# --- the five names in the checkout's top folder ---------------------------------------
+
+FIVE = ("compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml",
+        "docker-compose.override.yml")
+
+
+def _with_the_five(root: Path) -> None:
+    _operator_things(root)
+    for name in FIVE:
+        (root / name).write_text("")
+
+
+def test_protect_lays_each_of_the_five_top_folder_names_over_read_only_at_every_checkout_path_and_adds_nothing_the_second_time(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_the_five(root)
+    path = _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+    volumes = yaml.safe_load(path.read_text())["services"]["ada"]["volumes"]
+    for name in FIVE:
+        assert f"{root}/{name}:/usr/src/app/{name}:ro" in volumes, name
+        assert f"{root}/{name}:/mnt/dev/{root.name}/{name}:ro" in volumes, name
+
+    written = path.read_text()
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    assert json.loads(capsys.readouterr().out)["changes"] == []
+    assert path.read_text() == written
+
+
+def test_the_check_names_a_mind_whose_writable_checkout_has_no_read_only_mount_on_one_of_the_five(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _with_the_five(root)
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    capsys.readouterr()
+    path = root / "minds" / "ada" / "container" / "compose.yaml"
+    path.write_text("".join(l for l in path.read_text().splitlines(keepends=True)
+                            if "/compose.yml:" not in l))
+
+    code, report = _check(root, "--operators", "id-skippy", capsys=capsys)
+
+    assert code == 1
+    assert any(f["mind"] == "ada" and any(f"{root}/compose.yml," in r for r in f["reasons"])
+               for f in report["findings"])
+
+
+def _mountinfo(*points: str, options: str = "ro,relatime", root: str = "/") -> str:
+    return "".join(f"1 2 0:1 {root} {p} {options} - ext4 /dev/x rw\n" for p in points)
+
+
+def test_the_live_check_names_the_mind_and_the_name_of_a_dropped_mount_and_a_file_that_lost_its_flag(
+        tmp_path):
+    root = _install(tmp_path, minds=("ada",))
+    _with_the_five(root)
+    path = _fragment(root, "ada", [f"{root}:/usr/src/app:rw", *_own(root, "ada")])
+    held = ["/usr/src/app/" + n for n in FIVE]
+
+    def mountinfo(container):
+        assert container == "hive-mind-ada"
+        # compose.yml was deleted on the host: its source shows as deleted; compose.override.yml is gone
+        pts = [h for h in held if not h.endswith("compose.override.yml")]
+        return _mountinfo(*[p for p in pts if not p.endswith("/compose.yml")]) + \
+            _mountinfo("/usr/src/app/compose.yml", root="/compose.yml//deleted")
+
+    def flags(p):
+        return "--------------e-------" if p.name == "compose.override.yaml" else "----i---------e-------"
+
+    live = mind_mounts.Live(mountinfo=mountinfo, flags=flags)
+    report = mind_mounts.check(root, [path], None, None, [], {"nobody"}, live=live)
+
+    ada = {f["entry"] for f in report["findings"] if f["mind"] == "ada"}
+    assert {"compose.yml", "compose.override.yml"} <= ada
+    assert "compose.yaml" not in ada
+    host = {f["entry"] for f in report["findings"] if f["mind"] == "host"}
+    assert host == {"compose.override.yaml"}
+
+
+def test_the_live_check_names_a_missing_file_on_the_host_and_a_mind_it_could_not_find_and_fails(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "compose.yml").unlink()
+    (root / "docker-compose.override.yml").write_text("services: {}\n")
+    path = _fragment(root, "ada", [f"{root}:/usr/src/app:rw", *_own(root, "ada")])
+    live = mind_mounts.Live(mountinfo=lambda c: None, flags=lambda p: "----i----")
+
+    report = mind_mounts.check(root, [path], None, None, [], {"nobody"}, live=live)
+
+    host = {f["entry"] for f in report["findings"] if f["mind"] == "host"}
+    assert host == {"compose.yml"}
+    lost = [f for f in report["findings"] if f["mind"] == "ada" and f["entry"] == "hive-mind-ada"]
+    assert lost and "no running container" in lost[0]["reasons"][0]
+    assert report["ok"] is False and report["not_running"] == ["ada"]
+
+
+def test_protect_names_a_missing_one_of_the_five_and_exits_1_rather_than_ending_clean(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada",))
+    _operator_things(root)
+    (root / "compose.override.yaml").unlink()
+    _fragment(root, "ada", _writes(root, "ada"))
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    capsys.readouterr()
+
+    code = mind_mounts.main(["protect", "--root", str(root), "--operators", "id-skippy", "--write"])
+    report = json.loads(capsys.readouterr().out)
+
+    assert code == 1
+    problems = [p["entry"] for c in report["changes"] if c["mind"] == "host" for p in c["problems"]]
+    assert problems == ["compose.override.yaml"]
+
+
+# --- the copy of the tools' source built into a mind's image (story 891) ---
+IMAGE_COPY = "/usr/src/app/modules/hive-tools"
+FROM_GITHUB = "https://github.com/danielstewart77/hive-mind.git#master"
+
+
+def _built_from(path: Path, context: str | None, tmpfs=(), volumes=()) -> None:
+    doc = yaml.safe_load(path.read_text())
+    (service,) = doc["services"].values()
+    if context is None:
+        service["image"] = "ghcr.io/x/hive-mind:latest"
+    else:
+        service["build"] = {"context": context}
+    if tmpfs:
+        service["tmpfs"] = list(tmpfs)
+    service["volumes"] = [*service["volumes"], *volumes]
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+
+def test_the_check_names_every_mind_whose_image_may_hold_the_tools_source_and_none_that_hide_it_in_any_written_form(
+        tmp_path, capsys):
+    names = ("gh", "ready", "folder", "short", "longtmpfs", "volumetmpfs")
+    root = _install(tmp_path, minds=names)
+    frags = {n: _fragment(root, n, _own(root, n), image_hidden=False) for n in names}
+    _built_from(frags["gh"], FROM_GITHUB)
+    _built_from(frags["ready"], None)
+    _built_from(frags["folder"], str(root))
+    _built_from(frags["short"], FROM_GITHUB, tmpfs=[f"{IMAGE_COPY}:size=1k,mode=0"])
+    _built_from(frags["longtmpfs"], FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    _built_from(frags["volumetmpfs"], str(root), volumes=[{"type": "tmpfs", "target": IMAGE_COPY}])
+
+    code, report = _check(root, "--operators", "id-gh", capsys=capsys)   # the role changes nothing here
+
+    assert code == 1
+    image = {f["mind"]: f["reasons"][0] for f in report["findings"] if f["kind"] == "image"}
+    assert set(image) == {"gh", "ready", "folder"}
+    assert "is built from https://github.com" in image["gh"]
+    for mind in ("ready", "folder"):
+        assert "cannot tell" in image[mind] and IMAGE_COPY in image[mind]
+    assert "no build" in image["ready"]
+
+
+def test_hide_tools_gives_every_mind_not_already_hidden_the_empty_mount_however_it_is_built_and_says_which(
+        tmp_path, capsys):
+    root = _install(tmp_path, minds=("ada", "bea", "cy", "dee"))
+    _built_from(_fragment(root, "ada", _own(root, "ada"), image_hidden=False), FROM_GITHUB)
+    _built_from(_fragment(root, "bea", _own(root, "bea"), image_hidden=False), None)
+    _built_from(_fragment(root, "cy", _own(root, "cy"), image_hidden=False), str(root))
+    dee = _fragment(root, "dee", _own(root, "dee"), image_hidden=False)
+    _built_from(dee, FROM_GITHUB, tmpfs=[{"type": "tmpfs", "target": IMAGE_COPY}])
+    before = dee.read_text()
+
+    mind_mounts.main(["hide-tools", "--root", str(root), "--write"])
+    out = json.loads(capsys.readouterr().out)
+
+    mask = f"{IMAGE_COPY}:size=1k,mode=0"
+    assert {c["mind"]: c["add"] for c in out["changes"]} == {
+        "ada": [mask], "bea": [mask], "cy": [mask]}
+    for name in ("ada", "bea", "cy"):
+        doc = yaml.safe_load((root / "minds" / name / "container" / "compose.yaml").read_text())
+        assert mask in doc["services"][name]["tmpfs"]
+    assert dee.read_text() == before
+    code, report = _check(root, "--operators", "nobody", capsys=capsys)
+    assert code == 0, report

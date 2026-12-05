@@ -63,9 +63,10 @@ import glob
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -100,6 +101,10 @@ _NOT_MINDS = {"example", "harness", "__pycache__"}
 PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
     ("docker-compose*.yml", "the stack file and the compose files: `docker compose` is run from them by every operator and by Hive Tools"),
     ("docker-compose*.yaml", "the same, spelled .yaml"),
+    ("compose.yaml", "a file `docker compose` reads from this folder when no stack file is named: a mind that could create it would change what an operator starts"),
+    ("compose.yml", "the same, spelled .yml"),
+    ("compose.override.yml", "read beside compose.yaml or compose.yml: a mind that could create it would change what an operator starts"),
+    ("compose.override.yaml", "the same, spelled .yaml"),
     ("modules/*/docker-compose*.yml", "each service's own compose file (console, terminal, tools): the release docs run `docker compose -f` on them"),
     ("minds/*/container", "every mind's container file: it defines that mind's mounts, so a mind that could edit it could remove its own protection"),
     ("modules/hive-tools", "Hive Tools and its source: the human-approval boundary, and the only holder of the Docker socket"),
@@ -112,6 +117,17 @@ PROTECTED_IN_CHECKOUT: tuple[tuple[str, str], ...] = (
     (".git", "the whole Git folder: its hooks and configuration run on the next git command; a single-file mount is dropped, so the folder is protected"),
     (".gitmodules", "the submodule list: where an operator's release fetches code from"),
     ("pre-push*", "the loose copies of the pre-push hook in the checkout's root"),
+)
+#: The five names in the checkout's top folder that `docker compose` reads when no
+#: file is named. Each must exist, be mounted read-only into every mind that mounts
+#: the checkout writable, and carry the immutable flag on the host (without it,
+#: deleting or replacing the file on the host silently removes the mount inside a
+#: running container). Only root sets the flag; nothing here does.
+#: Taken from PROTECTED_IN_CHECKOUT, so it cannot drift from it: every plain name
+#: there that starts `compose.`, and the one override the stack file's pattern covers.
+TOP_COMPOSE_NAMES: tuple[str, ...] = (
+    *(p for p, _ in PROTECTED_IN_CHECKOUT if p.startswith("compose.") and "*" not in p),
+    "docker-compose.override.yml",
 )
 PROTECTED_IN_DEV: tuple[tuple[str, str], ...] = (
     ("hive-edge-minds", "the edge repository's working copy: the code Skippy, Mordecai and the other edge minds run"),
@@ -419,6 +435,10 @@ def _tmpfs(service: dict) -> list[str]:
                 out.append(os.path.normpath(str(t["target"])))
         else:
             out.append(os.path.normpath(str(t).split(":")[0]))
+    # The long form of a volume entry that names its type: an empty mount too.
+    for entry in service.get("volumes") or []:
+        if isinstance(entry, dict) and entry.get("type") == "tmpfs" and entry.get("target"):
+            out.append(os.path.normpath(str(entry["target"])))
     return out
 
 
@@ -613,12 +633,111 @@ def uncovered(root: Path, name: str, entries: list[tuple[str, str, str, str, boo
     return found
 
 
+# ── the five names: on the host, and inside a running mind ───────────
+
+
+def _unescape(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def read_only_mounts(mountinfo: str) -> dict[str, bool]:
+    """Mount point -> True when the mount there is read-only and its source is still
+    there, from the text of a /proc/<pid>/mountinfo. A source that was deleted on the
+    host shows as `//deleted` on the root field and counts as not protected."""
+    out: dict[str, bool] = {}
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        root, point, options = _unescape(fields[3]), _unescape(fields[4]), fields[5].split(",")
+        out[os.path.normpath(point)] = "ro" in options and "deleted" not in root
+    return out
+
+
+def docker_mountinfo(container: str) -> str | None:
+    """The mountinfo of a running container's main process, read on the host; None when
+    the container is not running. Any other failure stops the check: it is not called
+    clean when it could not look."""
+    try:
+        done = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.Pid}}", container],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Stop(f"cannot ask Docker whether {container} is running: {exc}") from exc
+    if done.returncode != 0:
+        if "no such" in (done.stderr or "").lower():
+            return None
+        raise Stop(f"docker inspect {container} failed: {(done.stderr or done.stdout).strip()}")
+    running, _, pid = done.stdout.strip().partition(" ")
+    if running != "true":
+        return None
+    try:
+        return Path(f"/proc/{pid}/mountinfo").read_text()
+    except OSError as exc:
+        raise Stop(f"cannot read the mounts of {container} (process {pid}): {exc}") from exc
+
+
+def host_flags(path: Path) -> str:
+    """The attribute letters `lsattr -d` shows for a file (raises Stop when it cannot say)."""
+    try:
+        done = subprocess.run(["lsattr", "-d", str(path)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Stop(f"cannot run lsattr on {path}: {exc}") from exc
+    if done.returncode != 0 or not done.stdout.split():
+        raise Stop(f"lsattr {path} failed: {(done.stderr or done.stdout).strip()}")
+    return done.stdout.split()[0]
+
+
+class Live:
+    """What the live check looks at, each a function so a test can give it a folder's
+    worth of text instead of a running container."""
+
+    def __init__(self, mountinfo: Callable[[str], str | None] = docker_mountinfo,
+                 flags: Callable[[Path], str] = host_flags) -> None:
+        self.mountinfo = mountinfo
+        self.flags = flags
+
+
+def top_names_on_host(root: Path, live: Live) -> list[dict]:
+    """A finding for each of the five names that is missing from the checkout's top
+    folder or no longer carries the immutable flag. Reads only; changes nothing."""
+    found = []
+    for name in TOP_COMPOSE_NAMES:
+        path = root / name
+        if not os.path.lexists(path):
+            found.append({"name": name, "reason": f"{path} is missing: a mind that writes the "
+                          "checkout could create it and `docker compose` would read it; root makes it"})
+        elif "i" not in live.flags(path):
+            found.append({"name": name, "reason": f"{path} no longer carries the immutable flag: "
+                          "deleting or replacing it on the host would silently drop the read-only "
+                          "mount inside every running mind; root sets it"})
+    return found
+
+
+def top_names_in_mind(root: Path, entries: list[tuple[str, str, str, str, bool]],
+                      container: str, live: Live) -> list[dict] | None:
+    """For a running mind, the places among the five names, at each path where it can
+    write the checkout, with no read-only mount behind them; None when it is not running."""
+    wanted: list[str] = []
+    for _raw, where, target, _text, writable in entries:
+        if writable and _within(str(root), where):
+            base = os.path.normpath(os.path.join(target, os.path.relpath(str(root), where)))
+            wanted.extend(os.path.join(base, n) for n in TOP_COMPOSE_NAMES)
+    if not wanted:
+        return []
+    info = live.mountinfo(container)
+    if info is None:
+        return None
+    mounts = read_only_mounts(info)
+    return [{"seen": w, "name": os.path.basename(w)} for w in wanted if not mounts.get(w)]
+
+
 # ── the check ─────────────────────────────────────────────────────────
 
 
 def check(root: Path, compose_files: list[Path], env_file: Path | None,
           key_root: Path | None, extra_secrets: list[str],
-          operator_set: set[str], maps: list[tuple[str, str]] = ()) -> dict[str, Any]:
+          operator_set: set[str], maps: list[tuple[str, str]] = (),
+          live: Live | None = None) -> dict[str, Any]:
     named_writers: dict[str, list[str]] = {}
     env = {**_env_file(env_file or root / ".env"), **os.environ}
     # Where this machine's paths are, as the compose files name them: the
@@ -635,6 +754,7 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
     skipped: list[str] = []
     checked: list[str] = []
     override_reachers: list[str] = []
+    not_running: list[str] = []
 
     minds_dir = root / "minds"
     known = ({p.name.lower() for p in minds_dir.iterdir() if p.is_dir()}
@@ -682,6 +802,27 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                     continue
                 for why in secrets.tools_reasons(where, target, masks):
                     add(findings, "mount", text, f"reaches {why}")
+            # The image's own copy of the tools' source (story 891). The check reads
+            # no image, so it cannot know what one holds: a mind with nothing laid
+            # over the place the copy would sit is named, as holding it when its
+            # build is from a git address, as not known otherwise.
+            if not _image_copy_hidden(service):
+                try:
+                    git_context = _git_build_context(service, env)
+                    unknown = None
+                except Unresolved as exc:
+                    git_context, unknown = None, f"its image is built from a context this check cannot work out ({exc})"
+                if git_context:
+                    add(findings, "image", git_context,
+                        f"is built from {git_context}, so its image holds a copy of the Hive Tools "
+                        f"source at {IMAGE_TOOLS_PATH} and nothing hides it: lay an empty mount "
+                        f"there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
+                else:
+                    add(findings, "image", "build" if service.get("build") else "image",
+                        f"{unknown or _how_built(service)}; this check cannot tell whether that image "
+                        f"holds a copy of the Hive Tools source at {IMAGE_TOOLS_PATH}, an image built "
+                        f"before the build dropped it still does, and nothing hides it: lay an empty "
+                        f"mount there (`hide-tools --write` adds `{IMAGE_TOOLS_PATH}:{MASK}`)")
             # The administrator credential is no mind's, the operator role or not.
             for var, text, has_value in _environment(service):
                 if var in ADMIN_ENV and has_value:
@@ -714,6 +855,20 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
             entries = _host_entries(service, path, env, maps)
             if any(wr and _within(str(root), w) for _r, w, _t, _x, wr in entries):
                 override_reachers.append(name)
+            if live is not None:
+                container = service.get("container_name") or f"hive-mind-{name}"
+                gaps = top_names_in_mind(root, entries, str(container), live)
+                if gaps is None:
+                    not_running.append(name)
+                    add(findings, "mount", str(container),
+                        f"was not judged: no running container named {container} was found, so "
+                        "its mounts could not be read; start it, or if its container has another "
+                        "name this check cannot find it; it is not called clean")
+                for gap in gaps or []:
+                    add(findings, "mount", gap["name"],
+                        f"has no read-only mount at {gap['seen']} in the running container: "
+                        + "it was never laid or has dropped (a file deleted or replaced on the host "
+                        "removes it without a word): lay it with `protect --write`, then recreate the mind")
             for hit in uncovered(root, name, entries, masks, operator_folders):
                 if "ancestor" in hit:
                     add(findings, "mount", hit["text"],
@@ -762,6 +917,10 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
                                      "so a mind that writes the checkout could create one that a plain "
                                      "`docker compose up` reads: run `protect --write`, which makes an "
                                      "empty one and lays it over read-only"]})
+    if live is not None:
+        for gap in top_names_on_host(root, live):
+            findings.append({"mind": "host", "file": str(root / gap["name"]), "line": None,
+                             "entry": gap["name"], "kind": "mount", "reasons": [gap["reason"]]})
     # A named volume more than one ordinary mind can write is a place one mind can
     # change what another runs (the shared codex install).
     for volume, minds in sorted(named_writers.items()):
@@ -774,7 +933,43 @@ def check(root: Path, compose_files: list[Path], env_file: Path | None,
     if not checked and not skipped:
         raise Stop(f"found no mind container file to check under {root}: wrong --root?")
     return {"ok": not findings, "root": str(root), "checked": sorted(set(checked)),
-            "operators": sorted(set(skipped)), "findings": findings, "pending": pending}
+            "operators": sorted(set(skipped)), "findings": findings, "pending": pending,
+            **({"not_running": sorted(set(not_running))} if live is not None else {})}
+
+
+#: Where the Hive Tools source sits inside every mind's image when the image
+#: carries a copy of the published tree (the Dockerfile's WORKDIR is
+#: /usr/src/app and the tree is copied there).
+IMAGE_TOOLS_PATH = "/usr/src/app/modules/hive-tools"
+
+_GIT_CONTEXT = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|git@|github\.com/)", re.I)
+
+
+def _git_build_context(service: dict, env: dict[str, str]) -> str | None:
+    """The git address a mind's image is built from, or None when it is built
+    from a folder or not built here. Docker skips the ignore file that leaves
+    `modules/` out for a build from a git address, so the whole tree, the tools'
+    source included, is copied into the image. Raises Unresolved when the
+    context names a variable that has no value."""
+    build = service.get("build")
+    context = build.get("context") if isinstance(build, dict) else build
+    if not isinstance(context, str) or not context.strip():
+        return None
+    context = expand(context.strip(), env)
+    return context if _GIT_CONTEXT.match(context) else None
+
+
+def _how_built(service: dict) -> str:
+    if service.get("build"):
+        return "its image is built from a folder on this host"
+    return "its container file names a ready-made image and no build"
+
+
+def _image_copy_hidden(service: dict) -> bool:
+    """Whether something laid over the image's copy of the tools' source hides it:
+    a tmpfs or a file on it or above it, or any mount at a folder above it."""
+    places = _tmpfs(service) + [os.path.normpath(t) for _s, t, _x in _volumes(service) if t]
+    return any(_within(IMAGE_TOOLS_PATH, place) for place in places)
 
 
 MASK = "size=1k,mode=0"
@@ -804,6 +999,10 @@ def hide_tools(root: Path, compose_files: list[Path], env_file: Path | None,
         for key, service, _ in _mind_services(path, known):
             masks = _tmpfs(service) + [os.path.normpath(t) for s_, t, _ in _volumes(service)
                                        if os.path.normpath(s_) == "/dev/null" and t]
+            # No image can be read here, so every mind with nothing over the image's
+            # copy of the tools' source gets the empty mount, however it is built.
+            if not _image_copy_hidden(service):
+                added.setdefault(key, []).append(f"{IMAGE_TOOLS_PATH}:{MASK}")
             for source, target, text in _volumes(service):
                 try:
                     where = _norm(expand(source, env), path.parent, maps)
@@ -1124,6 +1323,18 @@ def protect(root: Path, compose_files: list[Path], env_file: Path | None,
             for c in changes:
                 if c["file"] == str(path) and c["added"]:
                     c["written"] = True
+    # A name that is not there is not mounted (Docker would make it, root-owned), so
+    # nothing was laid for it: say so, and do not end clean. (The override beside a
+    # stack file is made above, or named by `check`, so it is not repeated here.)
+    missing = [n for n in TOP_COMPOSE_NAMES if not os.path.lexists(root / n)
+               and not (n == "docker-compose.override.yml" and (root / "docker-compose.yml").is_file())]
+    for n in missing:
+        changes.append({"mind": "host", "file": str(root / n), "added": [], "written": False,
+                        "problems": [{"entry": n, "problem":
+                                      f"{root / n} is missing, so nothing was laid for it: root makes "
+                                      "the file and sets the immutable flag by hand (the steps are in "
+                                      "docs/setup/one-repository.md, under 'The five top-folder files'), "
+                                      "then run protect again"}]})
     return {"ok": not any(c["problems"] for c in changes), "changes": changes,
             "override_file_made": made_override}
 
@@ -1149,6 +1360,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--key-root")
     c.add_argument("--secret", action="append", default=[])
     c.add_argument("--operators")
+    c.add_argument("--live", action="store_true",
+                   help="also look at the running minds' mounts and at the five files on this host "
+                        "(run on the host, as a user who can read /proc and use docker)")
     r = sub.add_parser("protect", help="lay what an operator runs over every ordinary mind's "
                        "writable checkout and dev folder (a dry run unless --write)")
     r.add_argument("--root", default=str(Path(__file__).resolve().parents[3]))
@@ -1221,7 +1435,8 @@ def main(argv: list[str] | None = None) -> int:
         report = check(root, files, Path(args.env_file) if args.env_file else None,
                        Path(args.key_root) if args.key_root else None,
                        args.secret, operators(args.operators),
-                       [tuple(m.split("=", 1)) for m in args.map])
+                       [tuple(m.split("=", 1)) for m in args.map],
+                       Live() if args.live else None)
         if args.strict_pending and report["pending"]:
             report["ok"] = False
     except Stop as exc:
