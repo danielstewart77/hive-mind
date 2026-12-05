@@ -109,11 +109,15 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "board.capability_node_settings": ("node_id", "endpoint", "updated_at"),
     "board.design_notices": (
         "id", "design_id", "kind", "page", "body", "created_at", "claimed_at",
-        "delivered_at"),
+        "delivered_at",
+        #: Whose it is (step 25): the session's owner, in lower case.
+        "owner"),
     "board.design_sessions": (
         "id", "title", "conversation_id", "surface", "mind_id", "repos",
         "requirements", "tests", "functions", "accepted", "stale", "revision",
-        "created_at", "updated_at"),
+        "created_at", "updated_at",
+        #: The person who started it (step 25): a username in lower case.
+        "owner"),
     "board.edge_mind_settings": (
         "name", "profile", "role", "deployment", "updated_at"),
     "board.operation_requesters": ("request_id", "username", "created_at"),

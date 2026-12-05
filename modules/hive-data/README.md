@@ -27,7 +27,7 @@ development:
 On its own, from a named version (a tag of hive-mind, see Versions):
 
 ```
-pip install "hive-data @ git+https://github.com/danielstewart77/hive-mind.git@hive-data-v0.4.0#subdirectory=modules/hive-data"
+pip install "hive-data @ git+https://github.com/danielstewart77/hive-mind.git@hive-data-v0.7.0#subdirectory=modules/hive-data"
 ```
 
 The installed version is the one in `pyproject.toml` at that tag, so
@@ -51,6 +51,8 @@ The package has a real version, and it moves when the package does.
   new operation or step, MAJOR for anything that makes the previous release
   stop working against a database this one migrated (which the step rule
   below forbids, so MAJOR is for a deliberate two-release change).
+* This branch's release is 0.7.0 (step 25, design sessions and notices per
+  person); it merges after 0.6.0 (step 24) and before 0.8.0.
 * A release is a tag of hive-mind named `hive-data-vMAJOR.MINOR.PATCH` on the
   merge commit, where `pyproject.toml` says exactly `MAJOR.MINOR.PATCH`. The
   prefix is what keeps this scheme apart from the tags other modules
@@ -463,7 +465,7 @@ was deleted with it.
 ## Applying the schema
 
 ```
-python -m hive_data.migrate check --dsn D   # writes nothing (it briefly locks the board table to rehearse step 24)
+python -m hive_data.migrate check --dsn D   # writes nothing (it briefly locks the board and design tables to rehearse steps 24 and 25; if it cannot, because the table is locked or the account may only read, it says so, reports not ok and exits 2)
 python -m hive_data.migrate apply --dsn D
 ```
 

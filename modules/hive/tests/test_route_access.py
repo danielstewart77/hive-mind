@@ -312,9 +312,12 @@ def test_a_refused_websocket_is_accepted_then_closed_with_its_reason(people):
     """Closed before it is accepted, a socket reaches a browser as a bare
     1006: the code is only readable on one the server accepted first."""
     _, sloan = people
-    with _socket(sloan, "/ws/canvas") as ws, pytest.raises(
+    # The canvas is each person's own; another person's is refused a person
+    # who is not an administrator.
+    with _socket(sloan, "/ws/canvas?person=daniel") as ws, pytest.raises(
         WebSocketDisconnect
     ) as closed:  # accepted: entering did not raise
+        assert ws.receive_json()["type"] == "error"
         ws.receive_text()
     assert closed.value.code == route_access.CLOSE_REFUSED
 
@@ -341,18 +344,17 @@ def _closed_within(ws, seconds: float):
     return outcome.get("code")
 
 
-def test_an_open_canvas_socket_is_closed_once_its_user_stops_being_an_admin(
+def test_an_open_canvas_socket_is_closed_once_its_user_is_disabled(
     builtin_console, monkeypatch
 ):
     monkeypatch.setattr(route_access, "RECHECK_SECONDS", 0.2)
     admin = builtin_console.admin()
     second = builtin_console.settled_user(admin, "ada", "adas-own-pass")
-    assert admin.put("/api/admin/groups/admins/members/ada").status_code == 204
 
     with _socket(second, "/ws/canvas") as ws:
         assert ws.receive_json()["type"] == "state"
-        assert admin.delete("/api/admin/groups/admins/members/ada").status_code == 204
-        assert _closed_within(ws, 5) == route_access.CLOSE_REFUSED
+        assert admin.patch("/api/admin/users/ada", json={"disabled": True}).status_code == 200
+        assert _closed_within(ws, 5) == route_access.CLOSE_UNAUTHENTICATED
 
 
 def test_an_owner_route_refuses_a_non_admin_while_comms_cannot_say_who_owns_the_mind(

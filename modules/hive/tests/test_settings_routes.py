@@ -53,10 +53,10 @@ def test_api_settings_minds_merges_broker_and_local_config(tmp_path, monkeypatch
     client = _authed_client(tmp_path, monkeypatch)
     broker_minds = [{"name": "bob", "id": "b9f2", "gateway_url": "http://bob:8420", "model": "qwen3"}]
     sessions = [{"mind_id": "b9f2", "status": "running", "last_active": 456}]
-    with (
-        patch.object(main_mod, "_broker_minds_safe", new=AsyncMock(return_value=broker_minds)),
-        patch.object(main_mod, "_gateway_json", new=AsyncMock(return_value=sessions)),
-    ):
+    async def gateway(path, *args, **kwargs):
+        return broker_minds if path == "/broker/minds" else sessions
+
+    with patch.object(main_mod, "_gateway_json", new=gateway):
         response = client.get("/api/settings/minds")
 
     assert response.status_code == 200

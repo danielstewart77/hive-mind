@@ -17,6 +17,11 @@ from hive_site.testing import make_conversations, run
 
 import kanban_data
 import store
+from . import design_person
+import board_person
+
+_design_sessions_are = design_person.fixture("daniel")
+_the_board_is = board_person.fixture("board-test-person")
 
 # ---------------------------------------------------------------------------
 # the board
@@ -143,7 +148,7 @@ def test_a_page_write_is_guarded_on_its_revision() -> None:
     arbitration: getting it wrong is one browser tab's work
     silently replaced by another's with both told they succeeded."""
     async def sequence() -> list[Any]:
-        await store.create_design_session("d-1", "A design", 1.0, 1.0)
+        await store.create_design_session("d-1", "A design", 1.0, 1.0, owner="the-test-person")
         first = await store.write_design_page(
             "d-1", "requirements", '{"r1": {}}', "{}", "{}", 1, 2.0)
         stale = await store.write_design_page(
@@ -164,9 +169,9 @@ def test_a_notice_is_claimed_once() -> None:
     twice is two processes editing one working tree, so the loser has to be
     told it lost rather than handed a second copy."""
     async def sequence() -> list[Any]:
-        await store.create_design_session("d-1", "A design", 1.0, 1.0)
+        await store.create_design_session("d-1", "A design", 1.0, 1.0, owner="the-test-person")
         notice_id = await store.queue_notice("d-1", "build", "functions", 2.0,
-                                             body="go")
+                                             owner="the-test-person", body="go")
         won = await store.claim_notice(notice_id, 3.0)
         lost = await store.claim_notice(notice_id, 4.0)
         released = await store.release_notice(notice_id)
@@ -206,7 +211,7 @@ def test_an_attach_keeps_what_it_was_not_told_about() -> None:
         # is a real foreign key into `core.sessions`.
         await _conversations("conv-1", "conv-2")
         await store.create_design_session("d-1", "A design", 1.0, 1.0,
-                                          surface="console")
+                                          surface="console", owner="the-test-person")
         await store.attach_design_session("d-1", "conv-1", 2.0)
         kept = await store.design_session("d-1")
         await store.attach_design_session("d-1", "conv-2", 3.0,
@@ -225,8 +230,8 @@ def test_deleting_a_session_takes_its_notices_with_it() -> None:
     behind they are undelivered rows the delivery path keeps picking up and
     cannot join to anything."""
     async def sequence() -> list[Any]:
-        await store.create_design_session("d-1", "A design", 1.0, 1.0)
-        await store.queue_notice("d-1", "feedback", "requirements", 2.0)
+        await store.create_design_session("d-1", "A design", 1.0, 1.0, owner="the-test-person")
+        await store.queue_notice("d-1", "feedback", "requirements", 2.0, owner="the-test-person")
         removed = await store.delete_design_session("d-1")
         absent = await store.delete_design_session("d-1")
         return [removed, absent, await store.pending_notices(),
@@ -721,11 +726,11 @@ def test_the_remaining_board_and_design_reads_answer_what_was_written() -> None:
         missing = await store.update_work_item("e-nope", {"title": "no"})
         read = await store.work_item(epic["id"])
 
-        await store.create_design_session("d-1", "A design", 1.0, 1.0)
-        await store.create_design_session("d-2", "Another", 2.0, 2.0)
-        listed = [row["title"] for row in await store.design_sessions()]
+        await store.create_design_session("d-1", "A design", 1.0, 1.0, owner="the-test-person")
+        await store.create_design_session("d-2", "Another", 2.0, 2.0, owner="the-test-person")
+        listed = [row["title"] for row in await store.design_sessions("the-test-person")]
         notice_id = await store.queue_notice("d-1", "feedback",
-                                             "requirements", 3.0, body="hm")
+                                             "requirements", 3.0, body="hm", owner="the-test-person")
         one = await store.notice(notice_id)
 
         await store.set_edge_mind("skippy", "operator", "operator",

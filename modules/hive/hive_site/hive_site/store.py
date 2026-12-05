@@ -389,12 +389,12 @@ async def create_design_session(design_id: str, title: str, created_at: float,
                                 surface: str | None = None,
                                 mind_id: str | None = None,
                                 conversation_id: str | None = None,
-                                repos: str = "[]") -> int:
+                                repos: str = "[]", owner: str) -> int:
     with _reference_refused():
         written = await board.create_design_session(
             design_id, title, created_at, updated_at, surface=surface,
             mind_id=mind_id, conversation_id=conversation_id,
-            repos=repos, unit=_live())
+            repos=repos, owner=owner, unit=_live())
     return int(written["rows"])
 
 
@@ -402,8 +402,28 @@ async def design_session(design_id: str) -> Row | None:
     return await board.design_session(design_id, unit=_live())
 
 
-async def design_sessions() -> list[Row]:
-    return await board.design_sessions(unit=_live())
+async def design_sessions(owner: str) -> list[Row]:
+    """One person's design sessions. `owner` is required: no list here is
+    everybody's."""
+    return await board.design_sessions(owner=owner, unit=_live())
+
+
+async def owner_of_mind_id(mind_id: str) -> tuple[bool, str]:
+    """Whether the hive holds this mind, and who owns it ('' when nobody
+    does), from the minds table itself."""
+    mind = await core.get_mind(mind_id, unit=_live())
+    if mind is None:
+        return False, ""
+    return True, str(mind.get("owner") or "").strip().lower()
+
+
+async def mind_of_conversation(conversation_id: str) -> str | None:
+    """The mind a conversation belongs to, or None when the hive holds no
+    such conversation."""
+    session = await core.get_session(conversation_id, unit=_live())
+    if session is None:
+        return None
+    return str(session.get("mind_id") or "") or None
 
 
 async def attach_design_session(design_id: str,
@@ -452,14 +472,15 @@ async def delete_design_session(design_id: str) -> int:
 
 
 async def queue_notice(design_id: str, kind: str, page: str,
-                       created_at: float, *, body: str = "") -> int | None:
+                       created_at: float, *, owner: str,
+                       body: str = "") -> int | None:
     """Queue a notice telling a mind that a page was submitted.
 
     The id comes back because the database mints it, and the delivery path
     claims a notice by that id.
     """
     written = await board.queue_notice(design_id, kind, page, created_at,
-                                       body=body, unit=_live())
+                                       owner=owner, body=body, unit=_live())
     row = written.get("row")
     return None if row is None else int(row["id"])
 
@@ -723,6 +744,19 @@ async def record_sign_in(*, username: str, token_sha: str,
     One statement; nothing else is ever written for that key."""
     await core.record_sign_in(username=username, token_sha=token_sha,
                               ends_at=ends_at, unit=_live())
+
+
+CANVAS_OWNER_SETTING = "canvas.existing_owner"
+
+
+async def canvas_existing_owner() -> str | None:
+    """Whose the one canvas that existed before each person had one is: the
+    person named when the database step 25 was applied (`--board-owner`, or
+    the hive's one enabled administrator), as a lower-case username. None when
+    the step recorded nobody."""
+    row = await core.get_setting(CANVAS_OWNER_SETTING, unit=_live())
+    who = str((row or {}).get("value") or "").strip().lower()
+    return who or None
 
 
 async def sign_in_for_digest(token_sha: str) -> Row | None:

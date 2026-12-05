@@ -1,9 +1,15 @@
 """Push slides onto the hive canvas. Boxes, labels and arrows in one place."""
-import json, os, subprocess, urllib.request
+import json, os, sys, urllib.error, urllib.request
 
-TOKEN = subprocess.run(["docker","exec","hive-site","printenv","COMMS_BEARER_TOKEN"],
-                       capture_output=True, text=True).stdout.strip()
-BASE = "http://127.0.0.1:8710"
+# A canvas is one person's, and a mind draws on the canvas of the person who
+# owns it, with the mind's own key. The old shared gateway value no longer
+# draws anything: with no key here, nothing is pushed and the reason is said.
+TOKEN = os.environ.get("MIND_KEY", "").strip()
+BASE = os.environ.get("HIVE_SITE_URL", "http://127.0.0.1:8710")
+if not TOKEN:
+    sys.exit("deck.py pushes to a canvas as a mind, with the mind's own key, "
+             "and MIND_KEY is not set. Set it to the key of the mind that is "
+             "drawing; its slides land on its owner's canvas.")
 
 GOLD, DIM, TEAL, GREY = "#c9a84c", "#8a7a44", "#2dd4bf", "#7d8590"
 
@@ -11,8 +17,15 @@ def push(msg):
     req = urllib.request.Request(f"{BASE}/canvas/push", method="POST",
         data=json.dumps(msg).encode(),
         headers={"Content-Type":"application/json","Authorization":f"Bearer {TOKEN}"})
-    with urllib.request.urlopen(req) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:
+        sys.exit(f"The canvas refused the push ({exc.code}): "
+                 f"{exc.read().decode('utf-8', 'replace')}")
+    except urllib.error.URLError as exc:
+        sys.exit(f"The connection to {BASE} was refused or failed "
+                 f"({exc.reason}), so nothing was pushed to the canvas.")
 
 def clear_slide(n):
     push({"type":"clear","slide":n})

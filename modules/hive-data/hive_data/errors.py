@@ -180,8 +180,11 @@ class MigrationRefused(HiveDataError):
     retried once per line of this list.
     """
 
-    def __init__(self, problems: list[str]) -> None:
+    def __init__(self, problems: list[str],
+                 notices: list[str] | None = None) -> None:
         self.problems = list(problems)
+        #: Said beside the refusal, but not reasons for it.
+        self.notices = list(notices or [])
         super().__init__("; ".join(self.problems))
 
 
