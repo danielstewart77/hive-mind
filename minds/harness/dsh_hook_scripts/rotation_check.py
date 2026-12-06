@@ -185,7 +185,7 @@ def _tell_mind(reason: str) -> None:
         save_notes.write_note(
             save_notes.notes_dir(), save_notes.conversation_key(),
             "the size check of this conversation",
-            f"the record of the turn could not be read, so its size was not measured: {reason}")
+            f"size not measured, record unreadable: {reason}")
     except Exception as exc:  # noqa: BLE001 — a hook never fails the turn
         hive.log(NAME, f"a failed size check could not be noted ({type(exc).__name__}): {reason}")
 

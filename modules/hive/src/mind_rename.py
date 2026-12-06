@@ -32,8 +32,8 @@ FINAL = {'success', 'failed', 'cancelled'}
 
 
 class RenameServiceError(ValueError):
-    def __init__(self, status):
-        super().__init__(f'Rename service refused the operation (HTTP {status})')
+    def __init__(self, status, cause=''):
+        super().__init__(cause or f'Rename service refused the operation (HTTP {status})')
         self.status = status
 
 
@@ -214,7 +214,8 @@ def finish_key_folder(operation):
 
 
 def _renamed_detail(operation):
-    notes = [operation.get(name) for name in ('key_folder_note', 'start_copies_note') if operation.get(name)]
+    notes = [operation.get(name) for name in ('key_folder_note', 'start_copies_note', 'old_name_note')
+             if operation.get(name)]
     return 'Renamed. Everything else was preserved' + ''.join(f'. {note}' for note in notes)
 
 
@@ -224,6 +225,10 @@ def _note_start_copies(operation, tools):
     that succeeded, where a person sees it."""
     if tools.get('leftover'):
         operation['start_copies_note'] = str(tools['leftover']) + '; remove them on the host'
+    if tools.get('old_name_left'):
+        operation['old_name_note'] = ('These files still name the old folder and are not text, so they were not '
+                                      'rewritten (they are the harness\'s own diagnostic logs): '
+                                      + ', '.join(str(p) for p in tools['old_name_left']))
 
 
 async def _request(method, url, headers, body=None, params=None, timeout=15):
@@ -231,7 +236,15 @@ async def _request(method, url, headers, body=None, params=None, timeout=15):
         async with httpx.AsyncClient(transport=TRANSPORT, timeout=timeout, follow_redirects=False) as client:
             response = await client.request(method, url, headers=headers, json=body, params=params)
         if response.status_code not in (200, 201, 202):
-            raise RenameServiceError(response.status_code)
+            cause = ''
+            if response.status_code == 503:
+                # The tools say in plain words why they cannot rename (an image built without
+                # what it needs); the person at the page is told that, not a bare number.
+                try:
+                    cause = str(response.json().get('error') or '')
+                except (ValueError, AttributeError):
+                    cause = ''
+            raise RenameServiceError(response.status_code, cause)
         result = response.json()
         if not isinstance(result, dict):
             raise ValueError('Rename service returned an invalid result')

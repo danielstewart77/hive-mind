@@ -160,6 +160,7 @@ def test_a_hook_entry_pointing_at_a_folder_that_does_not_exist_fails_the_check_a
     for f in ("contextual_retrieval.py", "rotation_fire.py"):
         (tmp_path / "fine/.dsh/hooks" / f).write_text("")
     dh.install_memory_entry("fine", tmp_path)
+    dh.install_programs("fine", tmp_path)
 
     drift = dh.path_drift(tmp_path)
     check = subprocess.run([sys.executable, "-m", "minds.harness.dsh_hooks", "--out", str(tmp_path),

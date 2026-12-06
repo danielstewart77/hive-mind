@@ -1,5 +1,7 @@
 """P1/P2: physical rename and recovery preserve opaque Mind state."""
 
+import os
+from pathlib import Path
 import pytest
 import json
 import subprocess
@@ -22,6 +24,15 @@ def project(tmp_path):
     (folder / 'container' / 'compose.yaml').write_text(yaml.safe_dump(compose))
     (root / 'docker-compose.yml').write_text('include:\n  - minds/original/container/compose.yaml\nservices: {}\nnetworks:\n  hivemind:\n    external: true\n')
     (root / '.env').write_text('HOST_PROJECT_DIR=' + str(root) + '\nPROXY_TOKEN_ORIGINAL=unchanged-key\nUNRELATED=keep\n')
+    # Files a mind reads or runs that name its folder as real ones do: a string that ends at the
+    # name, in a harness folder and in the hooks and skill folders beside them.
+    (folder / '.codex').mkdir()
+    (folder / '.codex' / 'config.toml').write_text('cwd = "/usr/src/app/minds/original"\n')
+    (folder / 'container' / 'compose.yaml.before-x').write_text('/usr/src/app/minds/original\n')
+    (folder / 'hooks').mkdir()
+    (folder / 'hooks' / 'rotation_fire.sh').write_text('ROOT=/usr/src/app/minds/original\nsource $ROOT/hooks/x\n')
+    (folder / 'reference' / 'skills').mkdir(parents=True)
+    (folder / 'reference' / 'skills' / 'SKILL.md').write_text('run /usr/src/app/minds/original/data/x\n')
     return root
 
 
@@ -34,15 +45,18 @@ def test_physical_rename_preserves_conversation_settings_and_internal_paths(proj
     assert (folder / 'data' / 'conversation.json').read_bytes() == b'original is user-authored content\x00'
     runtime = yaml.safe_load((folder / 'runtime.yaml').read_text())
     assert runtime == {'name': 'renamed', 'mind_id': 'uuid-kept', 'gateway_url': 'http://renamed:8420',
-        'default_model': 'model-kept', 'rotation_threshold_percent': 82, 'runtime_config_dir': '/usr/src/app/minds/original/.dsh'}
+        'default_model': 'model-kept', 'rotation_threshold_percent': 82, 'runtime_config_dir': '/usr/src/app/minds/renamed/.dsh'}
     compose = yaml.safe_load((folder / 'container' / 'compose.yaml').read_text())
     service = compose['services']['renamed']
     assert service['container_name'] == 'hive-mind-renamed'
-    assert '${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/original' in service['volumes']
-    assert '${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/renamed' in service['volumes']
-    assert 'DSH_HOME=/usr/src/app/minds/original/.dsh' in service['environment']
+    assert service['volumes'] == ['${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/renamed']
+    assert 'DSH_HOME=/usr/src/app/minds/renamed/.dsh' in service['environment']
+    assert 'original' not in (folder / 'container' / 'compose.yaml').read_text().replace('hive/mind:original', '')
     assert 'MIND_PROXY_KEY=${PROXY_TOKEN_RENAMED}' in service['environment']
     assert 'PROXY_TOKEN_RENAMED=unchanged-key' in (project / '.env').read_text()
+    assert (folder / '.codex' / 'config.toml').read_text() == 'cwd = "/usr/src/app/minds/renamed"\n'
+    assert (folder / 'hooks' / 'rotation_fire.sh').read_text() == 'ROOT=/usr/src/app/minds/renamed\nsource $ROOT/hooks/x\n'
+    assert (folder / 'reference' / 'skills' / 'SKILL.md').read_text() == 'run /usr/src/app/minds/renamed/data/x\n'
     # The suite blocks engine mutations. This CLI call only parses this
     # disposable configuration, and the test container has no Docker socket.
     process = subprocess.Popen(['docker', 'compose', '-f', str(project / 'docker-compose.yml'), 'config', '--format', 'json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -50,7 +64,7 @@ def test_physical_rename_preserves_conversation_settings_and_internal_paths(proj
     assert process.returncode == 0, errors
     consumed = json.loads(output)['services']['renamed']
     assert consumed['environment']['MIND_PROXY_KEY'] == 'unchanged-key'
-    assert {volume['target'] for volume in consumed['volumes']} == {'/usr/src/app/minds/original', '/usr/src/app/minds/renamed'}
+    assert {volume['target'] for volume in consumed['volumes']} == {'/usr/src/app/minds/renamed'}
     # Another service's edit while the operation is pending must survive undo.
     with (project / '.env').open('a') as stream:
         stream.write('ADDED_LATER=keep-too\n')
@@ -320,3 +334,233 @@ def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_sa
     assert not (mind / '.dsh' / 'inside.json').exists()
     assert state['original_running'] is True
     assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
+
+
+def _compact(value):
+    """A record as the harnesses write one: no spaces."""
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+
+
+def _dsh_log(old_cwd, line_text):
+    import zstandard
+    body = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n'
+            + _compact({'type': 'tool/result', 'data': {'message': {'text': line_text}}}) + '\n').encode()
+    return body, zstandard.ZstdCompressor(write_checksum=True).compress(body)
+
+
+def _plain(raw):
+    import io
+    import zstandard
+    return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+
+
+def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_finds_it(project):
+    """Story 892, protected behaviour 2: after the undo the mind under its old name finds each
+    conversation it had, with its history; and the carry the undo reverses was done (the first
+    line named the new folder and the conversation sat where the new name finds it), so an undo
+    that has nothing to put back cannot pass."""
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    body, packed = _dsh_log(old_cwd, 'it printed /usr/src/app/minds/original/data/x')
+    (session / 'session.jsonl.zstd').write_bytes(packed)
+    operation = mind_rename.reserve(project, 'op-c', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions' / '--usr-src-app-minds-renamed-data--' / 'abc'
+    carried = _plain((moved / 'session.jsonl.zstd').read_bytes())
+    assert json.loads(carried.split(b'\n')[0])['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert b'it printed /usr/src/app/minds/original/data/x' in carried      # history is not altered
+    assert oct(moved.parent.stat().st_mode & 0o777) == '0o700'
+    assert 'original' not in (project / 'minds' / 'renamed' / 'container' / 'compose.yaml.before-x').read_text()
+    mind_rename.rollback_files(project, operation)
+    assert (project / 'minds' / 'original' / 'container' / 'compose.yaml.before-x').read_text() == '/usr/src/app/minds/original\n'
+    assert _plain((session / 'session.jsonl.zstd').read_bytes()) == body
+    assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_a_rename_that_fails_puts_back_the_claude_and_codex_conversations_it_carried(project):
+    """Story 892, protected behaviour 2: after the undo the old name finds each Claude and codex
+    conversation exactly as it was. The carry is shown to have happened first: every place field
+    named the new folder and none of the words did."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original/data'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    record = (_compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1', 'message': {'content': 'see ' + cwd}}) + '\n'
+              + _compact({'type': 'attachment', 'cwd': cwd, 'attachment': {'files': [{'path': cwd + '/a.txt'}]}}) + '\n'
+              + '{"type":"assistant"}\n')
+    (claude / 's1.jsonl').write_text(record)
+    (mind / '.claude' / 'history.jsonl').write_text(_compact({'display': 'say ' + cwd, 'project': cwd}) + '\n')
+    codex = mind / '.codex' / 'sessions' / '2026' / '12' / '01'
+    codex.mkdir(parents=True)
+    header = _compact({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}})
+    turn = _compact({'type': 'turn_context', 'payload': {'cwd': cwd, 'summary': 'ran in ' + cwd}})
+    (codex / 'rollout-c1.jsonl').write_text(header + '\n' + turn + '\n{"type":"event"}\n')
+    operation = mind_rename.reserve(project, 'op-d', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    new = project / 'minds' / 'renamed'
+    new_claude = [json.loads(l) for l in (new / '.claude' / 'projects' / '-usr-src-app-minds-renamed-data' / 's1.jsonl').read_text().splitlines()]
+    assert new_claude[0]['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert new_claude[1]['attachment']['files'][0]['path'] == '/usr/src/app/minds/renamed/data/a.txt'
+    assert new_claude[0]['message']['content'] == 'see ' + cwd                  # words are history
+    assert json.loads((new / '.claude' / 'history.jsonl').read_text())['project'] == '/usr/src/app/minds/renamed/data'
+    lines = [json.loads(l) for l in (new / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl').read_text().splitlines()]
+    assert lines[0]['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert lines[1]['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert lines[1]['payload']['summary'] == 'ran in ' + cwd
+    mind_rename.rollback_files(project, operation)
+    assert (claude / 's1.jsonl').read_text() == record
+    assert (codex / 'rollout-c1.jsonl').read_text() == header + '\n' + turn + '\n{"type":"event"}\n'
+    assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_a_conversation_that_cannot_be_carried_refuses_the_rename_before_the_mind_is_stopped(project, monkeypatch):
+    """Story 892, protected behaviour 2: a rename that cannot be carried out leaves the mind running
+    under its old name. Here nothing is stopped, nothing is moved, and the record says why."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    (claude / 's1.jsonl').write_text('{"type":"user","cwd":"/usr/src/app/minds/original/data"}\nnot json /usr/src/app/minds/original\n')
+    state = _engine(project, monkeypatch)
+    operation = _authorized(project)
+
+    with pytest.raises(ValueError, match='s1.jsonl, line 2'):
+        mind_rename.transition(project, operation)
+
+    assert not any(call[1] in ('stop', 'start') for call in state['calls'])
+    assert state['original_running'] is True
+    assert mind.is_dir() and not (project / 'minds' / 'renamed').exists()
+    assert 'line 2' in mind_rename.load(project, 'op-b')['failure']
+
+
+def test_a_rename_to_a_name_of_the_same_length_carries_every_claude_and_codex_record(project):
+    """Story 892, protected behaviour 2: the carry the undo reverses is done whatever the length of
+    the new name, so an undo has something to put back. 'relocate' has the letters 'original' has:
+    every record is the same size after the carry, and every place field must still change."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original/data'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    record = _compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n'
+    (claude / 's1.jsonl').write_text(record)
+    codex = mind / '.codex' / 'sessions' / '2026' / '12' / '01'
+    codex.mkdir(parents=True)
+    rollout = _compact({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}}) + '\n'
+    (codex / 'rollout-c1.jsonl').write_text(rollout)
+    operation = mind_rename.reserve(project, 'op-e', 'uuid-kept', 'original', 'relocate', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    new = project / 'minds' / 'relocate'
+    moved = json.loads((new / '.claude' / 'projects' / '-usr-src-app-minds-relocate-data' / 's1.jsonl').read_text())
+    assert moved['cwd'] == '/usr/src/app/minds/relocate/data'
+    moved = json.loads((new / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl').read_text())
+    assert moved['payload']['cwd'] == '/usr/src/app/minds/relocate/data'
+    mind_rename.rollback_files(project, operation)
+    assert (claude / 's1.jsonl').read_text() == record
+    assert (codex / 'rollout-c1.jsonl').read_text() == rollout
+
+
+def test_a_failed_rename_gives_a_compressed_dsh_log_back_byte_for_byte(project):
+    """Story 892, protected behaviour 2: after the undo the log is the file dsh wrote, its first
+    compressed frame included, not one this program made again. The frame is written by a
+    different compressor setting than the program's own, so a re-made frame cannot match."""
+    import zstandard
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n').encode()
+    rest = (_compact({'type': 'tool/result', 'data': {'message': {'text': 'x'}}}) + '\n').encode()
+    packed = (zstandard.ZstdCompressor(level=19, write_checksum=False).compress(header)
+              + zstandard.ZstdCompressor(level=1, write_checksum=True).compress(rest))
+    (session / 'session.jsonl.zstd').write_bytes(packed)
+    operation = mind_rename.reserve(project, 'op-f', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    mind_rename.rollback_files(project, operation)
+    assert (session / 'session.jsonl.zstd').read_bytes() == packed
+    assert sorted(p.name for p in session.iterdir()) == ['session.jsonl.zstd']
+
+
+def test_confirming_a_rename_removes_the_saved_first_frames_naming_the_old_folder(project, monkeypatch):
+    """Story 892: when a rename is confirmed, nothing beside a dsh log is left that names the old folder.
+    Driven through the confirm step itself; only the registry and docker are stood in for."""
+    import asyncio
+    import zstandard
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    operation = mind_rename.reserve(project, 'op-g', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    operation['stage'] = 'running'
+    mind_rename.save(project, operation)
+    moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions'
+    assert any(p.name.startswith('.first-frame-') for p in moved.rglob('*'))   # kept for an undo until confirmed
+
+    async def registry(mind_id):
+        return {'name': 'renamed'}
+    monkeypatch.setattr(mind_rename.core, 'get_mind', registry)
+    monkeypatch.setattr(subprocess, 'run', lambda command, **kw: subprocess.CompletedProcess(command, 0, '', ''))
+    monkeypatch.setenv('HIVE_RENAME_PROJECT_DIR', str(project))
+    asyncio.run(mind_rename.action_route('op-g', 'confirm', str(project), 'hive-site'))
+    assert [p.name for p in moved.rglob('*') if p.is_file()] == ['session.jsonl.zstd']
+
+
+def test_putting_right_a_mind_whose_first_frame_cannot_be_removed_says_what_it_already_changed(project, monkeypatch):
+    """Story 892: the put-right step's failure carries the list of what it changed, not only the error."""
+    import zstandard
+    from pathlib import Path
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1,
+                        'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    (session / '.first-frame-stuck').write_bytes(b'x')
+    real_unlink = Path.unlink
+
+    def stuck(self, *a, **kw):
+        if self.name == '.first-frame-stuck':
+            raise PermissionError('held')
+        return real_unlink(self, *a, **kw)
+    monkeypatch.setattr(Path, 'unlink', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+    message = str(failure.value)
+    assert '.first-frame-stuck' in message
+    assert 'runtime.yaml' in message and 'dsh conversation abc' in message
+
+
+def test_putting_right_a_mind_whose_second_conversation_cannot_be_carried_says_what_it_already_changed(project, monkeypatch):
+    """Story 892: when carrying stops part way, the failure names the settings files and conversations already changed."""
+    import zstandard
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    for name in ('aaa', 'zzz'):
+        session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / name
+        session.mkdir(parents=True)
+        header = (_compact({'type': 'session', 'version': 0, 'id': name, 'createdAt': 1,
+                            'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+        (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    real_replace = os.replace
+
+    def stuck(source, target, *a, **kw):
+        if Path(target).parent.name == 'zzz':
+            raise PermissionError('held')
+        return real_replace(source, target, *a, **kw)
+    monkeypatch.setattr(os, 'replace', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+    message = str(failure.value)
+    assert 'zzz' in message
+    assert 'runtime.yaml' in message and 'dsh conversation aaa' in message
+    assert 'dsh conversation zzz' not in message.split('Already changed before this')[1]

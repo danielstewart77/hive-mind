@@ -12,6 +12,10 @@ services:
         # build context. Relative to this file, so a fresh checkout builds
         # with no sibling folder. A HIVE_DATA_DIR left in .env is ignored.
         hive_data: ../hive-data
+        # The tracked memory programs a new Claude or codex mind is given, and their
+        # installer: this checkout's minds/harness, copied into the image so the console
+        # never runs code from the minds folder, which every container mind can write.
+        tracked_harness: ../../minds/harness
     container_name: hive-site
     restart: unless-stopped
     ports:

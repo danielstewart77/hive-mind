@@ -233,6 +233,117 @@ def drifted(minds_dir: Path) -> list[str]:
     return found
 
 
+#: What a Claude or codex mind's settings must carry for its own start-up check to offer
+#: the harness: the after-turn save on Stop and the per-message program on every message.
+#: The same two entries a mind's operator writes by hand, as ``(event, program, timeout)``.
+REGISTERED = (
+    ("Stop", "auto_remember.sh", None),
+    ("UserPromptSubmit", "contextual_retrieval.py", 200),
+)
+
+
+def _hooks_of(path: Path, kind: str) -> dict:
+    if not path.is_file():
+        return {}
+    if kind == "claude":
+        return json.loads(path.read_text()).get("hooks") or {}
+    import tomllib
+    return tomllib.loads(path.read_text()).get("hooks") or {}
+
+
+def _runs(hooks: dict, event: str, program: str) -> bool:
+    return any(program.split(".")[0] in str((h or {}).get("command") or "")
+               for g in hooks.get(event) or [] for h in (g or {}).get("hooks") or [])
+
+
+def registered_problems(mind_dir: Path, kind: str) -> list[str]:
+    """What a mind's settings still lack of ``REGISTERED``, in plain words; empty when
+    both entries are there. Read as settings, not searched as text."""
+    path = Path(mind_dir) / SETTINGS[kind]
+    try:
+        hooks = _hooks_of(path, kind)
+    except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+        return [f"{path} could not be read as settings ({type(exc).__name__})"]
+    return [f"{path} does not run {program} on {event}"
+            for event, program, _ in REGISTERED if not _runs(hooks, event, program)]
+
+
+def register(mind_dir: Path, kind: str, *, container_minds_dir: str = "/usr/src/app/minds",
+             python: str = "/opt/venv/bin/python3") -> list[str]:
+    """Add to this mind's settings the entries of ``REGISTERED`` it does not run yet,
+    and nothing else: every entry already there, run by hand or not, stays as it is, and
+    one that runs the program already is not given a second. Names the entries added.
+    Raises ``ValueError``, saying why, when the settings cannot be read or edited, and
+    reads the file back before it says it is done."""
+    mind_dir = Path(mind_dir)
+    path = mind_dir / SETTINGS[kind]
+    folder = f"{container_minds_dir.rstrip('/')}/{mind_dir.name}/{LOCATIONS[kind]}"
+    try:
+        hooks = _hooks_of(path, kind)
+    except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+        raise ValueError(f"{path} could not be read as settings ({type(exc).__name__}), "
+                         "so nothing was registered") from exc
+    wanted = []
+    for event, program, timeout in REGISTERED:
+        if _runs(hooks, event, program):
+            continue
+        command = (f"bash {folder}/{program}" if program.endswith(".sh")
+                   else f"{python} {folder}/{program}")
+        wanted.append((event, command, timeout))
+    if wanted:
+        if kind == "claude":
+            data = json.loads(path.read_text()) if path.is_file() else {}
+            block = data.setdefault("hooks", {})
+            for event, command, timeout in wanted:
+                block.setdefault(event, []).append({"matcher": "", "hooks": [
+                    {"type": "command", "command": command,
+                     **({"timeout": timeout} if timeout else {})}]})
+            text = json.dumps(data, indent=2) + "\n"
+        else:
+            import tomllib
+            old = path.read_text() if path.is_file() else ""
+            features = tomllib.loads(old).get("features") or {}
+            text = old + ("\n" if old and not old.endswith("\n") else "")
+            if features.get("hooks") is not True:
+                if "features" in tomllib.loads(old):
+                    raise ValueError(f"{path} has a [features] table without hooks = true, "
+                                     "which is not edited from here; nothing was registered")
+                text += "[features]\nhooks = true\n\n"
+            for event, command, timeout in wanted:
+                text += (f"[[hooks.{event}]]\n\n[[hooks.{event}.hooks]]\ntype = \"command\"\n"
+                         f"command = {json.dumps(command)}\n"
+                         + (f"timeout = {timeout}\n" if timeout else "") + "\n")
+            try:
+                tomllib.loads(text)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"the settings {path} would not be valid after the "
+                                 f"registration ({exc}); nothing was written") from exc
+        hook_install.write_text_whole(path, text)
+    left = registered_problems(mind_dir, kind)
+    if left:
+        raise ValueError("; ".join(left))
+    return [f"{event}: {Path(command.split()[-1]).name}" for event, command, _ in wanted]
+
+
+def provision(mind_dir: Path, kind: str, *, container_minds_dir: str = "/usr/src/app/minds",
+              python: str = "/opt/venv/bin/python3") -> dict:
+    """Give a Claude or codex mind its memory programs: the tracked files in its hooks
+    folder (``install``) and the two entries its settings must run (``register``). What the
+    install replaces is kept beside it, as it is everywhere. Raises ``ValueError`` saying
+    why when either step cannot be done, so a caller never reports a mind made that has
+    not been given them."""
+    try:
+        program = install(Path(mind_dir), kind)
+        added = register(Path(mind_dir), kind, container_minds_dir=container_minds_dir, python=python)
+    except (OSError, hook_install.LinkRefused) as exc:
+        raise ValueError(f"its {kind} memory programs could not be installed: {exc}") from exc
+    left = folder_drift(program.parent)
+    if left:
+        raise ValueError(f"its {kind} memory programs are not the tracked copies after the "
+                         f"install ({', '.join(left)})")
+    return {"folder": str(program.parent), "registered": added}
+
+
 #: How long the harness lets a mind's memory entry run. It must be at least the
 #: program's own longest time (a long message is searched in pieces and is given a
 #: few seconds for each); a lower setting stops the program before it has searched all
@@ -311,6 +422,28 @@ def path_drift(minds_dir: Path) -> list[str]:
                 continue
             out += [f"{mind.name}/{kind}: a hook entry runs a file that is not there: {line}"
                     for line in missing_hook_paths({"hooks": hooks}, Path(minds_dir))]
+    return out
+
+
+def foreign_folder_notes(minds_dir: Path) -> list[str]:
+    """Every Claude or codex mind whose settings file runs a file from the folder of a mind that
+    is not itself, as ``<mind>/<kind>: ...``: a fault, said plainly, as it is for a dsh mind's
+    hook file. After a rename the settings name the mind's own folder under its new name only."""
+    from minds.harness.dsh_hooks import named_foreign_minds
+    out: list[str] = []
+    for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
+        for kind, settings in SETTINGS.items():
+            path = mind / settings
+            if not path.is_file():
+                continue
+            try:
+                named = named_foreign_minds(path.read_text(), mind.name)
+            except OSError as exc:
+                out.append(f"{mind.name}/{kind}: its settings could not be read ({type(exc).__name__})")
+                continue
+            if named:
+                out.append(f"{mind.name}/{kind}: its settings run programs from the folder of "
+                           f"{', '.join(named)}, which is not this mind's own folder {mind.name}")
     return out
 
 
@@ -482,6 +615,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mind-root-inside-container", action="store_true",
                     help="the --mind-root path is the one the mind's container sees; it is "
                          "not looked for on this machine")
+    ap.add_argument("--register", metavar="MIND",
+                    help="with --minds-dir: give this one mind its memory programs and the two "
+                         "settings entries that run them (what the hive site does for a mind it "
+                         "makes); entries it already runs are left as they are")
     ap.add_argument("--install", action="store_true",
                     help="really replace the copies that differ")
     ap.add_argument("--check", action="store_true",
@@ -489,6 +626,27 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not args.minds_dir and not args.hooks_dir:
         ap.error("give --minds-dir or at least one --hooks-dir")
+    if args.register:
+        if not args.minds_dir:
+            ap.error("--register goes with --minds-dir")
+        mind = args.minds_dir / args.register
+        done = 0
+        for kind, home in LOCATIONS.items():
+            if not (mind / home.split("/")[0]).is_dir():
+                continue
+            try:
+                result = provision(mind, kind)
+            except ValueError as exc:
+                print(f"ERROR: {args.register}/{kind}: {exc}")
+                return 1
+            done += 1
+            print(f"{args.register}/{kind}: tracked programs in {result['folder']}; "
+                  + (f"registered {', '.join(result['registered'])}" if result["registered"]
+                     else "settings already run them"))
+        if not done:
+            print(f"ERROR: {args.register} has neither a .claude nor a .codex folder under {args.minds_dir}")
+            return 1
+        return 0
     if args.mind_root and args.minds_dir:
         ap.error("--mind-root names one mind's folder and goes with one --hooks-dir, not with --minds-dir")
     if args.mind_root_inside_container and not args.mind_root:
@@ -556,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.install:
         for line in timeout_drift(args.minds_dir):
             print(f"WARNING: {line}")
-    broken = path_drift(args.minds_dir)
+    broken = path_drift(args.minds_dir) + foreign_folder_notes(args.minds_dir)
     for line in broken:
         print(f"ERROR: {line}")
     warning = _session_start_warning(args.minds_dir)

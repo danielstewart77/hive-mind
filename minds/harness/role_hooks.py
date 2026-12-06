@@ -63,7 +63,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from core import mind_key
-from minds.harness import role_guard
+from minds.harness import hook_install, role_guard
 
 #: Where the tracked scripts are kept in this repository.
 SCRIPTS_DIR = Path(__file__).resolve().parent / "role_hook_scripts"
@@ -631,6 +631,12 @@ def install(harness: str, home: Path, names: list[str], *,
                     continue
             except OSError:
                 pass
+            if target.is_file() and not target.is_symlink() and target.read_bytes() != data:
+                # What a program of ours replaces is kept beside it under a dated
+                # name, as the installers do: this runs at a mind's own start, with
+                # the copy that mind's image holds, which may be an older one than
+                # the file it finds.
+                hook_install.keep(target)
             _write_whole(target, data, mode=mode)
         report["scripts"] = sorted(_files(to_copy, harness))
 

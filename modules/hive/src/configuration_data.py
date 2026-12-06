@@ -26,6 +26,14 @@ HIVE_MIND_MINDS_DIR = Path("/minds_hive_mind")
 HIVE_MIND_MINDS_CONFIG_DIR = Path("/minds_hive_mind_config")
 EDGE_MINDS_DIR = Path("/minds_edge")
 
+#: Where this console's own image holds the tracked programs a new mind is given and the
+#: installer that places them (`minds/harness`, copied in at build from the checkout: see
+#: the Dockerfile and the build context `tracked_harness` in docker-compose.yml). The console
+#: runs code from here, so it is a place no mind can write. It is never the minds folder:
+#: every container mind can write that, and a mind could then run code inside the console,
+#: which holds every mind's key folder.
+TRACKED_PROGRAMS_DIR = Path("/opt/tracked_programs/minds")
+
 #: The stack file whose ``include:`` list is what makes a mind's own compose
 #: fragment reachable. Scaffolding one without this writes a fragment no
 #: `docker compose` invocation can see, which is why creating a mind used to
@@ -246,6 +254,43 @@ def _mind_build_args() -> dict[str, str]:
 #: saying so: never a branch.
 RELEASE_CONTEXT_FILENAME = ".release-context"
 _RELEASE_CONTEXT_RE = re.compile(r"([a-z][a-z0-9+.-]*://[^\s#]+|git@[^\s#:]+:[^\s#]+)#[0-9a-f]{40}")
+
+
+def _tracked_installer():
+    """The hive's own installer of the per-message and after-turn programs
+    (`minds/harness/prompt_hooks.py`, the one the operator runs), from the copy this
+    console's image holds (built from the checkout, so the programs a new mind is given
+    are the ones the check compares once the image is current). Never read from the minds
+    folder, which every container mind can write. Raises ``ValueError``, saying where it
+    looked, when it is not there."""
+    import importlib
+    import sys
+    import types
+
+    shell = TRACKED_PROGRAMS_DIR / "harness" / "prompt_hooks.py"
+    if not shell.is_file():
+        raise ValueError(f"the tracked installer of a mind's memory programs is not at {shell}, "
+                         "so this mind could not be given them; the console's image is built without it")
+    if "minds" not in sys.modules or not hasattr(sys.modules["minds"], "__path__"):
+        package = types.ModuleType("minds")
+        package.__path__ = [str(TRACKED_PROGRAMS_DIR)]
+        sys.modules["minds"] = package
+    elif str(TRACKED_PROGRAMS_DIR) not in sys.modules["minds"].__path__:
+        sys.modules["minds"].__path__.append(str(TRACKED_PROGRAMS_DIR))
+    return importlib.import_module("minds.harness.prompt_hooks")
+
+
+def _give_memory_programs(mind_dir: Path, kind: str, uid: int) -> None:
+    """Put the tracked per-message and after-turn programs in a new Claude or codex
+    mind's hooks folder and register them in its settings, by the same installer the
+    operator uses; then hand them to the mind's own user. Raises ``ValueError`` saying
+    why when it cannot, which takes the half-made folder with it."""
+    installer = _tracked_installer()
+    installer.provision(mind_dir, kind)
+    config_dir = mind_dir / installer.LOCATIONS[kind].split("/")[0]
+    for root, folders, files in os.walk(config_dir):
+        for entry in (*folders, *files):
+            os.chown(os.path.join(root, entry), uid, uid, follow_symlinks=False)
 
 
 def mind_build_context() -> str:
@@ -608,6 +653,10 @@ def scaffold_internal_mind(
             os.chown(mind_dir / writable, uid, uid)
         os.chown(runtime_path, uid, uid)
         os.chown(mind_dir, uid, uid)
+        if not is_dsh:
+            # A dsh mind's container writes its own hooks at start; a Claude or codex
+            # mind is given the tracked memory programs here, or it is not made.
+            _give_memory_programs(mind_dir, "claude" if harness == "claude_cli" else "codex", uid)
     except BaseException:
         shutil.rmtree(mind_dir, ignore_errors=True)
         raise
