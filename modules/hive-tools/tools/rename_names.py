@@ -920,7 +920,7 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
     try:
         report['conversations'] = carry_all(folder, old, new)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         try:       # what is still to carry says which of the planned ones were carried before it stopped
             left = places_still_naming(folder, old)
             carried = [c for c in planned if c not in left]
