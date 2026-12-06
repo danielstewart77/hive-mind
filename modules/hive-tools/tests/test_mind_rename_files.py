@@ -482,3 +482,21 @@ def test_a_failed_rename_gives_a_compressed_dsh_log_back_byte_for_byte(project):
     mind_rename.rollback_files(project, operation)
     assert (session / 'session.jsonl.zstd').read_bytes() == packed
     assert sorted(p.name for p in session.iterdir()) == ['session.jsonl.zstd']
+
+
+def test_a_finished_rename_leaves_no_saved_first_frame_naming_the_old_folder(project):
+    """Story 892: when a rename is done, nothing beside a dsh log is left that names the old folder."""
+    import zstandard
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    operation = mind_rename.reserve(project, 'op-g', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions'
+    assert any(p.name.startswith('.first-frame-') for p in moved.rglob('*'))   # kept for an undo until the end
+    mind_rename._drop_first_frames(project, operation, 'renamed')
+    assert [p.name for p in moved.rglob('*') if p.is_file()] == ['session.jsonl.zstd']

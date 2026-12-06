@@ -489,6 +489,23 @@ def _keep_new(keep: Path, data: bytes, like: Path) -> None:
     _keep_owner(keep, like.stat())
 
 
+def drop_first_frames(folder: Path) -> list[str]:
+    """The saved first frames are only for an undo. Removed from beside every dsh log when a rename
+    has ended (done or undone) and when the put-right step has finished, so nothing of the mind
+    names the old folder. Raises, naming what could not be removed, never skips quietly."""
+    root = folder / '.dsh' / 'sessions'
+    removed, failed = [], []
+    for keep in sorted(root.glob('*/*/.first-frame-*')) if root.is_dir() else []:
+        try:
+            keep.unlink()
+            removed.append(str(keep.relative_to(folder)))
+        except OSError as exc:
+            failed.append(f'{keep.relative_to(folder)}: {exc}')
+    if failed:
+        raise ValueError('these saved first frames of dsh conversations could not be removed: ' + '; '.join(failed))
+    return removed
+
+
 def _rewrite_header(path: Path, new_cwd: str) -> None:
     """The first line of the log names the folder. A compressed log keeps its first frame to
     that line alone (dsh refuses it otherwise), so only the first frame is made again and
@@ -902,6 +919,7 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
     report['conversations'] = carry_all(folder, old, new)
+    drop_first_frames(folder)
     report['still_name_the_old_folder'] = binary_still_named(folder, old)
     return report
 

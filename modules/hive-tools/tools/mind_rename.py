@@ -308,6 +308,16 @@ def _drop_start_file_copies(root, operation):
         save(root, operation)
 
 
+def _drop_first_frames(root, operation, name):
+    """The first frames saved beside dsh's logs are only for the undo: removed when the rename is
+    done; said in the record when they cannot be."""
+    try:
+        rename_names.drop_first_frames(root / 'minds' / name)
+    except ValueError as exc:
+        operation['leftover'] = (operation.get('leftover', '') + ' ' + str(exc)).strip()
+        save(root, operation)
+
+
 def preflight(root, operation):
     """Everything that could make the rename refuse, found before the mind is stopped or anything
     moves: a conversation record that cannot be read or written back as it is, a file too large to
@@ -460,6 +470,7 @@ def rollback_files(root, operation):
             # The same carry the other way round: it reads the fields, so it puts back a carry that
             # stopped half way as well as a whole one.
             rename_names.carry_all(source, new, old)
+            rename_names.drop_first_frames(source)
     attempt('the conversations', conversations_back)
     for relative, backup in (('runtime.yaml', 'runtime.backup'), ('container/compose.yaml', 'compose.backup')):
         attempt(relative, lambda r=relative, b=backup: restore_file(r, b))
@@ -730,6 +741,7 @@ async def action_route(operation_id: str, action: str, path: str = Query(...), c
                 operation['stage'] = 'committed'
                 save(root, operation)
                 _drop_start_file_copies(root, operation)
+                _drop_first_frames(root, operation, operation['new'])
                 subprocess.run(['docker', 'rm', 'hive-mind-' + operation['old']], cwd=root, capture_output=True, timeout=120)
                 return operation
             raise ValueError('Invalid rename transition')
