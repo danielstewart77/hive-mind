@@ -896,7 +896,7 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
         if path.is_file() and os.geteuid() != 0 and not os.access(path, os.W_OK):
             raise ValueError(f'{path.relative_to(folder)} is owned by {path.stat().st_uid} and this account '
                              f'cannot write it: run this as root (the files it writes keep their owners)')
-    check(folder, old, new)
+    planned = check(folder, old, new)
     if compose_path.is_file():
         raw = compose_path.read_bytes()
         swapped = swap_bytes(raw, old, new)         # as text, so its comments stay
@@ -918,7 +918,16 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
             replace_file(runtime_path, swap_bytes(text, old, new))
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
-    report['conversations'] = carry_all(folder, old, new)
+    try:
+        report['conversations'] = carry_all(folder, old, new)
+    except (ValueError, OSError) as exc:
+        try:       # what is still to carry says which of the planned ones were carried before it stopped
+            left = places_still_naming(folder, old)
+            carried = [c for c in planned if c not in left]
+        except ValueError:
+            carried = 'could not be told'
+        raise ValueError(f'{exc}. Already changed before this: files {report["files"] or "none"}; '
+                         f'conversations {carried or "none"}') from exc
     try:
         drop_first_frames(folder)
     except ValueError as exc:

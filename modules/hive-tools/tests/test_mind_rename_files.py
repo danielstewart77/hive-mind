@@ -536,3 +536,29 @@ def test_putting_right_a_mind_whose_first_frame_cannot_be_removed_says_what_it_a
     message = str(failure.value)
     assert '.first-frame-stuck' in message
     assert 'runtime.yaml' in message and 'dsh conversation abc' in message
+
+
+def test_putting_right_a_mind_whose_second_conversation_cannot_be_carried_says_what_it_already_changed(project, monkeypatch):
+    """Story 892: when carrying stops part way, the failure names the settings files and conversations already changed."""
+    import zstandard
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    for name in ('aaa', 'zzz'):
+        session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / name
+        session.mkdir(parents=True)
+        header = (_compact({'type': 'session', 'version': 0, 'id': name, 'createdAt': 1,
+                            'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+        (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    real_replace = rename_names.replace_file
+
+    def stuck(path, *a, **kw):
+        if path.parent.name == 'zzz':
+            raise PermissionError('held')
+        return real_replace(path, *a, **kw)
+    monkeypatch.setattr(rename_names, 'replace_file', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+    message = str(failure.value)
+    assert 'zzz' in message
+    assert 'runtime.yaml' in message and 'dsh conversation aaa' in message
+    assert 'dsh conversation zzz' not in message.split('Already changed before this')[1]
