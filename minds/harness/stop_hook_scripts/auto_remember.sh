@@ -33,15 +33,49 @@ EVENT=$(cat)
 # Run the whole save in a session of its own. The harness of some minds ends
 # every hook's process group when the turn's process exits, and a save left in
 # that group is killed mid-classification: nothing stored, nothing logged, no
-# note. The save is started with `setsid -f`, and this hook waits until it says
-# it is in its own session (it prints one line, then closes its output), so a
-# group ended the instant this hook returns finds nothing of the save in it.
-# Without setsid, or a setsid that cannot do this, the save runs where it is.
-if [ -z "${AUTO_REMEMBER_DETACHED:-}" ] && command -v setsid >/dev/null 2>&1; then
-    _READY=$(printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid -f bash "${BASH_SOURCE[0]}" 2>/dev/null)
-    [ "$_READY" = "in-own-session" ] && exit 0
-    # setsid -f is not there on this machine: start it the older way.
-    printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 setsid bash "${BASH_SOURCE[0]}" >/dev/null 2>&1 &
+# note. The save is started with `setsid -f`, and this hook waits (at most five
+# seconds, so a copy that never answers cannot hold the turn) until it says it
+# is in its own session, so a group ended the instant this hook returns finds
+# nothing of the save in it. If setsid -f cannot start it (an older setsid, or one
+# that fails), the older `setsid`, then the plain program, is tried, and each
+# step down is written to hooks.log beside the mind's other records.
+_launch_detached() {   # args: the command words; returns 0 ready, 1 failed to start, 2 no answer in time
+    local out pid i
+    out="$(mktemp 2>/dev/null)" || return 1
+    printf '%s' "$EVENT" | AUTO_REMEMBER_DETACHED=1 "$@" >"$out" 2>/dev/null &
+    pid=$!
+    for i in $(seq 1 50); do
+        if grep -q '^in-own-session$' "$out" 2>/dev/null; then rm -f "$out"; return 0; fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"; local rc=$?
+            grep -q '^in-own-session$' "$out" 2>/dev/null && { rm -f "$out"; return 0; }
+            [ $rc -ne 0 ] && { rm -f "$out"; return 1; }
+        fi
+        sleep 0.1
+    done
+    rm -f "$out"; return 2
+}
+_hook_log() {
+    local d="${AUTO_REMEMBER_LOG_DIR:-${MIND_ROOT:-$HOOK_DIR}/data/auto-remember}"
+    mkdir -p "$d" 2>/dev/null
+    printf '%s\n' "$(date -u +%FT%TZ) $1" >> "$d/hooks.log" 2>/dev/null
+}
+if [ -z "${AUTO_REMEMBER_DETACHED:-}" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        _launch_detached setsid -f bash "${BASH_SOURCE[0]}"; _rc=$?
+        [ $_rc -eq 0 ] && exit 0
+        if [ $_rc -eq 2 ]; then
+            _hook_log "the save was started in a session of its own but did not say so within five seconds; not started again"
+            exit 0
+        fi
+        _hook_log "setsid -f could not start the save; trying setsid without -f"
+        _launch_detached setsid bash "${BASH_SOURCE[0]}"; _rc=$?
+        [ $_rc -ne 1 ] && exit 0
+        _hook_log "setsid could not start the save; it runs in the hook's own process group and a harness that ends the group may end it"
+    else
+        _hook_log "there is no setsid on this machine; the save runs in the hook's own process group and a harness that ends the group may end it"
+    fi
+    _launch_detached bash "${BASH_SOURCE[0]}"
     exit 0
 fi
 SESSION_ID=$(echo "$EVENT" | jq -r '.session_id // ""' 2>/dev/null)
@@ -104,15 +138,49 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
             MIND_ROOT="$_OWN_ROOT"
         fi
     fi
+    # The mind's settings file fills in what the service did not hand; it never
+    # replaces what was handed (a variable handed non-empty keeps its value). Three
+    # groups go together, so a handed value is never mixed with the file's: the key
+    # (MIND_KEY, MIND_KEY_FILE, LUCENT_BEARER_TOKEN, HIVE_TOOLS_TOKEN), the addresses
+    # (LUCENT_URL, LUCENT_URL_SELF, HIVE_TOOLS_URL) and the identity (MIND_NAME,
+    # MIND_ID). When any one of a group was handed, the file gives none of that
+    # group. A session handed nothing (started by hand) takes whole groups from the
+    # file, which is what the file is for. The file is also read in a bare shell to
+    # learn whose it is, for the check below.
+    _FILE_NAME=""; _FILE_ID=""
     if [ -r "$MIND_ROOT/.env" ]; then
+        _FILE_NAME="$(env -i bash -c 'set +u; . "$1" >/dev/null 2>&1; printf %s "${MIND_NAME:-}"' _ "$MIND_ROOT/.env" 2>/dev/null)"
+        _FILE_ID="$(env -i bash -c 'set +u; . "$1" >/dev/null 2>&1; printf %s "${MIND_ID:-}"' _ "$MIND_ROOT/.env" 2>/dev/null)"
+        _RESTORE=""; _HANDED_NAMES=" "
+        for _n in $(compgen -e); do
+            case "$_n" in _*|BASH*|SHELLOPTS|PWD|OLDPWD|SHLVL|IFS) continue ;; esac
+            if [ -n "${!_n}" ]; then
+                _RESTORE+="$(printf 'export %s=%q' "$_n" "${!_n}")"$'\n'
+                _HANDED_NAMES+="$_n "
+            fi
+        done
         set -a; . "$MIND_ROOT/.env"; set +a
+        for _group in "MIND_KEY MIND_KEY_FILE LUCENT_BEARER_TOKEN HIVE_TOOLS_TOKEN" \
+                      "LUCENT_URL LUCENT_URL_SELF HIVE_TOOLS_URL" "MIND_NAME MIND_ID"; do
+            _any=""
+            for _n in $_group; do case "$_HANDED_NAMES" in *" $_n "*) _any=1 ;; esac; done
+            [ -n "$_any" ] || continue
+            for _n in $_group; do
+                case "$_HANDED_NAMES" in *" $_n "*) ;; *) unset "$_n" ;; esac
+            done
+        done
+        eval "$_RESTORE"
+        unset _RESTORE _HANDED_NAMES _group _any _n
     fi
     if [ -n "${_NAMED_USED:-}" ]; then
-        # A folder that is another mind's must not make this one save as it.
-        if { [ -n "$_HANDED_NAME" ] && [ "$_HANDED_NAME" != "${MIND_NAME:-}" ]; } \
-           || { [ -n "$_HANDED_ID" ] && [ "$_HANDED_ID" != "${MIND_ID:-}" ]; }; then
+        # When the service handed a mind name or id, a folder whose settings name another
+        # mind must not make this one save as it. A session handed neither (started by
+        # hand) takes the file's identity, which is what the file is for: whoever can write
+        # the file in the hooks folder can name which mind a hand-started session saves as.
+        if { [ -n "$_HANDED_NAME" ] && [ -n "$_FILE_NAME" ] && [ "$_HANDED_NAME" != "$_FILE_NAME" ]; } \
+           || { [ -n "$_HANDED_ID" ] && [ -n "$_FILE_ID" ] && [ "$_HANDED_ID" != "$_FILE_ID" ]; }; then
             _BAD_ROOT=1
-            _ROOT_PROBLEM="$_NAMED_ROOT belongs to the mind ${MIND_NAME:-?}, not to ${_HANDED_NAME:-this one}"
+            _ROOT_PROBLEM="$_NAMED_ROOT belongs to the mind ${_FILE_NAME:-?}, not to ${_HANDED_NAME:-this one}"
             unset MIND_KEY MIND_KEY_FILE LUCENT_BEARER_TOKEN HIVE_TOOLS_TOKEN
             MIND_NAME="$_HANDED_NAME"; MIND_ID="$_HANDED_ID"
             MIND_ROOT="$HOOK_DIR"

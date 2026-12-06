@@ -244,6 +244,43 @@ def test_a_save_survives_the_harness_ending_the_hooks_process_group_when_the_hoo
     assert stored and any(x.get("status") == "pass" for x in lines)
 
 
+def _hook_then_group_ended_at_once(tmp_path, server, hooks_dir):
+    """The hook, then the group ended by the very next command in the same shell:
+    no pause between the hook returning and the group going."""
+    env = _env(tmp_path, server)
+    event = json.dumps({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    proc = subprocess.Popen(["bash", "-c", 'bash "$0"; kill -KILL 0', str(hooks_dir / "auto_remember.sh")],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=env, text=True, start_new_session=True)
+    proc.stdin.write(event)
+    proc.stdin.close()
+    proc.wait(timeout=30)
+
+
+def test_a_save_survives_a_group_ended_the_instant_the_hook_returns_every_time(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    shutil.copy(SHELL, hooks / "auto_remember.sh")
+    shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
+    passes = 0
+    with _Server(routes) as server:
+        for _ in range(10):
+            log = tmp_path / "log" / "runs.jsonl"
+            before = len(log.read_text().splitlines()) if log.exists() else 0
+            _hook_then_group_ended_at_once(tmp_path, server, hooks)
+            end = time.time() + 6
+            while time.time() < end and not (log.exists() and len(log.read_text().splitlines()) > before):
+                time.sleep(0.05)
+            lines = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+            if not (len(lines) > before and lines[-1].get("status") == "pass"):
+                break
+            passes += 1
+
+    assert passes == 10
+
+
 @pytest.mark.parametrize("how", ["missing", "unopenable"])
 def test_a_turn_log_that_is_missing_or_cannot_be_opened_is_a_logged_failure_and_a_note(tmp_path, how):
     target = tmp_path / "gone.jsonl"
@@ -713,18 +750,30 @@ def test_a_named_folder_that_is_another_minds_is_a_failed_save_and_never_saves_a
     assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
 
 
-@pytest.mark.parametrize("how", ["relative", "top", "link"])
+@pytest.mark.parametrize("how", ["relative", "top", "link", "link-to-its-own-folder"])
 def test_a_mind_root_that_is_not_a_whole_path_the_top_of_the_machine_or_a_link_is_a_failed_save(tmp_path, how):
     real = _other_mind_folder(tmp_path)
-    named = {"relative": "some/folder", "top": "/", "link": str(tmp_path / "link-to-mind")}[how]
+    own = tmp_path / "own-mind"
+    own.mkdir()
+    (own / ".env").write_text("MIND_NAME=ada\nMIND_ID=m1\n")
+    named = {"relative": "some/folder", "top": "/", "link": str(tmp_path / "link-to-mind"),
+             "link-to-its-own-folder": str(tmp_path / "link-to-own")}[how]
     if how == "link":
         os.symlink(real, named)
-    with _Server({**WORKING}) as server:
+    if how == "link-to-its-own-folder":
+        os.symlink(own, named)
+    said = {"relative": "not a whole path", "top": "top of the machine", "link": "link",
+            "link-to-its-own-folder": "link"}[how]
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "1"})}
+    with _Server(routes) as server:
         _run_shell(tmp_path, server, MIND_ROOT="", hook_files=[("mind-root", named + "\n")])
+        stored = "/memory/store" in server.seen
 
     notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
-    assert notes and "mind-root" in notes[0]["reason"]
+    assert notes and "mind-root" in notes[0]["reason"] and said in notes[0]["reason"]
     assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
+    assert not stored
 
 
 def test_the_install_and_its_check_cover_a_dsh_minds_shell_saver_and_leave_its_other_files_alone(tmp_path):
@@ -743,3 +792,43 @@ def test_the_install_and_its_check_cover_a_dsh_minds_shell_saver_and_leave_its_o
     assert prompt_hooks.drifted(tmp_path) == []
     assert (hooks / "auto_remember.sh").read_text() == SHELL.read_text()
     assert (hooks / "contextual_retrieval.py").read_text() == "# its own per-message program\n"
+
+
+def _mind_folder_with_unreachable_addresses(tmp_path: Path) -> Path:
+    mind = tmp_path / "mind-with-file"
+    mind.mkdir()
+    (mind / ".env").write_text("MIND_NAME=ada\nMIND_ID=m1\nMIND_KEY=file-key-never-handed\n"
+                               "LUCENT_URL_SELF=http://127.0.0.1:9\nHIVE_TOOLS_URL=http://127.0.0.1:9\n")
+    return mind
+
+
+def test_addresses_the_service_handed_are_never_replaced_by_the_minds_settings_file(tmp_path):
+    mind = _mind_folder_with_unreachable_addresses(tmp_path)
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, MIND_ROOT="",
+                   hook_files=[("mind-root", f"{mind}\n")],
+                   LUCENT_URL="", LUCENT_URL_SELF=server.url, HIVE_TOOLS_URL=server.url)
+        stored = "/memory/store" in server.seen
+
+    runs = (tmp_path / "log" / "runs.jsonl").read_text()
+    assert stored and '"status":"pass"' in runs
+    assert not _notes(tmp_path)
+
+
+def test_a_session_started_by_hand_with_nothing_handed_takes_its_addresses_from_the_settings_file(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        mind = tmp_path / "mind-with-file"
+        mind.mkdir()
+        (mind / ".env").write_text(f"MIND_NAME=ada\nMIND_ID=m1\nMIND_KEY=file-key-1234\n"
+                                   f"LUCENT_URL_SELF={server.url}\nHIVE_TOOLS_URL={server.url}\n")
+        env_gone = dict.fromkeys(["MIND_NAME", "MIND_ID", "MIND_KEY", "LUCENT_BEARER_TOKEN",
+                                  "HIVE_TOOLS_TOKEN", "LUCENT_URL", "LUCENT_URL_SELF", "HIVE_TOOLS_URL"], "")
+        _run_shell(tmp_path, server, wait_for_note=False, MIND_ROOT="",
+                   hook_files=[("mind-root", f"{mind}\n")], **env_gone)
+        stored = "/memory/store" in server.seen
+
+    assert stored and '"status":"pass"' in (tmp_path / "log" / "runs.jsonl").read_text()
