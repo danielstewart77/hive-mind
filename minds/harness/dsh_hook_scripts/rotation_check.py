@@ -175,9 +175,30 @@ def _window(measured: dict) -> int | None:
     return _proxy_window(model)
 
 
+def _tell_mind(reason: str) -> None:
+    """Leave a note for the mind's next message; one that cannot be left is
+    logged, the one place left to say so."""
+    try:
+        import save_notes
+        if save_notes.self_started():
+            return
+        save_notes.write_note(
+            save_notes.notes_dir(), save_notes.conversation_key(),
+            "the size check of this conversation",
+            f"the record of the turn could not be read, so its size was not measured: {reason}")
+    except Exception as exc:  # noqa: BLE001 — a hook never fails the turn
+        hive.log(NAME, f"a failed size check could not be noted ({type(exc).__name__}): {reason}")
+
+
 def _entries(event: dict) -> list[dict]:
     path = dsh_transcript.resolve(event)
     if path is None:
+        if dsh_transcript.LAST_PROBLEM:
+            # A conversation whose size cannot be measured is never rotated, so
+            # the mind is told, and the line names the cause for the operator.
+            hive.log(NAME, f"the log could not be read sid={event.get('session_id')}: "
+                           f"{dsh_transcript.LAST_PROBLEM}")
+            _tell_mind(dsh_transcript.LAST_PROBLEM)
         return []
     try:
         lines = path.read_text(errors="replace").splitlines()

@@ -247,12 +247,22 @@ def capture(event: dict) -> list[str]:
     """Classify this turn and store what applies; the stored entry ids."""
     sid = str(event.get("session_id") or "")
     raw = str(event.get("transcript_path") or "")
-    if not raw or dsh_transcript.is_delegate_log(Path(raw)):
+    if not raw:
         return []
+    origin = dsh_transcript.log_origin(Path(raw))
+    if origin == "delegate":
+        return []
+    if origin == "unknown" and not Path(raw).is_file():
+        return []   # no log yet: the first turn of a conversation
+    # "unknown" with a log that is there is a log nobody could read: a failed
+    # save, told to the mind, never taken for a delegate's turn and dropped.
     path = dsh_transcript.resolve(event)
+    if origin == "unknown" and path is None and not dsh_transcript.LAST_PROBLEM:
+        dsh_transcript.LAST_PROBLEM = dsh_transcript.why_unreadable(Path(raw))
     if path is None:
         _record(session_id=sid, status="fail", reason="unreadable-transcript")
-        _note(KIND_TURN, "the record of the turn could not be read")
+        _note(KIND_TURN, "the record of the turn could not be read"
+                         + (f": {dsh_transcript.LAST_PROBLEM}" if dsh_transcript.LAST_PROBLEM else ""))
         return []
     entries = []
     for line in path.read_text(errors="replace").splitlines():

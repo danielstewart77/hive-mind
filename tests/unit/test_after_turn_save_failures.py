@@ -41,7 +41,7 @@ class _Server:
     """Routes answer ``(status, body)``; every path asked is recorded."""
 
     def __init__(self, routes):
-        self.routes, self.seen, self.bodies = routes, [], {}
+        self.routes, self.seen, self.bodies, self.auths = routes, [], {}, {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -50,6 +50,7 @@ class _Server:
                 path = self.path.split("?")[0]
                 outer.seen.append(path)
                 outer.bodies.setdefault(path, []).append(raw.decode("utf-8", "replace"))
+                outer.auths.setdefault(path, []).append(self.headers.get("Authorization"))
                 status, body = outer.routes.get(path, (200, {}))
                 data = json.dumps(body).encode()
                 self.send_response(status)
@@ -94,7 +95,8 @@ def _env(tmp_path, server, **extra):
     env = {k: v for k, v in os.environ.items()
            if k not in ("MIND_KEY", "LUCENT_BEARER_TOKEN", "HIVE_TOOLS_TOKEN", "MIND_ID",
                         "MIND_NAME", "HIVE_SESSION_ID", "ROTATION_SPAWN",
-                        "HIVEMIND_SCHEDULED_TASK", "MIND_PROXY_KEY", "DSH_API_KEY")}
+                        "HIVEMIND_SCHEDULED_TASK", "MIND_PROXY_KEY", "DSH_API_KEY",
+                        "MIND_KEY_FILE")}
     env.update({"MIND_ID": "m1", "MIND_NAME": "ada", "MIND_ROOT": str(tmp_path / "mind"),
                 "HIVE_SESSION_ID": "conv1", "AUTO_REMEMBER_LOG_DIR": str(tmp_path / "log"),
                 "LUCENT_URL": server.url, "LUCENT_URL_SELF": server.url,
@@ -832,3 +834,110 @@ def test_a_session_started_by_hand_with_nothing_handed_takes_its_addresses_from_
         stored = "/memory/store" in server.seen
 
     assert stored and '"status":"pass"' in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+# --- a save that may be lost is told to the mind, whatever the fallback ----------
+
+def _bin_without(tmp_path: Path, name: str) -> Path:
+    """A folder of links to every program on this machine except `name`."""
+    folder = tmp_path / "bin"
+    folder.mkdir(exist_ok=True)
+    for source in Path("/usr/bin").iterdir():
+        if source.name != name:
+            (folder / source.name).symlink_to(source)
+    return folder
+
+
+def _fake_setsid(tmp_path: Path, body: str) -> Path:
+    folder = tmp_path / "fake-bin"
+    folder.mkdir(exist_ok=True)
+    (folder / "setsid").write_text("#!/bin/bash\n" + body + "\n")
+    (folder / "setsid").chmod(0o755)
+    return folder
+
+
+def _run_with_group_ended_at_once(tmp_path, server, path_dir: Path, wait: float):
+    hooks = tmp_path / "hooks"
+    hooks.mkdir(exist_ok=True)
+    shutil.copy(SHELL, hooks / "auto_remember.sh")
+    shutil.copy(CLAUDE_DIR / "save_notes.py", hooks / "save_notes.py")
+    env = _env(tmp_path, server)
+    env["PATH"] = f"{path_dir}:{env['PATH']}" if path_dir.name == "fake-bin" else str(path_dir)
+    event = json.dumps({"session_id": "s-1", "transcript_path": str(_transcript(tmp_path))})
+    proc = subprocess.Popen(["bash", "-c", 'bash "$0"; kill -KILL 0', str(hooks / "auto_remember.sh")],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=env, text=True, start_new_session=True)
+    proc.stdin.write(event)
+    proc.stdin.close()
+    proc.wait(timeout=30)
+    time.sleep(wait)
+
+
+@pytest.mark.parametrize("how", ["setsid-exits-1", "no-setsid"])
+def test_a_save_that_could_only_run_in_the_hooks_own_group_leaves_a_note_before_the_group_ends(tmp_path, how):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    path_dir = (_fake_setsid(tmp_path, "exit 1") if how == "setsid-exits-1"
+                else _bin_without(tmp_path, "setsid"))
+    with _Server(routes) as server:
+        _run_with_group_ended_at_once(tmp_path, server, path_dir, wait=1.0)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "may not have been saved" in notes[0]["reason"]
+    assert "gardens" not in json.dumps(notes)
+
+
+def test_a_save_whose_launcher_is_too_slow_to_confirm_leaves_a_note_the_mind_will_see(tmp_path):
+    real = shutil.which("setsid")
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    path_dir = _fake_setsid(tmp_path, f'sleep 7\nexec {real} "$@"')
+    with _Server(routes) as server:
+        _run_with_group_ended_at_once(tmp_path, server, path_dir, wait=0.5)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert notes and "may not have been saved" in notes[0]["reason"]
+
+
+# --- the three groups of settings, each held whole -------------------------------
+
+def test_a_key_the_service_handed_is_never_replaced_by_the_key_in_the_minds_settings_file(tmp_path):
+    mind = _mind_folder_with_unreachable_addresses(tmp_path)
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False, MIND_ROOT="",
+                   hook_files=[("mind-root", f"{mind}\n")])
+        sent = server.auths.get("/memory/store", [])
+
+    handed_key_was_used = sent == [f"Bearer {KEY}"]
+    assert handed_key_was_used
+
+
+def test_the_settings_file_gives_none_of_the_addresses_when_the_service_handed_any_of_them(tmp_path):
+    mind = tmp_path / "mind-with-file"
+    mind.mkdir()
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "e1"})}
+    with _Server(routes) as handed, _Server({}) as filed:
+        (mind / ".env").write_text(f"MIND_NAME=ada\nMIND_ID=m1\nLUCENT_URL={filed.url}\n")
+        _run_shell(tmp_path, handed, wait_for_note=False, MIND_ROOT="",
+                   hook_files=[("mind-root", f"{mind}\n")], LUCENT_URL="")
+        stored_where_handed = "/memory/store" in handed.seen
+        stored_where_filed = "/memory/store" in filed.seen
+
+    assert stored_where_handed and not stored_where_filed
+
+
+def test_a_save_handed_a_key_and_addresses_but_no_name_is_not_made_as_the_mind_a_folder_names(tmp_path):
+    other = _other_mind_folder(tmp_path)
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": "1"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, MIND_ROOT="", MIND_NAME="", MIND_ID="",
+                   hook_files=[("mind-root", f"{other}\n")])
+        stored = "/memory/store" in server.seen
+
+    assert not stored
+    assert "mind-root-unusable" in (tmp_path / "log" / "runs.jsonl").read_text()
+    assert _notes(tmp_path)
