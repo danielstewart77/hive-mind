@@ -924,7 +924,7 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
         try:       # what is still to carry says which of the planned ones were carried before it stopped
             left = places_still_naming(folder, old)
             carried = [c for c in planned if c not in left]
-        except ValueError:
+        except (ValueError, OSError, sqlite3.Error):
             carried = 'could not be told'
         raise ValueError(f'{exc}. Already changed before this: files {report["files"] or "none"}; '
                          f'conversations {carried or "none"}') from exc
