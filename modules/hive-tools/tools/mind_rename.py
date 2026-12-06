@@ -409,6 +409,10 @@ def rename_files(root, operation):
     try:
         rename_names.rewrite_files(target, old, new, lambda path: _inside(target, path, operation))
         operation['carried'] = rename_names.carry_all(target, old, new)
+        left = rename_names.places_still_naming(target, old)
+        if left:
+            raise ValueError('after the carry these still name the old folder in a place field, so the rename '
+                             'is undone: ' + ', '.join(left[:10]))
         # What still names the old folder and is not text (the harness's diagnostic logs): said on
         # the page of the finished rename, never skipped quietly.
         operation['old_name_left'] = rename_names.binary_still_named(target, old)

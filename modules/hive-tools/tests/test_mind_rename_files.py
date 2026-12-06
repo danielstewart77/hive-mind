@@ -26,6 +26,7 @@ def project(tmp_path):
     # name, in a harness folder and in the hooks and skill folders beside them.
     (folder / '.codex').mkdir()
     (folder / '.codex' / 'config.toml').write_text('cwd = "/usr/src/app/minds/original"\n')
+    (folder / 'container' / 'compose.yaml.before-x').write_text('/usr/src/app/minds/original\n')
     (folder / 'hooks').mkdir()
     (folder / 'hooks' / 'rotation_fire.sh').write_text('ROOT=/usr/src/app/minds/original\nsource $ROOT/hooks/x\n')
     (folder / 'reference' / 'skills').mkdir(parents=True)
@@ -370,7 +371,9 @@ def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_fin
     assert json.loads(carried.split(b'\n')[0])['cwd'] == '/usr/src/app/minds/renamed/data'
     assert b'it printed /usr/src/app/minds/original/data/x' in carried      # history is not altered
     assert oct(moved.parent.stat().st_mode & 0o777) == '0o700'
+    assert 'original' not in (project / 'minds' / 'renamed' / 'container' / 'compose.yaml.before-x').read_text()
     mind_rename.rollback_files(project, operation)
+    assert (project / 'minds' / 'original' / 'container' / 'compose.yaml.before-x').read_text() == '/usr/src/app/minds/original\n'
     assert _plain((session / 'session.jsonl.zstd').read_bytes()) == body
     assert not (project / 'minds' / 'renamed').exists()
 
@@ -430,3 +433,52 @@ def test_a_conversation_that_cannot_be_carried_refuses_the_rename_before_the_min
     assert state['original_running'] is True
     assert mind.is_dir() and not (project / 'minds' / 'renamed').exists()
     assert 'line 2' in mind_rename.load(project, 'op-b')['failure']
+
+
+def test_a_rename_to_a_name_of_the_same_length_carries_every_claude_and_codex_record(project):
+    """Story 892, protected behaviour 2: the carry the undo reverses is done whatever the length of
+    the new name, so an undo has something to put back. 'relocate' has the letters 'original' has:
+    every record is the same size after the carry, and every place field must still change."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original/data'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    record = _compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n'
+    (claude / 's1.jsonl').write_text(record)
+    codex = mind / '.codex' / 'sessions' / '2026' / '12' / '01'
+    codex.mkdir(parents=True)
+    rollout = _compact({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}}) + '\n'
+    (codex / 'rollout-c1.jsonl').write_text(rollout)
+    operation = mind_rename.reserve(project, 'op-e', 'uuid-kept', 'original', 'relocate', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    new = project / 'minds' / 'relocate'
+    moved = json.loads((new / '.claude' / 'projects' / '-usr-src-app-minds-relocate-data' / 's1.jsonl').read_text())
+    assert moved['cwd'] == '/usr/src/app/minds/relocate/data'
+    moved = json.loads((new / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl').read_text())
+    assert moved['payload']['cwd'] == '/usr/src/app/minds/relocate/data'
+    mind_rename.rollback_files(project, operation)
+    assert (claude / 's1.jsonl').read_text() == record
+    assert (codex / 'rollout-c1.jsonl').read_text() == rollout
+
+
+def test_a_failed_rename_gives_a_compressed_dsh_log_back_byte_for_byte(project):
+    """Story 892, protected behaviour 2: after the undo the log is the file dsh wrote, its first
+    compressed frame included, not one this program made again. The frame is written by a
+    different compressor setting than the program's own, so a re-made frame cannot match."""
+    import zstandard
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n').encode()
+    rest = (_compact({'type': 'tool/result', 'data': {'message': {'text': 'x'}}}) + '\n').encode()
+    packed = (zstandard.ZstdCompressor(level=19, write_checksum=False).compress(header)
+              + zstandard.ZstdCompressor(level=1, write_checksum=True).compress(rest))
+    (session / 'session.jsonl.zstd').write_bytes(packed)
+    operation = mind_rename.reserve(project, 'op-f', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    mind_rename.rollback_files(project, operation)
+    assert (session / 'session.jsonl.zstd').read_bytes() == packed
+    assert sorted(p.name for p in session.iterdir()) == ['session.jsonl.zstd']

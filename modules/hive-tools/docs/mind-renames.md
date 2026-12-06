@@ -79,9 +79,11 @@ original image/configuration are needed to recover safely.
 
 ## A mind an older rename left half-named
 
-`python -m tools.rename_names --folder minds/<name> --old <old> --new <name>`, from the tools
-folder, as root, in a Python that has PyYAML and zstandard (the tools container), with the mind
-stopped. It refuses a running mind, and a machine that cannot say (no docker) unless told with
+`python -m tools.rename_names --folder <stack folder>/minds/<name> --old <old> --new <name>`, run
+as root inside the tools container (`docker exec -u root -w /app hive-tools ...`), which has PyYAML and
+zstandard and mounts the minds at the stack's own host path, HIVE_RENAME_PROJECT_DIR (see
+docker-compose.mind-renames.yml), so the folder is written with that host path, with the mind
+stopped. A folder with no runtime.yaml is refused in plain words, so a wrong path never reports success. It refuses a running mind, and a machine that cannot say (no docker) unless told with
 `--confirm-stopped`. It checks everything it could refuse before it writes anything, and every
 file it writes keeps the owner and mode it had (the container file is root's; the conversation
 files stay the mind's). `--check` changes nothing and says what it would change. Run twice, the

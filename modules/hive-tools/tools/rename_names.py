@@ -117,6 +117,10 @@ def _relative(folder: Path, path: Path) -> str:
 
 def start_tree(folder: Path) -> list[Path]:
     found = [p for p in sorted(folder.glob('runtime.yaml*')) if p.is_file() and not p.is_symlink()]
+    # copies kept beside the container file (compose.yaml.before-..., .compose.yaml.pre-...): the file
+    # itself is written by the rename on its own, its copies are text like any other
+    found += [p for p in sorted((folder / 'container').glob('*compose.yaml*'))
+              if p.name != 'compose.yaml' and p.is_file() and not p.is_symlink()]
     for name in START_FOLDERS:
         base = folder / name
         if not base.is_dir():
@@ -383,13 +387,15 @@ class Shifts:
 
     def __init__(self):
         self.lines = []  # (old start, old length, new length)
+        self.changed = False  # some line was made again, whatever its length
 
     def add(self, start, before, after):
+        self.changed = True
         if before != after:
             self.lines.append((start, before, after))
 
     def __bool__(self):
-        return bool(self.lines)
+        return self.changed
 
     def to_new(self, offset: int) -> int:
         delta = 0
@@ -471,28 +477,57 @@ def _header_cwd(path: Path):
     return header.get('cwd')
 
 
+def _frame_keep(path: Path, cwd) -> Path:
+    """Where the first compressed frame of a log is kept while the log names another folder: beside
+    the log, named for the folder the frame names."""
+    import hashlib
+    return path.with_name('.first-frame-' + hashlib.sha256(str(cwd).encode()).hexdigest()[:16])
+
+
+def _keep_new(keep: Path, data: bytes, like: Path) -> None:
+    keep.write_bytes(data)
+    _keep_owner(keep, like.stat())
+
+
 def _rewrite_header(path: Path, new_cwd: str) -> None:
     """The first line of the log names the folder. A compressed log keeps its first frame to
     that line alone (dsh refuses it otherwise), so only the first frame is made again and
-    every frame after it is carried byte for byte."""
+    every frame after it is carried byte for byte. The frame it replaces is kept beside the log,
+    and when a later carry puts the log back to the folder that frame names, that very frame is
+    put back, so an undo gives the log back byte for byte."""
     raw = path.read_bytes()
     if path.name.endswith('.zstd'):
         decompressor = zstandard.ZstdDecompressor().decompressobj()
         first_frame = decompressor.decompress(raw)
         rest = decompressor.unused_data
+        original = raw[:len(raw) - len(rest)]
         first, newline, tail = first_frame.partition(b'\n')
+        header = json.loads(first)
+        keep = _frame_keep(path, new_cwd)
+        if keep.is_file() and not tail:
+            kept = keep.read_bytes()
+            try:
+                check = zstandard.ZstdDecompressor().decompressobj()
+                kept_header = json.loads(check.decompress(kept).partition(b'\n')[0])
+                whole = not check.unused_data
+            except (ValueError, zstandard.ZstdError):
+                whole = False
+            if whole and kept_header.get('cwd') == new_cwd:
+                replace_file(path, kept + rest)       # dsh's own first frame, as it wrote it
+                keep.unlink()
+                return
         if tail:  # dsh reads the first frame as the header alone: the rest becomes its own frame
             rest = zstandard.ZstdCompressor(write_checksum=True).compress(tail) + rest
-    else:
-        first, newline, rest = raw.partition(b'\n')
+        else:     # dsh's own frame is kept so that an undo can give it back exactly
+            _keep_new(_frame_keep(path, header.get('cwd')), original, path)
+        header['cwd'] = new_cwd
+        line = _dump(header).encode() + newline
+        replace_file(path, zstandard.ZstdCompressor(write_checksum=True).compress(line) + rest)
+        return
+    first, newline, rest = raw.partition(b'\n')
     header = json.loads(first)
     header['cwd'] = new_cwd
-    line = _dump(header).encode() + newline
-    if path.name.endswith('.zstd'):
-        out = zstandard.ZstdCompressor(write_checksum=True).compress(line) + rest
-    else:
-        out = line + rest
-    replace_file(path, out)
+    replace_file(path, _dump(header).encode() + newline + rest)
 
 
 def carry_dsh(folder: Path, old: str, new: str, dry_run: bool = False) -> list[str]:
@@ -770,6 +805,12 @@ def carry_all(folder: Path, old: str, new: str, dry_run: bool = False) -> list[s
     return done
 
 
+def places_still_naming(folder: Path, old: str) -> list[str]:
+    """What of the mind's conversations still names the old folder in a field a harness reads as a
+    place, found by the same reading the carry does. After a carry this is empty."""
+    return carry_all(folder, old, old + '-x', dry_run=True)
+
+
 def names_new_already(folder: Path, new: str) -> list[str]:
     """What under the mind's folder already names the new folder in a field a rename rewrites. A
     rename could not tell that from what it carried, and its undo would change it, so such a
@@ -821,6 +862,9 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
     it may be run as root, which the container file needs."""
     import yaml
     compose_path = folder / 'container' / 'compose.yaml'
+    if not (folder / 'runtime.yaml').is_file():
+        raise ValueError(f'{folder} holds no runtime.yaml, so it is not a mind\'s folder on this machine (the '
+                         f'path is wrong, or this program cannot see the minds folder): nothing was changed')
     if compose_path.is_file():
         running = _running(compose_path, new)
         if running is True:
@@ -837,19 +881,24 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
                              f'cannot write it: run this as root (the files it writes keep their owners)')
     check(folder, old, new)
     if compose_path.is_file():
-        document = yaml.safe_load(compose_path.read_text())
-        fixed = swap_everywhere(document, old, new)
+        raw = compose_path.read_bytes()
+        swapped = swap_bytes(raw, old, new)         # as text, so its comments stay
+        fixed = yaml.safe_load(swapped.decode())
+        doubled = False
         for service in (fixed.get('services') or {}).values():
             if isinstance(service.get('volumes'), list):
-                service['volumes'] = one_of_each(service['volumes'])
-        if fixed != document:
-            replace_file(compose_path, yaml.safe_dump(fixed, sort_keys=False).encode())
+                one = one_of_each(service['volumes'])
+                doubled = doubled or one != service['volumes']
+                service['volumes'] = one
+        if doubled:        # a mount written twice is taken out by writing the file again: comments are lost
+            swapped = yaml.safe_dump(fixed, sort_keys=False).encode()
+        if swapped != raw:
+            replace_file(compose_path, swapped)
             report['files'].append('container/compose.yaml')
     if runtime_path.is_file():
-        runtime = yaml.safe_load(runtime_path.read_text())
-        fixed = swap_everywhere(runtime, old, new)
-        if fixed != runtime:
-            replace_file(runtime_path, yaml.safe_dump(fixed, sort_keys=False).encode())
+        text = runtime_path.read_bytes()      # swapped as text, so its comments stay
+        if names_folder(text, old):
+            replace_file(runtime_path, swap_bytes(text, old, new))
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
     report['conversations'] = carry_all(folder, old, new)
@@ -869,6 +918,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         if args.check:
+            if not (args.folder / 'runtime.yaml').is_file():
+                raise ValueError(f'{args.folder} holds no runtime.yaml, so it is not a mind\'s folder on this '
+                                 f'machine: the path is wrong, or this program cannot see the minds folder')
             print(json.dumps({'files': rewrite_files(args.folder, args.old, args.new, lambda p: True, dry_run=True),
                               'conversations': check(args.folder, args.old, args.new)}, indent=1))
         else:
