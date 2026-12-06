@@ -17,6 +17,7 @@ from hive_data import core
 
 from auth_api import require_api_token_or_person as require_api_token
 from tools.docker_ops import docker_mutate_gate
+from tools import rename_names
 
 router = APIRouter(prefix='/docker/mind-renames', tags=['docker'])
 
@@ -177,7 +178,7 @@ START_FILES = ('.dsh/hooks.json', '.claude/settings.json', '.codex/config.toml')
 #: wrote that still names the new folder: everything under these, at any depth,
 #: except the places that hold only conversations.
 START_FOLDERS = ('.dsh', '.claude', '.codex')
-_NOT_SCANNED = ('sessions', 'attachments', 'terminal-context')
+_NOT_SCANNED = rename_names.NOT_SCANNED
 _BIG = 2_000_000
 
 
@@ -346,6 +347,7 @@ def rename_files(root, operation):
             raise ValueError('The destination folder already exists')
         source.rename(target)
     runtime = yaml.safe_load((directory / 'runtime.backup').read_text())
+    runtime = rename_names.swap_everywhere(runtime, old, new)
     runtime.update(name=new, gateway_url=f'http://{new}:8420')
     (target / 'runtime.yaml').write_text(yaml.safe_dump(runtime, sort_keys=False))
     document = yaml.safe_load((directory / 'compose.backup').read_text())
@@ -363,31 +365,29 @@ def rename_files(root, operation):
     for key, value in env.items():
         for before, after in _variables(old, new).items():
             value = str(value).replace('${' + before + '}', '${' + after + '}')
-        env[key] = value
+        env[key] = rename_names.swap(value, old, new)
     service['environment'] = [f'{key}={value}' for key, value in env.items()] if as_list else env
     volumes = []
     for volume in service.get('volumes', []):
         if isinstance(volume, str):
             source_mount, separator, destination = volume.partition(':/')
-            source_mount = re.sub(r'/minds/' + re.escape(old) + r'(?=/|$)', '/minds/' + new, source_mount)
+            source_mount = rename_names.swap(source_mount, old, new)
             if separator and destination.startswith(KEY_MOUNT[1:]):
                 # The mind's key folder, mounted by the mind's name.
                 source_mount = re.sub(r'/' + re.escape(old) + r'$', '/' + new, source_mount)
-            migrated = source_mount + separator + destination
-            volumes.append(migrated)
-            # Both internal paths point at the same persisted files. Historic
-            # CWD/harness transcripts still resolve; new runtime loads by name.
-            if separator and re.match(r'usr/src/app/minds/' + re.escape(old) + r'(?=/|:|$)', destination):
-                volumes.append(source_mount + separator + re.sub(r'^usr/src/app/minds/' + re.escape(old), 'usr/src/app/minds/' + new, destination))
+            if separator:
+                destination = rename_names.swap('/' + destination, old, new)[1:]
+            volumes.append(source_mount + separator + destination)
         elif isinstance(volume, dict):
             migrated = dict(volume)
-            migrated['source'] = re.sub(r'/minds/' + re.escape(old) + r'(?=/|$)', '/minds/' + new, str(volume.get('source', '')))
+            migrated['source'] = rename_names.swap(str(volume.get('source', '')), old, new)
             if str(volume.get('target', '')) == KEY_MOUNT:
                 migrated['source'] = re.sub(r'/' + re.escape(old) + r'$', '/' + new, migrated['source'])
+            migrated['target'] = rename_names.swap(str(volume.get('target', '')), old, new)
             volumes.append(migrated)
-            destination = str(volume.get('target', ''))
-            if destination.startswith('/usr/src/app/minds/' + old):
-                volumes.append({**migrated, 'target': destination.replace('/usr/src/app/minds/' + old, '/usr/src/app/minds/' + new, 1)})
+        else:
+            volumes.append(volume)
+    volumes = rename_names.one_of_each(volumes)
     service['volumes'] = volumes
     networks = service.get('networks', {})
     networks = {name: {} for name in networks} if isinstance(networks, list) else dict(networks)
@@ -399,7 +399,21 @@ def rename_files(root, operation):
     command = service.get('command')
     if isinstance(command, list):
         service['command'] = [item.replace('--mind ' + old + ' ', '--mind ' + new + ' ') if isinstance(item, str) else item for item in command]
+    # Whatever else of the service spells the mind's folder (a working folder, a tmpfs, a
+    # label) is moved too: nothing of the container file names the old place.
+    service.update({k: rename_names.swap_everywhere(v, old, new) for k, v in service.items()
+                    if k not in ('image', 'build')})
     _write_compose(root, new, yaml.safe_dump(document, sort_keys=False))
+    operation['stage'] = 'moved_files'
+    save(root, operation)
+    # The files the mind reads at start, and the conversations dsh keeps under the folder
+    # it ran in, are carried to the new name; what cannot be carried fails the rename.
+    carried = operation.setdefault('carried', [])
+    try:
+        rename_names.rewrite_files(target, old, new, lambda path: _inside(target, path, operation))
+        rename_names.carry_conversations(target, old, new, carried)
+    finally:
+        save(root, operation)
     _patch_environment(root, old, new)
     _patch_stack(root, old, new)
     operation['stage'] = 'moved'
@@ -436,6 +450,12 @@ def rollback_files(root, operation):
                 (source / relative).write_bytes((directory / backup).read_bytes())
 
     attempt('the mind\'s folder', move_folder_back)
+
+    def conversations_back():
+        left = rename_names.carry_conversations_back(source, operation.get('carried') or [])
+        if left:
+            raise ValueError('; '.join(left))
+    attempt('the conversations', conversations_back)
     for relative, backup in (('runtime.yaml', 'runtime.backup'), ('container/compose.yaml', 'compose.backup')):
         attempt(relative, lambda r=relative, b=backup: restore_file(r, b))
     attempt('the files a start under the new name writes', lambda: _put_back_start_files(source, directory, operation))

@@ -205,58 +205,33 @@ def timeout_drift(minds_dir: Path) -> list[str]:
 #: folder above the minds folder.
 CONTAINER_APP_ROOT = "/usr/src/app"
 
-#: A volume line of a mind's compose file that mounts a folder of the minds folder at
-#: ``/usr/src/app/minds/<name>`` inside the container: ``(folder, name)``.
-_MOUNT = re.compile(r"/minds/([A-Za-z0-9_-]+)(?:/[^:\s]*)?:/usr/src/app/minds/([A-Za-z0-9_-]+)(?=[:\s\"']|$)")
+def _under_its_own_folder(word: str, minds_dir: Path, mind: str | None) -> Path | None:
+    """The place on this machine for a path inside the container under the minds folder.
+    A path under another mind's folder is read as it says: it is judged, not excused."""
+    prefix = f"{CONTAINER_APP_ROOT}/minds/"
+    if not word.startswith(prefix):
+        return None
+    return Path(minds_dir) / word[len(prefix):]
 
 
-def container_names(minds_dir: Path, mind: str) -> set[str]:
-    """The other names this mind's container knows its own folder by, read from its
-    compose file: after a rename on the hive site the container still mounts the folder
-    at the name it had before, so that every path the mind kept keeps working. Only
-    a mount of the mind's own folder counts. A compose file that is not there or cannot
-    be read gives none, and a hook entry naming such a name is then judged as it reads."""
-    try:
-        text = (Path(minds_dir) / mind / "container" / "compose.yaml").read_text()
-    except OSError:
-        return set()
-    return {name for folder, name in _MOUNT.findall(text) if folder == mind and name != mind}
-
-
-def renamed_notes(minds_dir: Path) -> list[str]:
-    """Every dsh mind whose hook file names its folder by a name its container mounts it
-    under as well, as ``<mind>: ...``. Not a fault: the programs resolve there and the check
-    compares them. Said so that the old name is seen, and put right when the mind next has
-    its hook file written."""
+def foreign_folder_notes(minds_dir: Path) -> list[str]:
+    """Every dsh mind whose hook file runs a file from the folder of a mind that is not
+    itself, as ``<mind>: ...``. A fault, said plainly: after a rename the hook file names
+    the mind's own folder under its new name and no other."""
     out: list[str] = []
+    prefix = f"{CONTAINER_APP_ROOT}/minds/"
     for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
-        names = container_names(minds_dir, mind.name)
-        if not names:
-            continue
         for config_path, _ in hook_files(mind):
             try:
                 text = config_path.read_text()
             except OSError:
                 continue
-            used = sorted(n for n in names if f"{CONTAINER_APP_ROOT}/minds/{n}/" in text)
-            if used:
-                out.append(f"{mind.name}: its hook file names its folder as {', '.join(used)}, "
-                           f"which its container still mounts it under; the programs are read "
-                           f"there and compared as usual")
+            named = sorted({m for m in re.findall(re.escape(prefix) + r"([A-Za-z0-9_-]+)/", text)
+                            if m != mind.name and m != "harness"})
+            if named:
+                out.append(f"{mind.name}: its hook file runs programs from the folder of {', '.join(named)}, "
+                           f"which is not this mind's own folder {mind.name}")
     return out
-
-
-def _under_its_own_folder(word: str, minds_dir: Path, mind: str | None) -> Path | None:
-    """The place on this machine for a path inside the container under the minds folder,
-    reading a name this mind's container mounts its folder under as the folder itself."""
-    prefix = f"{CONTAINER_APP_ROOT}/minds/"
-    if not word.startswith(prefix):
-        return None
-    rest = word[len(prefix):]
-    first, _, below = rest.partition("/")
-    if mind and first != mind and first in container_names(minds_dir, mind):
-        rest = f"{mind}/{below}" if below else mind
-    return Path(minds_dir) / rest
 
 
 def missing_hook_paths(config: dict, minds_dir: Path, mind: str | None = None) -> list[str]:
@@ -538,19 +513,8 @@ def write_hooks(mind: str, minds_dir: Path,
                     (str(dsh_home) if home is not None else
                      f"{container_minds_dir.rstrip('/')}/{mind}/.dsh/hooks"))
     config_path = dsh_home / "hooks.json"
-    # Every place the mind's own folder is known by inside its container. After a rename
-    # on the hive site its container mounts the folder under the name it had as well, and
-    # the hook file keeps naming the old one. Two writers run at every start (the start
-    # command, under the mind's new name, and the mind's own start-up, under the name its
-    # settings carry), and each used to take the other's entries for someone else's and add
-    # its own beside them: the rotation check then ran twice a turn.
-    names = container_names(minds_dir, mind)
-    own_folders = {in_container.rstrip("/")}
-    if names:
-        for known in {mind, *names}:
-            own_folders.add(f"{container_minds_dir.rstrip('/')}/{known}/.dsh/hooks")
     managed_scripts = {
-        f"{folder}/{name}" for folder in own_folders
+        f"{in_container.rstrip('/')}/{name}"
         for name in ("rotation_check.py", "rotation_fire.py")
     }
     if config_path.exists():
@@ -558,14 +522,6 @@ def write_hooks(mind: str, minds_dir: Path,
         existing = json.loads(original)
         if not isinstance(existing, dict):
             raise ValueError(f"dsh hooks configuration must be a JSON object: {config_path}")
-        # When the hook file runs the rotation programs from exactly one of this mind's
-        # folders, that one stays, so the two writers agree and neither rewrites what
-        # works under the other's name. Under several, this writer's own name is the one.
-        used = {folder for folder in own_folders
-                if any(f"{folder}/{name}" in original
-                       for name in ("rotation_check.py", "rotation_fire.py"))}
-        if len(used) == 1:
-            in_container = next(iter(used))
         generated = hooks_config(in_container, python=python)
         merged = _merge_rotation_hooks(existing, generated, managed_scripts)
         merged = _with_memory_timeout(merged)
@@ -627,8 +583,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"WARNING: {line}")
         for line in held:
             print(f"HELD: {line}")
-        for line in renamed_notes(args.out):
-            print(f"NOTE: {line}")
+        faults = foreign_folder_notes(args.out)
+        for line in faults:
+            print(f"WARNING: {line}")
+        drift = drift + faults
         return 1 if drift else 0
     if not args.mind:
         parser.error("--mind is required unless --check is given")

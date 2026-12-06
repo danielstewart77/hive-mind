@@ -34,13 +34,13 @@ def test_physical_rename_preserves_conversation_settings_and_internal_paths(proj
     assert (folder / 'data' / 'conversation.json').read_bytes() == b'original is user-authored content\x00'
     runtime = yaml.safe_load((folder / 'runtime.yaml').read_text())
     assert runtime == {'name': 'renamed', 'mind_id': 'uuid-kept', 'gateway_url': 'http://renamed:8420',
-        'default_model': 'model-kept', 'rotation_threshold_percent': 82, 'runtime_config_dir': '/usr/src/app/minds/original/.dsh'}
+        'default_model': 'model-kept', 'rotation_threshold_percent': 82, 'runtime_config_dir': '/usr/src/app/minds/renamed/.dsh'}
     compose = yaml.safe_load((folder / 'container' / 'compose.yaml').read_text())
     service = compose['services']['renamed']
     assert service['container_name'] == 'hive-mind-renamed'
-    assert '${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/original' in service['volumes']
-    assert '${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/renamed' in service['volumes']
-    assert 'DSH_HOME=/usr/src/app/minds/original/.dsh' in service['environment']
+    assert service['volumes'] == ['${HOST_PROJECT_DIR}/minds/renamed:/usr/src/app/minds/renamed']
+    assert 'DSH_HOME=/usr/src/app/minds/renamed/.dsh' in service['environment']
+    assert 'original' not in (folder / 'container' / 'compose.yaml').read_text().replace('hive/mind:original', '')
     assert 'MIND_PROXY_KEY=${PROXY_TOKEN_RENAMED}' in service['environment']
     assert 'PROXY_TOKEN_RENAMED=unchanged-key' in (project / '.env').read_text()
     # The suite blocks engine mutations. This CLI call only parses this
@@ -50,7 +50,7 @@ def test_physical_rename_preserves_conversation_settings_and_internal_paths(proj
     assert process.returncode == 0, errors
     consumed = json.loads(output)['services']['renamed']
     assert consumed['environment']['MIND_PROXY_KEY'] == 'unchanged-key'
-    assert {volume['target'] for volume in consumed['volumes']} == {'/usr/src/app/minds/original', '/usr/src/app/minds/renamed'}
+    assert {volume['target'] for volume in consumed['volumes']} == {'/usr/src/app/minds/renamed'}
     # Another service's edit while the operation is pending must survive undo.
     with (project / '.env').open('a') as stream:
         stream.write('ADDED_LATER=keep-too\n')
@@ -320,3 +320,28 @@ def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_sa
     assert not (mind / '.dsh' / 'inside.json').exists()
     assert state['original_running'] is True
     assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
+
+
+def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_finds_it(project):
+    """Story 892, protected behaviour 2: after the undo the mind under its old name
+    finds each conversation it had, with its history, and nothing is left under the new."""
+    import io
+    import zstandard
+    from tools import mind_rename
+    old_cwd = '/usr/src/app/minds/original/data'
+    session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    body = (json.dumps({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n{"type":"turn/start","seq":0}\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(write_checksum=True).compress(body))
+    operation = mind_rename.reserve(project, 'op-c', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions' / '--usr-src-app-minds-renamed-data--' / 'abc'
+    assert moved.is_dir()
+    mind_rename.rollback_files(project, operation)
+    assert session.is_dir()
+    raw = (session / 'session.jsonl.zstd').read_bytes()
+    text = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+    assert json.loads(text.split(b'\n')[0])['cwd'] == old_cwd
+    assert text.endswith(b'{"type":"turn/start","seq":0}\n')
+    assert not (project / 'minds' / 'renamed').exists()
