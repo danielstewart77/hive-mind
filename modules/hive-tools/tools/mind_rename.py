@@ -411,7 +411,7 @@ def rename_files(root, operation):
     carried = operation.setdefault('carried', [])
     try:
         rename_names.rewrite_files(target, old, new, lambda path: _inside(target, path, operation))
-        rename_names.carry_conversations(target, old, new, carried)
+        rename_names.carry_all(target, old, new, carried)
     finally:
         save(root, operation)
     _patch_environment(root, old, new)
@@ -452,7 +452,8 @@ def rollback_files(root, operation):
     attempt('the mind\'s folder', move_folder_back)
 
     def conversations_back():
-        left = rename_names.carry_conversations_back(source, operation.get('carried') or [])
+        left = rename_names.carry_conversations_back(source, [c for c in operation.get('carried') or [] if 'harness' not in c])
+        left += rename_names.carry_others_back(source, operation.get('carried') or [])
         if left:
             raise ValueError('; '.join(left))
     attempt('the conversations', conversations_back)

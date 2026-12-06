@@ -20,10 +20,16 @@ and keeps the gateway gate closed until commit or verified recovery. Tools
 cannot continue without that durable gate and the operation's existing approval.
 
 The image is retained exactly. No dependencies are restarted, no volumes are
-deleted, and no key is issued or rotated. Old internal bind destinations stay
-available for historical CWD and harness transcripts. The broker retargets its
-cached routes to the new gateway URL; the old network name is then free. User
-skill, soul and transcript contents are not searched/replaced.
+deleted, and no key is issued or rotated. Every mount, variable and working
+folder of the container file names the new folder only; there is no second
+mount under the old name. The files the mind reads at start are rewritten to the
+new folder, and each conversation is carried to where the new name finds it:
+dsh's records are moved and their first line rewritten, Claude's project folder
+is renamed to the new folder's name, and codex's first line is rewritten. A
+conversation that cannot be carried makes the rename refuse before anything
+moves, saying which one and why. An undo carries them back. The broker retargets
+its cached routes to the new gateway URL; the old network name is then free.
+User skill and soul contents are not searched or replaced.
 
 A mind's key folder is held by the console, never by the tools. Before the tools
 start the renamed mind, the console records that it is copying and copies the

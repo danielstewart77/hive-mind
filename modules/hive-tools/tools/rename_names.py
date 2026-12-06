@@ -134,13 +134,6 @@ def still_named(folder: Path, old: str) -> list[str]:
     return out
 
 
-def _read_log(path: Path) -> bytes:
-    raw = path.read_bytes()
-    if path.name.endswith('.zstd'):
-        return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
-    return raw
-
-
 def _header_cwd(path: Path):
     if path.name.endswith('.zstd'):
         with path.open('rb') as stream:
@@ -161,13 +154,26 @@ def _header_cwd(path: Path):
 
 
 def _rewrite_header(path: Path, new_cwd: str) -> None:
-    data = _read_log(path)
-    first, newline, rest = data.partition(b'\n')
+    """The first line of the log names the folder. A compressed log keeps its first frame to
+    that line alone (dsh refuses it otherwise), so only the first frame is made again and
+    every frame after it is carried byte for byte."""
+    raw = path.read_bytes()
+    if path.name.endswith('.zstd'):
+        decompressor = zstandard.ZstdDecompressor().decompressobj()
+        first_frame = decompressor.decompress(raw)
+        rest = decompressor.unused_data
+        first, newline, tail = first_frame.partition(b'\n')
+        if tail:  # dsh reads the first frame as the header alone: the rest becomes its own frame
+            rest = zstandard.ZstdCompressor(write_checksum=True).compress(tail) + rest
+    else:
+        first, newline, rest = raw.partition(b'\n')
     header = json.loads(first)
     header['cwd'] = new_cwd
-    out = json.dumps(header, separators=(',', ':'), ensure_ascii=False).encode() + newline + rest
+    line = json.dumps(header, separators=(',', ':'), ensure_ascii=False).encode() + newline
     if path.name.endswith('.zstd'):
-        out = zstandard.ZstdCompressor(write_checksum=True).compress(out)
+        out = zstandard.ZstdCompressor(write_checksum=True).compress(line) + rest
+    else:
+        out = line + rest
     mode = path.stat().st_mode & 0o777
     temporary = path.with_name(path.name + '.moving')
     temporary.write_bytes(out)
@@ -239,6 +245,125 @@ def carry_conversations_back(folder: Path, moved: list) -> list[str]:
     return problems
 
 
+def _claude_cwd(project: Path):
+    """The folder a Claude conversation ran in, read from the first record that names it."""
+    for log in sorted(project.glob('*.jsonl')):
+        with log.open('rb') as stream:
+            for _, line in zip(range(200), stream):
+                try:
+                    cwd = json.loads(line).get('cwd')
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str):
+                    return cwd
+    return None
+
+
+def _claude_slug(cwd: str) -> str:
+    return re.sub(r'[^A-Za-z0-9]', '-', cwd)
+
+
+def carry_claude(folder: Path, old: str, new: str, moved: list) -> list:
+    """Claude keeps a conversation under `.claude/projects/<working folder spelled as a name>`.
+    That folder moves with the mind. Where the working folder is the mind's own, the name
+    changes, so the conversation is moved to the name Claude will look for. A conversation
+    that ran elsewhere (the usual case) is carried by the move of the folder alone."""
+    root = folder / '.claude' / 'projects'
+    if not root.is_dir():
+        return moved
+    for project in sorted(p for p in root.iterdir() if p.is_dir()):
+        try:
+            cwd = _claude_cwd(project)
+        except OSError as exc:
+            raise ValueError(f'the Claude conversations in {project.name} could not be read, so they '
+                             f'cannot be carried to the new name: {exc}') from exc
+        if cwd is None:
+            if re.search(r'-minds-' + re.escape(re.sub(r'[^A-Za-z0-9]', '-', old)) + r'(-|$)', project.name):
+                raise ValueError(f'the Claude conversations in {project.name} name the old folder but '
+                                 f'no record says where they ran, so they cannot be carried to the new name')
+            continue
+        new_cwd = swap(cwd, old, new)
+        if new_cwd == cwd:
+            continue
+        target = root / _claude_slug(new_cwd)
+        if target.exists():
+            raise ValueError(f'the Claude conversations for {new_cwd} already exist under the new name')
+        os.rename(project, target)
+        moved.append({'harness': 'claude', 'from': str(project.relative_to(folder)),
+                      'to': str(target.relative_to(folder))})
+    return moved
+
+
+def _codex_header(path: Path):
+    with path.open('rb') as stream:
+        line = stream.readline()
+    header = json.loads(line)
+    if header.get('type') != 'session_meta':
+        raise ValueError('its first line is not a session header')
+    return header
+
+
+def carry_codex(folder: Path, old: str, new: str, moved: list) -> list:
+    """Codex names the folder a conversation ran in on the first line of its record. Each
+    record naming the old folder has that line rewritten (history after it is untouched)."""
+    root = folder / '.codex' / 'sessions'
+    if not root.is_dir():
+        return moved
+    for log in sorted(root.rglob('*.jsonl')):
+        try:
+            with log.open('rb') as stream:
+                first = stream.readline()
+            if f'/minds/{old}'.encode() not in first:
+                continue
+            header = json.loads(first)
+            if header.get('type') != 'session_meta':
+                raise ValueError('its first line is not a session header')
+        except (ValueError, OSError) as exc:
+            raise ValueError(f'the codex conversation {log.name} could not be read, so it cannot be '
+                             f'carried to the new name: {exc}') from exc
+        before = first.rstrip(b'\n')
+        after = swap(before.decode(), old, new).encode()
+        if after == before:
+            continue
+        data = log.read_bytes()
+        temporary = log.with_name(log.name + '.moving')
+        temporary.write_bytes(after + data[len(before):])
+        os.chmod(temporary, log.stat().st_mode & 0o777)
+        os.replace(temporary, log)
+        moved.append({'harness': 'codex', 'file': str(log.relative_to(folder)), 'old_line': before.decode()})
+    return moved
+
+
+def carry_others_back(folder: Path, moved: list) -> list[str]:
+    problems = []
+    for item in reversed([m for m in moved if m.get('harness') in ('claude', 'codex')]):
+        try:
+            if item['harness'] == 'claude':
+                source, target = folder / item['to'], folder / item['from']
+                if source.exists():
+                    os.rename(source, target)
+            else:
+                log = folder / item['file']
+                data = log.read_bytes()
+                first = data.partition(b'\n')[0]
+                temporary = log.with_name(log.name + '.moving')
+                temporary.write_bytes(item['old_line'].encode() + data[len(first):])
+                os.chmod(temporary, log.stat().st_mode & 0o777)
+                os.replace(temporary, log)
+        except (OSError, KeyError) as exc:
+            problems.append(f"{item.get('to') or item.get('file')}: {exc}")
+    return problems
+
+
+def carry_all(folder: Path, old: str, new: str, moved: list) -> list:
+    """Every conversation the mind has, on every harness, carried; raises, naming what and
+    why, when one cannot be."""
+    carry_conversations(folder, old, new, moved)
+    carry_claude(folder, old, new, moved)
+    carry_codex(folder, old, new, moved)
+    return moved
+
+
 def put_right(folder: Path, old: str, new: str) -> dict:
     """Put right a stopped mind an older rename left half-named: its container file, its
     settings file, the files it reads at start and its conversations all come to spell the
@@ -264,7 +389,7 @@ def put_right(folder: Path, old: str, new: str) -> dict:
             runtime_path.write_text(yaml.safe_dump(fixed, sort_keys=False))
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
-    report['conversations'] = carry_conversations(folder, old, new, [])
+    report['conversations'] = carry_all(folder, old, new, [])
     return report
 
 

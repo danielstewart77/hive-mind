@@ -345,3 +345,29 @@ def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_fin
     assert json.loads(text.split(b'\n')[0])['cwd'] == old_cwd
     assert text.endswith(b'{"type":"turn/start","seq":0}\n')
     assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_a_rename_that_fails_puts_back_the_claude_and_codex_conversations_it_carried(project):
+    """Story 892, protected behaviour 2: after the undo the old name finds each Claude and
+    codex conversation exactly as it was, and nothing is left under the new name."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original/data'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    record = json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n{"type":"assistant"}\n'
+    (claude / 's1.jsonl').write_text(record)
+    codex = mind / '.codex' / 'sessions' / '2026' / '12' / '01'
+    codex.mkdir(parents=True)
+    header = json.dumps({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}})
+    (codex / 'rollout-c1.jsonl').write_text(header + '\n{"type":"event"}\n')
+    operation = mind_rename.reserve(project, 'op-d', 'uuid-kept', 'original', 'renamed', 'hive-site')
+    mind_rename.rename_files(project, operation)
+    new_claude = project / 'minds' / 'renamed' / '.claude' / 'projects' / '-usr-src-app-minds-renamed-data' / 's1.jsonl'
+    assert json.loads(new_claude.read_text().split('\n')[0])['sessionId'] == 's1'
+    new_codex = project / 'minds' / 'renamed' / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl'
+    assert json.loads(new_codex.read_text().split('\n')[0])['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    mind_rename.rollback_files(project, operation)
+    assert (claude / 's1.jsonl').read_text() == record
+    assert (codex / 'rollout-c1.jsonl').read_text() == header + '\n{"type":"event"}\n'
+    assert not (project / 'minds' / 'renamed').exists()
