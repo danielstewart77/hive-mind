@@ -636,7 +636,8 @@ def test_when_dsh_log_program_is_nowhere_the_after_turn_save_tells_the_mind_wher
     reasons = [json.loads(p.read_text())["reason"]
                for p in save_notes.notes_dir().glob("*.json")]
     assert len(reasons) == 1
-    assert "could not be read" in reasons[0] and "no-opt-dsh" in reasons[0]
+    assert "could not be read" in reasons[0]
+    assert "tried DSH_READ_LOG_CLI, DSH_BIN" in reasons[0] and "set DSH_READ_LOG_CLI" in reasons[0]
 
 
 def test_when_dsh_log_program_is_nowhere_the_size_check_tells_the_mind_it_measured_nothing(machine, mind, tmp_path, service):
@@ -649,4 +650,22 @@ def test_when_dsh_log_program_is_nowhere_the_size_check_tells_the_mind_it_measur
     reasons = [json.loads(p.read_text())["reason"]
                for p in save_notes.notes_dir().glob("*.json")]
     assert len(reasons) == 1
-    assert "size was not measured" in reasons[0] and "no-opt-dsh" in reasons[0]
+    # the whole cause and what to set, not cut at the 200 characters a note is held to
+    assert reasons[0].startswith("size not measured, record unreadable:")
+    assert "tried DSH_READ_LOG_CLI, DSH_BIN" in reasons[0] and reasons[0].endswith("set DSH_READ_LOG_CLI")
+
+
+# Outside the five approved behaviours: Daniel's rule that errors are never silent, for a
+# launcher whose tree has no log program (it was answered with /opt/dsh's reader in silence).
+def test_a_launchers_tree_with_no_log_program_is_reported_not_answered_with_another_trees(machine, tmp_path, monkeypatch):
+    dsh_transcript, event = machine
+    launcher = _dsh_tree(tmp_path / "elsewhere", "from-launcher")
+    (launcher.parents[3] / "packages/session/session-persistence-jsonl/lib/read-log-cli.js").unlink()
+    other = _dsh_tree(tmp_path / "opt", "from-opt")
+    monkeypatch.setattr(dsh_transcript, "DEFAULT_READ_LOG_CLI",
+                        str(other.parents[3] / "packages/session/session-persistence-jsonl/lib/read-log-cli.js"))
+    monkeypatch.setenv("DSH_BIN", str(launcher))
+
+    assert dsh_transcript.resolve(event) is None
+    assert "DSH_BIN names a launcher whose tree has no log program" in dsh_transcript.LAST_PROBLEM
+    assert "set DSH_READ_LOG_CLI" in dsh_transcript.LAST_PROBLEM

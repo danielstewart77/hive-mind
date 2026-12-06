@@ -99,13 +99,14 @@ def read_log_places() -> list[tuple[str, str]]:
 
     A handed DSH_READ_LOG_CLI is the only place when there is one: it wins, and
     a wrong one is reported, never replaced by a guess. Otherwise the tree of
-    the launcher the mind runs: DSH_BIN, runtime.yaml's dsh_bin, `dsh` on the
-    PATH; then the container's /opt/dsh.
+    the first launcher the mind names: DSH_BIN, runtime.yaml's dsh_bin, `dsh` on
+    the PATH; that tree's reader is the only place, so a launcher whose tree has
+    no reader is reported and never answered with the container's. Only when no
+    launcher is named is the container's /opt/dsh used.
     """
     handed = os.environ.get("DSH_READ_LOG_CLI")
     if handed:
         return [(handed, "DSH_READ_LOG_CLI")]
-    places: list[tuple[str, str]] = []
     for launcher, named in (
         (os.environ.get("DSH_BIN") or "", "DSH_BIN"),
         (_runtime_dsh_bin(), "dsh_bin in this mind's runtime.yaml"),
@@ -113,9 +114,11 @@ def read_log_places() -> list[tuple[str, str]]:
     ):
         reader = _reader_beside(launcher) if launcher else ""
         if reader:
-            places.append((reader, named))
-    places.append((DEFAULT_READ_LOG_CLI, "the container's /opt/dsh"))
-    return places
+            # The tree of the launcher the mind runs is the only tree whose reader
+            # is the right version. When it has no reader the answer is that, never
+            # another tree's reader found by luck.
+            return [(reader, named)]
+    return [(DEFAULT_READ_LOG_CLI, "the container's /opt/dsh")]
 
 
 def read_log_cli() -> str:
@@ -129,11 +132,16 @@ def read_log_cli() -> str:
 
 
 def _not_found() -> str:
-    places = read_log_places()
-    if len(places) == 1:
-        return f"dsh's log program is not at {places[0][0]} (named by {places[0][1]})"
-    return (f"dsh's log program was not found at {places[0][0]}; looked in the places "
-            f"DSH_READ_LOG_CLI, DSH_BIN, this mind's runtime.yaml, the PATH and /opt/dsh name")
+    """Why no reader was found. The cause comes first and the long path last: a note
+    is cut at 200 characters, and what is cut must be the end of a path, never the
+    cause or what to set."""
+    (path, named), = read_log_places()
+    if named == "DSH_READ_LOG_CLI":
+        return f"DSH_READ_LOG_CLI names a log program that is not there ({path})"
+    if named == "the container's /opt/dsh":
+        return ("dsh's log program was not found (tried DSH_READ_LOG_CLI, DSH_BIN, dsh_bin, "
+                "the PATH, /opt/dsh); set DSH_READ_LOG_CLI")
+    return f"{named} names a launcher whose tree has no log program; set DSH_READ_LOG_CLI ({path})"
 
 
 def read_log_lines(path: Path) -> list[str]:

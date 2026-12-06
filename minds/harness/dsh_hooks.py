@@ -272,6 +272,144 @@ def program_drift(minds_dir: Path) -> list[str]:
     return out
 
 
+#: Every tracked program a hook file may run from a folder, other than the memory
+#: ones above, and the folder-support files a mind's programs import. These are the
+#: files the dsh check missed: the log reader, the dsh saver and the two rotation programs.
+OTHER_PROGRAM_FILES = ("dsh_transcript.py", "auto_remember.py", "rotation_check.py", "rotation_fire.py")
+
+#: Files that are compared in every hooks folder that holds them: the reader is imported by
+#: the savers and the size check whichever of them the folder runs.
+SUPPORT_FILES = ("dsh_transcript.py",)
+
+#: Folders that keep a different rotation check on purpose, as ``(mind, folder below the
+#: mind's own, file)`` with why. The check names them as held, so they are neither called
+#: out of date nor passed over in silence. A folder is added here only by a reviewed change.
+HELD_ON_PURPOSE = {
+    **{(m, ".dsh/hooks", f): "the edge repository's rotation check, which carries the rotation memory, "
+                            "the summary and the model name that the tracked one does not"
+       for m in ("ada", "bilby", "bob", "nagatha") for f in ("rotation_check.py", "rotation_fire.py")},
+    **{("cypher", "hooks", f): "its own rotation check, which the tracked one does not replace"
+       for f in ("rotation_check.py", "rotation_fire.py")},
+}
+
+
+def _host_path(word: str, minds_dir: Path) -> Path | None:
+    prefix = f"{CONTAINER_APP_ROOT}/minds/"
+    if word.startswith(prefix):
+        return Path(minds_dir) / word[len(prefix):]
+    if word.startswith("/"):
+        return Path(word)
+    return None
+
+
+def program_folders(minds_dir: Path) -> list[tuple[str, Path, set[str]]]:
+    """Every folder a dsh mind's hook file runs programs from, as ``(mind, folder, names)``
+    where ``names`` are the tracked programs it runs there (by file or through a shell
+    wrapper of the same name). The folder is where the entry says it is, which is not
+    always the mind's ``.dsh/hooks``: Stash's hook file sits in ``hooks`` and runs her
+    rotation check from ``.dsh/hooks``. A mind's role-hooks folder is added when it holds a
+    reader."""
+    stems = {Path(n).stem: n for n in SCRIPTS}
+    found: dict[tuple[str, Path], set[str]] = {}
+    for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
+        for config_path, programs in hook_files(mind):
+            found.setdefault((mind.name, programs), set())
+            try:
+                config = json.loads(config_path.read_text())
+            except (ValueError, OSError):
+                continue
+            for groups in (config.get("hooks") or {}).values():
+                for group in groups if isinstance(groups, list) else []:
+                    for hook in (group or {}).get("hooks") or [] if isinstance(group, dict) else []:
+                        command = hook.get("command") if isinstance(hook, dict) else None
+                        if not isinstance(command, str):
+                            continue
+                        try:
+                            words = shlex.split(command)
+                        except ValueError:
+                            words = command.split()
+                        for word in words:
+                            path = _host_path(word, minds_dir)
+                            if path is not None and path.stem in stems:
+                                found.setdefault((mind.name, path.parent), set()).add(stems[path.stem])
+        role = mind / ".dsh" / "role-hooks"
+        if (role / "dsh_transcript.py").is_file():
+            found.setdefault((mind.name, role), set())
+    return [(m, f, names) for (m, f), names in sorted(found.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))]
+
+
+def _held_reason(mind: str, folder: Path, name: str, minds_dir: Path) -> str | None:
+    try:
+        below = folder.relative_to(Path(minds_dir) / mind).as_posix()
+    except ValueError:
+        return None
+    return HELD_ON_PURPOSE.get((mind, below, name))
+
+
+def program_report(minds_dir: Path) -> tuple[list[str], list[str]]:
+    """What the check says about the log reader, the dsh saver and the two rotation programs:
+    ``(out of date, held on purpose)``, each line naming the mind, the file and the folder.
+    A file is compared when the folder's hook file runs it, and the reader whenever the folder
+    holds it. A file the hook file runs that is missing is out of date. A held file is named,
+    never called out of date, and a held file that is missing is still out of date."""
+    wrong: list[str] = []
+    held: list[str] = []
+    for mind, folder, named in program_folders(minds_dir):
+        for name in OTHER_PROGRAM_FILES:
+            here = folder / name
+            if name not in named and not (name in SUPPORT_FILES and here.is_file()):
+                continue
+            if not folder.is_dir():
+                continue  # path_drift names a hook entry whose folder is not there
+            # A shell wrapper may stand for the program (auto_remember.sh, rotation_check.sh):
+            # only a program named by its own file is required to be here.
+            if not here.is_file():
+                if (folder / (Path(name).stem + ".sh")).is_file() and name != "dsh_transcript.py" \
+                        and _held_reason(mind, folder, name, minds_dir) is None \
+                        and name in ("auto_remember.py",):
+                    continue
+                wrong.append(f"{mind}: {name} is missing from {folder}")
+                continue
+            if _digest(here) == _digest(SCRIPTS_DIR / name):
+                continue
+            why = _held_reason(mind, folder, name, minds_dir)
+            if why:
+                held.append(f"{mind}: {name} in {folder} is held on purpose ({why}); not compared")
+            else:
+                wrong.append(f"{mind}: {name} in {folder} is not the tracked copy")
+    return wrong, held
+
+
+def install_programs(mind: str, minds_dir: Path) -> dict:
+    """Bring this mind's log reader, dsh saver and rotation programs up to date, in every folder
+    its hook file runs them from, and nothing else. A file held on purpose is left as it is and
+    named; a hook file, a shell wrapper and the memory program are never touched. What a file
+    replaces is kept beside it as ``<name>.before-install-<date and time>``. Raises
+    ``ValueError`` saying why when the mind has no hook file."""
+    mine = [(f, names) for m, f, names in program_folders(minds_dir) if m == mind]
+    if not mine:
+        raise ValueError(f"{mind} has no hook file under {minds_dir}")
+    replaced: list[str] = []
+    kept: list[str] = []
+    for folder, named in mine:
+        for name in OTHER_PROGRAM_FILES:
+            here = folder / name
+            if name not in named and not (name in SUPPORT_FILES and here.is_file()):
+                continue
+            if here.is_file() and _digest(here) == _digest(SCRIPTS_DIR / name):
+                continue
+            if _held_reason(mind, folder, name, minds_dir):
+                kept.append(f"{name} in {folder}")
+                continue
+            if not here.is_file() and name == "auto_remember.py" and (folder / "auto_remember.sh").is_file():
+                continue
+            if here.is_file():
+                hook_install.keep(here)
+            hook_install.replace_whole(SCRIPTS_DIR / name, here)
+            replaced.append(f"{name} in {folder}")
+    return {"mind": mind, "files_replaced": replaced, "held_not_touched": kept}
+
+
 def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     """Bring only this mind's memory program up to date: the tracked program files (what
     they replace is kept beside them as ``<name>.before-install-<date and time>``) and the timeout of the
@@ -401,17 +539,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true",
                         help="change nothing; list every mind in --out whose memory "
                              "entry timeout or memory program differs, and exit 1 if any does")
+    parser.add_argument("--programs-only", action="store_true",
+                        help="bring only this mind's log reader, dsh saver and rotation programs "
+                             "up to date, leaving a rotation check held on purpose, its hook file "
+                             "and its shell wrappers as they are")
     parser.add_argument("--memory-entry-only", action="store_true",
                         help="bring only this mind's memory program and its entry's timeout "
                              "up to date, for a mind that keeps hooks of its own")
     args = parser.parse_args(argv)
     if args.check:
-        drift = timeout_drift(args.out) + program_drift(args.out) + path_drift(args.out)
+        wrong, held = program_report(args.out)
+        drift = timeout_drift(args.out) + program_drift(args.out) + wrong + path_drift(args.out)
         for line in drift:
             print(f"WARNING: {line}")
+        for line in held:
+            print(f"HELD: {line}")
         return 1 if drift else 0
     if not args.mind:
         parser.error("--mind is required unless --check is given")
+    if args.programs_only:
+        try:
+            print(json.dumps(install_programs(args.mind, args.out)))
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"error": str(exc)}))
+            print(f"ERROR: {args.mind}: the programs were NOT brought up to date: {exc}", file=sys.stderr)
+            return 3
+        return 0
     if args.memory_entry_only:
         try:
             result = install_memory_entry(args.mind, args.out)
