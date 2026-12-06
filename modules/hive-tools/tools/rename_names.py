@@ -919,7 +919,11 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
     report['conversations'] = carry_all(folder, old, new)
-    drop_first_frames(folder)
+    try:
+        drop_first_frames(folder)
+    except ValueError as exc:
+        raise ValueError(f'{exc}. Already changed before this: files {report["files"] or "none"}; '
+                         f'conversations {report["conversations"] or "none"}') from exc
     report['still_name_the_old_folder'] = binary_still_named(folder, old)
     return report
 

@@ -484,8 +484,10 @@ def test_a_failed_rename_gives_a_compressed_dsh_log_back_byte_for_byte(project):
     assert sorted(p.name for p in session.iterdir()) == ['session.jsonl.zstd']
 
 
-def test_a_finished_rename_leaves_no_saved_first_frame_naming_the_old_folder(project):
-    """Story 892: when a rename is done, nothing beside a dsh log is left that names the old folder."""
+def test_confirming_a_rename_removes_the_saved_first_frames_naming_the_old_folder(project, monkeypatch):
+    """Story 892: when a rename is confirmed, nothing beside a dsh log is left that names the old folder.
+    Driven through the confirm step itself; only the registry and docker are stood in for."""
+    import asyncio
     import zstandard
     from tools import mind_rename
     old_cwd = '/usr/src/app/minds/original/data'
@@ -496,7 +498,41 @@ def test_a_finished_rename_leaves_no_saved_first_frame_naming_the_old_folder(pro
     (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
     operation = mind_rename.reserve(project, 'op-g', 'uuid-kept', 'original', 'renamed', 'hive-site')
     mind_rename.rename_files(project, operation)
+    operation['stage'] = 'running'
+    mind_rename.save(project, operation)
     moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions'
-    assert any(p.name.startswith('.first-frame-') for p in moved.rglob('*'))   # kept for an undo until the end
-    mind_rename._drop_first_frames(project, operation, 'renamed')
+    assert any(p.name.startswith('.first-frame-') for p in moved.rglob('*'))   # kept for an undo until confirmed
+
+    async def registry(mind_id):
+        return {'name': 'renamed'}
+    monkeypatch.setattr(mind_rename.core, 'get_mind', registry)
+    monkeypatch.setattr(subprocess, 'run', lambda command, **kw: subprocess.CompletedProcess(command, 0, '', ''))
+    monkeypatch.setenv('HIVE_RENAME_PROJECT_DIR', str(project))
+    asyncio.run(mind_rename.action_route('op-g', 'confirm', str(project), 'hive-site'))
     assert [p.name for p in moved.rglob('*') if p.is_file()] == ['session.jsonl.zstd']
+
+
+def test_putting_right_a_mind_whose_first_frame_cannot_be_removed_says_what_it_already_changed(project, monkeypatch):
+    """Story 892: the put-right step's failure carries the list of what it changed, not only the error."""
+    import zstandard
+    from pathlib import Path
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1,
+                        'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    (session / '.first-frame-stuck').write_bytes(b'x')
+    real_unlink = Path.unlink
+
+    def stuck(self, *a, **kw):
+        if self.name == '.first-frame-stuck':
+            raise PermissionError('held')
+        return real_unlink(self, *a, **kw)
+    monkeypatch.setattr(Path, 'unlink', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+    message = str(failure.value)
+    assert '.first-frame-stuck' in message
+    assert 'runtime.yaml' in message and 'dsh conversation abc' in message
