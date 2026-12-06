@@ -8,6 +8,7 @@ see `hive_site.testing` for why both.
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -111,6 +112,17 @@ def _mind_keys_in_a_folder_the_test_owns(tmp_path, monkeypatch):
     monkeypatch.setenv("HIVE_MIND_UID", str(os.getuid()))
     monkeypatch.setenv("HIVE_MIND_GID", str(os.getgid()))
     return root
+
+
+@pytest.fixture(autouse=True)
+def _the_tracked_programs_a_new_mind_is_given_are_this_checkouts(monkeypatch):
+    """A new Claude or codex mind is given the tracked memory programs from the install's
+    minds folder. The tests that make a mind in a folder of their own point the made
+    mind's folder at a scratch one, and the programs stay this checkout's own."""
+    import configuration_data
+
+    monkeypatch.setattr(configuration_data, "TRACKED_PROGRAMS_DIR",
+                        Path(__file__).resolve().parents[3] / "minds")
 
 
 RELEASE_CONTEXT = "https://github.com/danielstewart77/hive-mind.git#" + "c" * 40

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import shutil
 import sys
@@ -204,8 +205,61 @@ def timeout_drift(minds_dir: Path) -> list[str]:
 #: folder above the minds folder.
 CONTAINER_APP_ROOT = "/usr/src/app"
 
+#: A volume line of a mind's compose file that mounts a folder of the minds folder at
+#: ``/usr/src/app/minds/<name>`` inside the container: ``(folder, name)``.
+_MOUNT = re.compile(r"/minds/([A-Za-z0-9_-]+)(?:/[^:\s]*)?:/usr/src/app/minds/([A-Za-z0-9_-]+)(?=[:\s\"']|$)")
 
-def missing_hook_paths(config: dict, minds_dir: Path) -> list[str]:
+
+def container_names(minds_dir: Path, mind: str) -> set[str]:
+    """The other names this mind's container knows its own folder by, read from its
+    compose file: after a rename on the hive site the container still mounts the folder
+    at the name it had before, so that every path the mind kept keeps working. Only
+    a mount of the mind's own folder counts. A compose file that is not there or cannot
+    be read gives none, and a hook entry naming such a name is then judged as it reads."""
+    try:
+        text = (Path(minds_dir) / mind / "container" / "compose.yaml").read_text()
+    except OSError:
+        return set()
+    return {name for folder, name in _MOUNT.findall(text) if folder == mind and name != mind}
+
+
+def renamed_notes(minds_dir: Path) -> list[str]:
+    """Every dsh mind whose hook file names its folder by a name its container mounts it
+    under as well, as ``<mind>: ...``. Not a fault: the programs resolve there and the check
+    compares them. Said so that the old name is seen, and put right when the mind next has
+    its hook file written."""
+    out: list[str] = []
+    for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
+        names = container_names(minds_dir, mind.name)
+        if not names:
+            continue
+        for config_path, _ in hook_files(mind):
+            try:
+                text = config_path.read_text()
+            except OSError:
+                continue
+            used = sorted(n for n in names if f"{CONTAINER_APP_ROOT}/minds/{n}/" in text)
+            if used:
+                out.append(f"{mind.name}: its hook file names its folder as {', '.join(used)}, "
+                           f"which its container still mounts it under; the programs are read "
+                           f"there and compared as usual")
+    return out
+
+
+def _under_its_own_folder(word: str, minds_dir: Path, mind: str | None) -> Path | None:
+    """The place on this machine for a path inside the container under the minds folder,
+    reading a name this mind's container mounts its folder under as the folder itself."""
+    prefix = f"{CONTAINER_APP_ROOT}/minds/"
+    if not word.startswith(prefix):
+        return None
+    rest = word[len(prefix):]
+    first, _, below = rest.partition("/")
+    if mind and first != mind and first in container_names(minds_dir, mind):
+        rest = f"{mind}/{below}" if below else mind
+    return Path(minds_dir) / rest
+
+
+def missing_hook_paths(config: dict, minds_dir: Path, mind: str | None = None) -> list[str]:
     """Every hook entry in these hook-file contents that runs a file under the minds
     folder which is not there, as ``<event>: <command> -> <path>``. Only paths inside
     the minds folder are judged: that is where a misspelt mind name or a file never
@@ -224,10 +278,9 @@ def missing_hook_paths(config: dict, minds_dir: Path) -> list[str]:
                 except ValueError:
                     words = command.split()
                 for word in words:
-                    if word.startswith(f"{CONTAINER_APP_ROOT}/minds/"):
-                        host = root / word[len(f"{CONTAINER_APP_ROOT}/minds/"):]
-                        if not host.exists():
-                            found.append(f"{event}: {command.strip()[:120]} -> {word}")
+                    host = _under_its_own_folder(word, root, mind)
+                    if host is not None and not host.exists():
+                        found.append(f"{event}: {command.strip()[:120]} -> {word}")
     return found
 
 
@@ -243,7 +296,7 @@ def path_drift(minds_dir: Path) -> list[str]:
                 out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
                 continue
             out += [f"{mind.name}: a hook entry runs a file that is not there: {line}"
-                    for line in missing_hook_paths(config, minds_dir)]
+                    for line in missing_hook_paths(config, minds_dir, mind.name)]
     return out
 
 
@@ -293,10 +346,10 @@ HELD_ON_PURPOSE = {
 }
 
 
-def _host_path(word: str, minds_dir: Path) -> Path | None:
-    prefix = f"{CONTAINER_APP_ROOT}/minds/"
-    if word.startswith(prefix):
-        return Path(minds_dir) / word[len(prefix):]
+def _host_path(word: str, minds_dir: Path, mind: str | None = None) -> Path | None:
+    inside = _under_its_own_folder(word, minds_dir, mind)
+    if inside is not None:
+        return inside
     if word.startswith("/"):
         return Path(word)
     return None
@@ -329,7 +382,7 @@ def program_folders(minds_dir: Path) -> list[tuple[str, Path, set[str]]]:
                         except ValueError:
                             words = command.split()
                         for word in words:
-                            path = _host_path(word, minds_dir)
+                            path = _host_path(word, minds_dir, mind.name)
                             if path is not None and path.stem in stems:
                                 found.setdefault((mind.name, path.parent), set()).add(stems[path.stem])
         role = mind / ".dsh" / "role-hooks"
@@ -451,7 +504,7 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     if encoded != original:
         hook_install.write_text_whole(config_path, encoded)
     return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original,
-            "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir)}
+            "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir, mind)}
 
 
 def write_hooks(mind: str, minds_dir: Path,
@@ -485,9 +538,19 @@ def write_hooks(mind: str, minds_dir: Path,
                     (str(dsh_home) if home is not None else
                      f"{container_minds_dir.rstrip('/')}/{mind}/.dsh/hooks"))
     config_path = dsh_home / "hooks.json"
-    generated = hooks_config(in_container, python=python)
+    # Every place the mind's own folder is known by inside its container. After a rename
+    # on the hive site its container mounts the folder under the name it had as well, and
+    # the hook file keeps naming the old one. Two writers run at every start (the start
+    # command, under the mind's new name, and the mind's own start-up, under the name its
+    # settings carry), and each used to take the other's entries for someone else's and add
+    # its own beside them: the rotation check then ran twice a turn.
+    names = container_names(minds_dir, mind)
+    own_folders = {in_container.rstrip("/")}
+    if names:
+        for known in {mind, *names}:
+            own_folders.add(f"{container_minds_dir.rstrip('/')}/{known}/.dsh/hooks")
     managed_scripts = {
-        f"{in_container.rstrip('/')}/{name}"
+        f"{folder}/{name}" for folder in own_folders
         for name in ("rotation_check.py", "rotation_fire.py")
     }
     if config_path.exists():
@@ -495,16 +558,26 @@ def write_hooks(mind: str, minds_dir: Path,
         existing = json.loads(original)
         if not isinstance(existing, dict):
             raise ValueError(f"dsh hooks configuration must be a JSON object: {config_path}")
+        # When the hook file runs the rotation programs from exactly one of this mind's
+        # folders, that one stays, so the two writers agree and neither rewrites what
+        # works under the other's name. Under several, this writer's own name is the one.
+        used = {folder for folder in own_folders
+                if any(f"{folder}/{name}" in original
+                       for name in ("rotation_check.py", "rotation_fire.py"))}
+        if len(used) == 1:
+            in_container = next(iter(used))
+        generated = hooks_config(in_container, python=python)
         merged = _merge_rotation_hooks(existing, generated, managed_scripts)
         merged = _with_memory_timeout(merged)
         encoded = json.dumps(merged, indent=2) + "\n"
         written = encoded != original
     else:
+        generated = hooks_config(in_container, python=python)
         encoded = json.dumps(generated, indent=2) + "\n"
         written = True
     if written:
         hook_install.write_text_whole(config_path, encoded)
-    missing = missing_hook_paths(json.loads(encoded), Path(minds_dir)) if home is None else []
+    missing = missing_hook_paths(json.loads(encoded), Path(minds_dir), mind) if home is None else []
     return {
         "missing_paths": missing,
         "mind": mind,
@@ -554,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"WARNING: {line}")
         for line in held:
             print(f"HELD: {line}")
+        for line in renamed_notes(args.out):
+            print(f"NOTE: {line}")
         return 1 if drift else 0
     if not args.mind:
         parser.error("--mind is required unless --check is given")

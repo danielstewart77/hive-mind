@@ -49,6 +49,14 @@ DEFAULT_READ_LOG_CLI = "/opt/dsh/" + READ_LOG_CLI_IN_TREE
 READ_TIMEOUT_SECONDS = 30
 
 
+#: What a mind is told when dsh's log program is there and node, which runs it, is not on
+#: the PATH the hook was started with. A note is cut at 200 characters, and the cause and
+#: the remedy are all of this one, so it is short enough to follow the longest lead-in
+#: (the size check's) whole.
+NODE_NOT_FOUND = ("node was not found on the PATH, and dsh's log program needs it; "
+                  "put the folder holding node on the PATH this mind's hooks run with")
+
+
 class UnreadableLog(RuntimeError):
     """The log exists but could not be read into events."""
 
@@ -159,6 +167,11 @@ def read_log_lines(path: Path) -> list[str]:
     cli = read_log_cli()
     if not os.path.isfile(cli):
         raise UnreadableLog(_not_found())
+    if not shutil.which("node"):
+        # The log program is a node script. Said before it is run: the machine's own
+        # words for this are "No such file or directory: node", which names neither
+        # what the hook needed nor where it is looked for.
+        raise UnreadableLog(NODE_NOT_FOUND)
     try:
         done = subprocess.run(
             ["node", cli, str(path)],

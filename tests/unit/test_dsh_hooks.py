@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -559,15 +560,32 @@ def _dsh_tree(root: Path, marker: str) -> Path:
     return launcher
 
 
+def _node_only_dir(directory: Path) -> Path:
+    """A folder holding nothing but a link to the node this machine has."""
+    real = shutil.which("node")
+    assert real, "these tests run a node script; there is no node on this machine's PATH"
+    directory.mkdir()
+    (directory / "node").symlink_to(real)
+    return directory
+
+
 @pytest.fixture
-def machine(mind, tmp_path, monkeypatch):
+def node_dir(tmp_path):
+    return _node_only_dir(tmp_path / "node-only")
+
+
+@pytest.fixture
+def machine(mind, tmp_path, monkeypatch, node_dir):
     """A mind on its own machine: dsh's tree is not at /opt/dsh, and nothing
     handed to the process names it."""
     dsh_transcript = importlib.import_module("dsh_transcript")
     monkeypatch.setattr(dsh_transcript, "DEFAULT_READ_LOG_CLI", str(tmp_path / "no-opt-dsh/read-log-cli.js"))
     for name in ("DSH_READ_LOG_CLI", "DSH_BIN"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    # node wherever this machine keeps it, and nothing else on the PATH: the log
+    # program is a node script, and a fixture naming /usr/bin would fail where node
+    # is under a user's own folder.
+    monkeypatch.setenv("PATH", str(node_dir))
     monkeypatch.setenv("AUTO_REMEMBER_LOG_DIR", str(tmp_path / "log"))
     monkeypatch.setenv("HIVE_SESSION_ID", "conv1")
     log = tmp_path / "session.jsonl.zstd"
@@ -596,13 +614,13 @@ def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_its_runtime_settin
     assert _session_id_read(dsh_transcript, event) == "from-runtime"
 
 
-def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_the_dsh_on_its_path(machine, tmp_path, monkeypatch):
+def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_the_dsh_on_its_path(machine, node_dir, tmp_path, monkeypatch):
     dsh_transcript, event = machine
     launcher = _dsh_tree(tmp_path / "elsewhere", "from-path")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "dsh").symlink_to(launcher)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{node_dir}")
 
     assert _session_id_read(dsh_transcript, event) == "from-path"
 
@@ -669,3 +687,20 @@ def test_a_launchers_tree_with_no_log_program_is_reported_not_answered_with_anot
     assert dsh_transcript.resolve(event) is None
     assert "DSH_BIN names a launcher whose tree has no log program" in dsh_transcript.LAST_PROBLEM
     assert "set DSH_READ_LOG_CLI" in dsh_transcript.LAST_PROBLEM
+
+
+def test_when_node_is_not_on_the_path_the_after_turn_save_tells_the_mind_what_is_missing_and_what_to_do(machine, mind, tmp_path, monkeypatch, service):
+    dsh_transcript, event = machine
+    monkeypatch.setenv("DSH_BIN", str(_dsh_tree(tmp_path / "elsewhere", "from-launcher")))
+    monkeypatch.setenv("PATH", str(tmp_path / "no-node-here"))
+    auto_remember = importlib.import_module("auto_remember")
+    save_notes = importlib.import_module("save_notes")
+
+    auto_remember.capture(event)
+
+    reasons = [json.loads(p.read_text())["reason"]
+               for p in save_notes.notes_dir().glob("*.json")]
+    assert len(reasons) == 1
+    assert "node was not found on the PATH" in reasons[0]
+    assert "put the folder holding node on the PATH" in reasons[0]
+    assert "No such file" not in reasons[0] and not reasons[0].endswith("…")
