@@ -60,20 +60,36 @@ _hook_log() {
     mkdir -p "$d" 2>/dev/null
     printf '%s\n' "$(date -u +%FT%TZ) $1" >> "$d/hooks.log" 2>/dev/null
 }
+# A save that may be lost is told to the mind before it is tried, because a
+# harness that ends the group ends the save and nothing else would say so. The
+# note may turn out to be over-careful (the save may have run); it is never
+# missing when the save was lost. A note that cannot be left is in hooks.log.
+_early_note() {
+    python3 "$HOOK_DIR/save_notes.py" write "the memory of the last turn" "$1" >/dev/null 2>&1 \
+        || _hook_log "a failed save could not be noted: $1"
+}
 if [ -z "${AUTO_REMEMBER_DETACHED:-}" ]; then
     if command -v setsid >/dev/null 2>&1; then
         _launch_detached setsid -f bash "${BASH_SOURCE[0]}"; _rc=$?
         [ $_rc -eq 0 ] && exit 0
         if [ $_rc -eq 2 ]; then
-            _hook_log "the save was started in a session of its own but did not say so within five seconds; not started again"
+            _hook_log "the save was started but did not say within five seconds that it is in a session of its own; not started again"
+            _early_note "the save was started but did not confirm in five seconds that it is protected from the end of this turn, so it may not have been saved"
             exit 0
         fi
         _hook_log "setsid -f could not start the save; trying setsid without -f"
         _launch_detached setsid bash "${BASH_SOURCE[0]}"; _rc=$?
+        if [ $_rc -eq 2 ]; then
+            _hook_log "the save was started but did not say within five seconds that it is in a session of its own; not started again"
+            _early_note "the save was started but did not confirm in five seconds that it is protected from the end of this turn, so it may not have been saved"
+            exit 0
+        fi
         [ $_rc -ne 1 ] && exit 0
         _hook_log "setsid could not start the save; it runs in the hook's own process group and a harness that ends the group may end it"
+        _early_note "setsid could not start the save in a session of its own, so it ran where the end of this turn may have ended it and may not have been saved"
     else
         _hook_log "there is no setsid on this machine; the save runs in the hook's own process group and a harness that ends the group may end it"
+        _early_note "this machine has no setsid, so the save ran where the end of this turn may have ended it and may not have been saved"
     fi
     _launch_detached bash "${BASH_SOURCE[0]}"
     exit 0
@@ -170,9 +186,24 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
             done
         done
         eval "$_RESTORE"
+        _HANDED_NAMES_ALL="$_HANDED_NAMES"
         unset _RESTORE _HANDED_NAMES _group _any _n
     fi
-    if [ -n "${_NAMED_USED:-}" ]; then
+    if [ -n "${_NAMED_USED:-}" ] && [ -z "$_HANDED_NAME" ] && [ -z "$_HANDED_ID" ]; then
+        # The service handed this run its key or its addresses but not whose it is. The
+        # folder's settings must not then say which mind the save is made as. A session
+        # started by hand is handed none of these, and takes the file's identity.
+        for _n in MIND_KEY MIND_KEY_FILE LUCENT_BEARER_TOKEN HIVE_TOOLS_TOKEN LUCENT_URL LUCENT_URL_SELF HIVE_TOOLS_URL; do
+            case "$_HANDED_NAMES_ALL" in *" $_n "*) _BAD_ROOT=1 ;; esac
+        done
+        if [ -n "${_BAD_ROOT:-}" ]; then
+            _ROOT_PROBLEM="the service handed this run a key or an address but no mind name and no mind id, so $_NAMED_ROOT was not trusted to say whose save this is"
+            unset MIND_KEY MIND_KEY_FILE LUCENT_BEARER_TOKEN HIVE_TOOLS_TOKEN
+            MIND_NAME=""; MIND_ID=""
+            MIND_ROOT="$HOOK_DIR"
+        fi
+    fi
+    if [ -n "${_NAMED_USED:-}" ] && [ -z "${_BAD_ROOT:-}" ]; then
         # When the service handed a mind name or id, a folder whose settings name another
         # mind must not make this one save as it. A session handed neither (started by
         # hand) takes the file's identity, which is what the file is for: whoever can write
@@ -295,6 +326,14 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
         # the copy that can say whose turn a log is (an older copy cannot)
         grep -q "def log_origin" "$_d/dsh_transcript.py" 2>/dev/null && { LOG_READER="$_d"; break; }
     done
+    # Why the log reader cannot read this log, as ": reason" or nothing; the
+    # reader says where it looked, which is the one thing a mind told only
+    # "could not be read" lacks.
+    _why_unreadable() {
+        local w
+        w="$(printf '%s' "$EVENT" | python3 "$LOG_READER/dsh_transcript.py" why 2>/dev/null | head -n 1)"
+        [ -n "$w" ] && printf ': %s' "$w"
+    }
     if [ -n "$LOG_READER" ]; then
         ORIGIN=$(printf '%s' "$EVENT" | python3 -c "
 import json, sys
@@ -308,7 +347,7 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
             *)
                 _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
                     '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
-                _note "the memory of the last turn" "the record of the turn could not be read"
+                _note "the memory of the last turn" "the record of the turn could not be read$(_why_unreadable)"
                 rm -rf "$RUN_DIR"
                 exit 0 ;;
         esac
@@ -316,7 +355,7 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
         if [ -z "$RESOLVED" ] || [ ! -r "$RESOLVED" ]; then
             _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
                 '{ts:$ts, session_id:$sid, status:"fail", reason:"unreadable-transcript"}')"
-            _note "the memory of the last turn" "the record of the turn could not be read"
+            _note "the memory of the last turn" "the record of the turn could not be read$(_why_unreadable)"
             rm -rf "$RUN_DIR"
             exit 0
         fi

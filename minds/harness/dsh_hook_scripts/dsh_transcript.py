@@ -26,12 +26,23 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 # The harness's own log reader, which owns the frame container's mechanics.
-DEFAULT_READ_LOG_CLI = "/opt/dsh/packages/session/session-persistence-jsonl/lib/read-log-cli.js"
+# Where it sits in a dsh tree, and where the launcher sits, relative to the
+# tree's root. The reader ships beside the launcher, so a mind that knows its
+# launcher knows its reader.
+READ_LOG_CLI_IN_TREE = "packages/session/session-persistence-jsonl/lib/read-log-cli.js"
+LAUNCHER_IN_TREE = ("apps", "cli", "lib", "bin.js")
+
+# Where a container mounts the tree. Last, never first: a container hands
+# DSH_READ_LOG_CLI or runtime.yaml's dsh_bin, and a mind on its own machine
+# has the tree somewhere else.
+DEFAULT_READ_LOG_CLI = "/opt/dsh/" + READ_LOG_CLI_IN_TREE
 
 # A read of a multi-megabyte log through a node process. Generous, because
 # the alternative to a slow answer here is a hook that measures nothing.
@@ -42,8 +53,87 @@ class UnreadableLog(RuntimeError):
     """The log exists but could not be read into events."""
 
 
+# Why the last resolve() gave nothing, in plain words. Read by the callers that
+# tell the mind, so a log that could not be read says why and where it looked.
+LAST_PROBLEM = ""
+
+
+def _reader_beside(launcher: str) -> str:
+    """The log reader in the tree this launcher belongs to, or "" when the
+    launcher is not a file inside a dsh tree. A link is followed, so a `dsh`
+    on the PATH that points into a tree finds it."""
+    if os.sep not in launcher:
+        # A bare name, as runtime.yaml may say it: found as the shell finds it.
+        launcher = shutil.which(launcher) or ""
+        if not launcher:
+            return ""
+    try:
+        path = Path(launcher).resolve()
+    except (OSError, RuntimeError):
+        return ""
+    if path.parts[-len(LAUNCHER_IN_TREE):] != LAUNCHER_IN_TREE:
+        return ""
+    return str(path.parents[len(LAUNCHER_IN_TREE) - 1] / READ_LOG_CLI_IN_TREE)
+
+
+def _runtime_dsh_bin() -> str:
+    """`dsh_bin` from the runtime.yaml of the mind these hooks belong to.
+
+    The hooks sit in the mind's folder (minds/<name>/.dsh/hooks), so its
+    runtime.yaml is two folders up: the file the mind's own adapter reads to
+    start dsh. One top-level line is read, with no yaml parser, because a hook
+    runs under whatever python3 the machine has.
+    """
+    try:
+        text = (Path(__file__).resolve().parents[2] / "runtime.yaml").read_text()
+    except (OSError, IndexError):
+        return ""
+    for line in text.splitlines():
+        if line.startswith("dsh_bin:"):
+            return line.split(":", 1)[1].split(" #")[0].strip().strip("\"'")
+    return ""
+
+
+def read_log_places() -> list[tuple[str, str]]:
+    """Where the log reader may be, best first, as (path, what named it).
+
+    A handed DSH_READ_LOG_CLI is the only place when there is one: it wins, and
+    a wrong one is reported, never replaced by a guess. Otherwise the tree of
+    the launcher the mind runs: DSH_BIN, runtime.yaml's dsh_bin, `dsh` on the
+    PATH; then the container's /opt/dsh.
+    """
+    handed = os.environ.get("DSH_READ_LOG_CLI")
+    if handed:
+        return [(handed, "DSH_READ_LOG_CLI")]
+    places: list[tuple[str, str]] = []
+    for launcher, named in (
+        (os.environ.get("DSH_BIN") or "", "DSH_BIN"),
+        (_runtime_dsh_bin(), "dsh_bin in this mind's runtime.yaml"),
+        (shutil.which("dsh") or "", "dsh on the PATH"),
+    ):
+        reader = _reader_beside(launcher) if launcher else ""
+        if reader:
+            places.append((reader, named))
+    places.append((DEFAULT_READ_LOG_CLI, "the container's /opt/dsh"))
+    return places
+
+
 def read_log_cli() -> str:
-    return os.environ.get("DSH_READ_LOG_CLI") or DEFAULT_READ_LOG_CLI
+    """The first place that has a reader; where none does, the first place
+    looked, so the failure names it."""
+    places = read_log_places()
+    for path, _named in places:
+        if os.path.isfile(path):
+            return path
+    return places[0][0]
+
+
+def _not_found() -> str:
+    places = read_log_places()
+    if len(places) == 1:
+        return f"dsh's log program is not at {places[0][0]} (named by {places[0][1]})"
+    return (f"dsh's log program was not found at {places[0][0]}; looked in the places "
+            f"DSH_READ_LOG_CLI, DSH_BIN, this mind's runtime.yaml, the PATH and /opt/dsh name")
 
 
 def read_log_lines(path: Path) -> list[str]:
@@ -58,9 +148,12 @@ def read_log_lines(path: Path) -> list[str]:
             return path.read_text(errors="replace").splitlines()
         except OSError as exc:
             raise UnreadableLog(str(exc)) from exc
+    cli = read_log_cli()
+    if not os.path.isfile(cli):
+        raise UnreadableLog(_not_found())
     try:
         done = subprocess.run(
-            ["node", read_log_cli(), str(path)],
+            ["node", cli, str(path)],
             capture_output=True, text=True, timeout=READ_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -273,6 +366,8 @@ def resolve(event: dict) -> Path | None:
     the first turn of a conversation whose log does not exist yet, or a log
     this process cannot decode.
     """
+    global LAST_PROBLEM
+    LAST_PROBLEM = ""
     raw = (event or {}).get("transcript_path") or ""
     if not raw:
         return None
@@ -283,12 +378,30 @@ def resolve(event: dict) -> Path | None:
         return path
     try:
         return materialize(path)
-    except UnreadableLog:
+    except UnreadableLog as exc:
+        LAST_PROBLEM = str(exc)
         return None
 
 
+def why_unreadable(path: Path) -> str:
+    """In plain words why this log cannot be read, or "" when it can.
+
+    For the callers that tell the mind: a mind told only that the record could
+    not be read has nothing to act on, and the usual cause is a machine where
+    dsh's log program is somewhere the reader did not look.
+    """
+    try:
+        read_log_lines(path)
+    except UnreadableLog as exc:
+        return str(exc) or "the log could not be read"
+    except (OSError, ValueError) as exc:
+        return f"the log could not be opened ({type(exc).__name__})"
+    return ""
+
+
 def main() -> None:
-    """Print the resolved transcript path for a payload on stdin.
+    """Print the resolved transcript path for a payload on stdin, or, given
+    ``why``, the reason that log cannot be read.
 
     The bash hooks need the same answer the Python ones get, and a second
     implementation of it in `jq` is a second thing to keep in step.
@@ -298,8 +411,13 @@ def main() -> None:
         event = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         raise SystemExit(1)
+    if sys.argv[1:] == ["why"]:
+        print(why_unreadable(Path(str((event or {}).get("transcript_path") or ""))))
+        return
     resolved = resolve(event if isinstance(event, dict) else {})
     if resolved is None:
+        if LAST_PROBLEM:
+            sys.stderr.write(LAST_PROBLEM + "\n")
         raise SystemExit(1)
     print(resolved)
 

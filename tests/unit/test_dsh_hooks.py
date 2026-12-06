@@ -539,3 +539,114 @@ def test_a_dsh_skill_call_counts_as_a_use_of_that_skill(
     translated = dsh_transcript.resolve({"session_id": "s-1", "transcript_path": str(log)})
 
     assert detect_claude_skills(translated) == counted
+
+
+# --- the log reader finds dsh's log program on a mind's own machine --------------
+
+def _dsh_tree(root: Path, marker: str) -> Path:
+    """A dsh tree as the harness lays it out, whose log program prints one
+    session header naming `marker`. Returns the launcher."""
+    reader = root / "packages/session/session-persistence-jsonl/lib/read-log-cli.js"
+    reader.parent.mkdir(parents=True)
+    reader.write_text(
+        'console.log(JSON.stringify({type: "session", id: "%s", delegationDepth: 0}));\n'
+        'console.log(JSON.stringify({type: "user/message", data: {content: '
+        '[{type: "text", text: "hello"}]}}));\n' % marker)
+    launcher = root / "apps/cli/lib/bin.js"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("")
+    launcher.chmod(0o755)
+    return launcher
+
+
+@pytest.fixture
+def machine(mind, tmp_path, monkeypatch):
+    """A mind on its own machine: dsh's tree is not at /opt/dsh, and nothing
+    handed to the process names it."""
+    dsh_transcript = importlib.import_module("dsh_transcript")
+    monkeypatch.setattr(dsh_transcript, "DEFAULT_READ_LOG_CLI", str(tmp_path / "no-opt-dsh/read-log-cli.js"))
+    for name in ("DSH_READ_LOG_CLI", "DSH_BIN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("AUTO_REMEMBER_LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setenv("HIVE_SESSION_ID", "conv1")
+    log = tmp_path / "session.jsonl.zstd"
+    log.write_bytes(b"not read by the stand-in log program")
+    return dsh_transcript, {"session_id": "s-1", "transcript_path": str(log)}
+
+
+def _session_id_read(dsh_transcript, event) -> str:
+    path = dsh_transcript.resolve(event)
+    assert path is not None, dsh_transcript.LAST_PROBLEM
+    return json.loads(path.read_text().splitlines()[0])["sessionId"]
+
+
+def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_the_launcher_it_runs(machine, tmp_path, monkeypatch):
+    dsh_transcript, event = machine
+    monkeypatch.setenv("DSH_BIN", str(_dsh_tree(tmp_path / "elsewhere", "from-launcher")))
+
+    assert _session_id_read(dsh_transcript, event) == "from-launcher"
+
+
+def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_its_runtime_settings(machine, mind, tmp_path):
+    dsh_transcript, event = machine
+    launcher = _dsh_tree(tmp_path / "elsewhere", "from-runtime")
+    (mind.parent / "runtime.yaml").write_text(f"name: probe\ndsh_bin: {launcher}  # where it is\n")
+
+    assert _session_id_read(dsh_transcript, event) == "from-runtime"
+
+
+def test_a_mind_on_its_own_machine_finds_dsh_log_program_from_the_dsh_on_its_path(machine, tmp_path, monkeypatch):
+    dsh_transcript, event = machine
+    launcher = _dsh_tree(tmp_path / "elsewhere", "from-path")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "dsh").symlink_to(launcher)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+
+    assert _session_id_read(dsh_transcript, event) == "from-path"
+
+
+def test_a_handed_place_for_dsh_log_program_wins_over_the_launchers_tree(machine, tmp_path, monkeypatch):
+    dsh_transcript, event = machine
+    monkeypatch.setenv("DSH_BIN", str(_dsh_tree(tmp_path / "launchers", "from-launcher")))
+    handed = _dsh_tree(tmp_path / "handed", "from-handed")
+    monkeypatch.setenv("DSH_READ_LOG_CLI", str(handed.parents[3] / "packages/session/session-persistence-jsonl/lib/read-log-cli.js"))
+
+    assert _session_id_read(dsh_transcript, event) == "from-handed"
+
+
+def test_a_handed_place_that_is_wrong_is_named_and_never_swapped_for_a_guess(machine, tmp_path, monkeypatch):
+    dsh_transcript, event = machine
+    monkeypatch.setenv("DSH_BIN", str(_dsh_tree(tmp_path / "launchers", "from-launcher")))
+    monkeypatch.setenv("DSH_READ_LOG_CLI", str(tmp_path / "nowhere/read-log-cli.js"))
+
+    assert dsh_transcript.resolve(event) is None
+    assert str(tmp_path / "nowhere/read-log-cli.js") in dsh_transcript.LAST_PROBLEM
+    assert "DSH_READ_LOG_CLI" in dsh_transcript.LAST_PROBLEM
+
+
+def test_when_dsh_log_program_is_nowhere_the_after_turn_save_tells_the_mind_where_it_looked(machine, mind, tmp_path, service):
+    dsh_transcript, event = machine
+    auto_remember = importlib.import_module("auto_remember")
+    save_notes = importlib.import_module("save_notes")
+
+    auto_remember.capture(event)
+
+    reasons = [json.loads(p.read_text())["reason"]
+               for p in save_notes.notes_dir().glob("*.json")]
+    assert len(reasons) == 1
+    assert "could not be read" in reasons[0] and "no-opt-dsh" in reasons[0]
+
+
+def test_when_dsh_log_program_is_nowhere_the_size_check_tells_the_mind_it_measured_nothing(machine, mind, tmp_path, service):
+    dsh_transcript, event = machine
+    rotation_check = importlib.import_module("rotation_check")
+    save_notes = importlib.import_module("save_notes")
+
+    rotation_check.assess(event)
+
+    reasons = [json.loads(p.read_text())["reason"]
+               for p in save_notes.notes_dir().glob("*.json")]
+    assert len(reasons) == 1
+    assert "size was not measured" in reasons[0] and "no-opt-dsh" in reasons[0]
