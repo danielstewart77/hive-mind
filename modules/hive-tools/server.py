@@ -265,10 +265,24 @@ def create_app() -> FastAPI:
         from tools.docker_ops import router as docker_router
 
         app.include_router(docker_router)
-        from tools.mind_rename import router as rename_router
-        app.include_router(rename_router)
     except ImportError:
         pass
+
+    # The rename routes are never dropped quietly. An image built without what the rename needs
+    # (zstandard, which reads dsh's conversation logs) used to answer "not found" to every rename
+    # with nothing said anywhere. It now logs the cause and answers every rename route with that
+    # cause in plain words, so the page tells the person and the operator rebuilds the image.
+    try:
+        from tools.mind_rename import router as rename_router
+        app.include_router(rename_router)
+    except ImportError as exc:
+        cause = (f"mind rename is not available in this tools image: {exc}. "
+                 "Rebuild the tools image (docker compose build hive-tools), do not just restart it")
+        log.error("hive-tools rename routes missing: %s", cause)
+
+        @app.api_route("/docker/mind-renames/{rest:path}", methods=["GET", "POST"])
+        async def rename_unavailable(rest: str) -> JSONResponse:
+            return JSONResponse({"error": cause}, status_code=503)
 
     try:
         from tools.browser import router as browser_router

@@ -1,27 +1,56 @@
 """What a rename must change so that nothing of a mind is left under its old name:
 every place inside the mind's container and files that spells the mind's folder, and
-the conversations dsh files by the folder it runs in. Plain file work, no web service,
-so the rename and the step that puts right a mind an older rename left half-named
-use the same code."""
+every field of a conversation record that a harness reads as a place (a working folder,
+a path the record uses to find a file). What a person and a mind said, and what a tool
+printed, is history and is never altered. Plain file work, no web service, so the rename
+and the step that puts right a mind an older rename left half-named use the same code."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
+import subprocess
 
 import zstandard
 
-START_FOLDERS = ('.dsh', '.claude', '.codex')
-NOT_SCANNED = ('sessions', 'attachments', 'terminal-context', 'projects')
-BIG = 2_000_000
+#: Every folder of a mind that holds files it reads at start or runs: the harness folders,
+#: the hook programs of a mind that keeps them beside its harness folders, the rendered
+#: skill copies and the workspace notes.
+START_FOLDERS = ('.dsh', '.claude', '.codex', 'hooks', 'reference', 'workspace')
+#: Folders under a start folder that hold conversation records, which are carried field by field
+#: and never searched as text, and folders that hold nothing of the mind's.
+RECORD_FOLDERS = ('.dsh/sessions', '.claude/projects', '.codex/sessions', '.codex/archived_sessions')
+NOT_SCANNED = ('attachments', 'terminal-context', 'node_modules')
+#: Files of what a person typed, kept by the harness: words, never altered here (the one field of
+#: Claude's that is a place is carried on its own).
+HISTORY_FILES = ('history.jsonl', 'session_index.jsonl')
+#: A text file above this is not read whole. One that names the old folder is a refusal.
+BIG = 64_000_000
 LOGS = ('session.jsonl.zstd', 'session.jsonl')
 
 
+def folder_pattern(name: str) -> re.Pattern:
+    """A mind's folder spelled with `name`, whatever follows it: a slash, a quote, the end of
+    the text. A longer name that begins with it is another folder."""
+    return re.compile(rb'/minds/' + re.escape(name.encode()) + rb'(?![A-Za-z0-9_.-])')
+
+
+def names_folder(data: bytes, name: str) -> bool:
+    return folder_pattern(name).search(data) is not None
+
+
+def swap_bytes(data: bytes, old: str, new: str) -> bytes:
+    return folder_pattern(old).sub(b'/minds/' + new.encode(), data)
+
+
 def swap(text: str, old: str, new: str) -> str:
-    """The mind's folder spelled with the new name wherever it is spelled with the old."""
+    """The mind's folder spelled with the new name wherever it is spelled with the old, whether
+    a slash, a quote or the end of the text follows it."""
     return re.sub(r'/minds/' + re.escape(old) + r'(?![A-Za-z0-9_.-])', '/minds/' + new, text)
 
 
@@ -79,16 +108,26 @@ def _within(folder: Path, path: Path) -> bool:
         return False
 
 
+def _relative(folder: Path, path: Path) -> str:
+    try:
+        return path.relative_to(folder).as_posix()
+    except ValueError:
+        return ''
+
+
 def start_tree(folder: Path) -> list[Path]:
-    found = []
+    found = [p for p in sorted(folder.glob('runtime.yaml*')) if p.is_file() and not p.is_symlink()]
     for name in START_FOLDERS:
         base = folder / name
         if not base.is_dir():
             continue
         for current, directories, names in os.walk(base, followlinks=True):
-            directories[:] = [d for d in directories if d not in NOT_SCANNED and d != 'node_modules'
+            directories[:] = [d for d in directories if d not in NOT_SCANNED
+                              and _relative(folder, Path(current) / d) not in RECORD_FOLDERS
                               and _within(folder, Path(current) / d)]
             for file in names:
+                if file in HISTORY_FILES:
+                    continue
                 path = Path(current) / file
                 try:
                     if path.is_file():
@@ -98,41 +137,320 @@ def start_tree(folder: Path) -> list[Path]:
     return sorted(found)
 
 
-def rewrite_files(folder: Path, old: str, new: str, allowed) -> list[str]:
+def read_text_file(path: Path, old: str) -> bytes | None:
+    """The bytes of a text file, or None when it is not one to rewrite: a binary (the first
+    8 KB holds a zero byte, as a database or a program does) or a compiled copy is handled
+    elsewhere or not at all. A text file too big to read whole that names the old folder
+    raises, saying so: it is never skipped quietly."""
+    try:
+        with path.open('rb') as stream:
+            head = stream.read(8192)
+            if b'\0' in head:
+                return None
+            size = path.stat().st_size
+            if size < BIG:
+                return head + stream.read()
+            pattern, kept = folder_pattern(old), b''
+            while True:
+                chunk = stream.read(1 << 20)
+                if not chunk:
+                    break
+                if pattern.search(kept + chunk) or pattern.search(head):
+                    raise ValueError(f'{path.name} names the old folder and is too large to rewrite')
+                kept = chunk[-512:]
+            return None
+    except OSError as exc:
+        raise ValueError(f'{path.name} could not be read: {exc}') from exc
+
+
+def rewrite_files(folder: Path, old: str, new: str, allowed, dry_run: bool = False) -> list[str]:
     """Every file the mind reads at start that spells its folder with the old name now
-    spells it with the new. `allowed(path)` says whether a file is the mind's own (a link
-    that leads outside it is not touched). A compiled copy that carries the old name is
-    removed; it is made again. Returns the files changed, under the mind's folder."""
-    needle, wanted = f'/minds/{old}/'.encode(), f'/minds/{new}/'.encode()
+    spells it with the new, at the end of a string as well as before a slash. `allowed(path)`
+    says whether a file is the mind's own (a link that leads outside it is not touched). A
+    compiled copy that carries the old name is removed; it is made again. A file that cannot
+    be read or is too large raises. Returns the files changed, under the mind's folder;
+    with `dry_run` nothing is written, and the same refusals are raised."""
     changed = []
     for path in start_tree(folder):
-        try:
-            if path.stat().st_size >= BIG:
-                continue
-            data = path.read_bytes()
-        except OSError as exc:
-            raise ValueError(f'{path.relative_to(folder)} could not be read: {exc}') from exc
-        if needle not in data or not allowed(path):
+        if path.suffix == '.pyc':
+            try:
+                named = names_folder(path.read_bytes(), old)
+            except OSError as exc:
+                raise ValueError(f'{path.name} could not be read: {exc}') from exc
+            data = b'x' if named else None
+        else:
+            data = read_text_file(path, old)
+        if data is None or not allowed(path):
             continue
         if path.suffix == '.pyc':
-            path.unlink()
+            if not dry_run:
+                path.unlink()
+        elif names_folder(data, old):
+            if not dry_run:
+                write_in_place(path, swap_bytes(data, old, new))
         else:
-            path.write_bytes(data.replace(needle, wanted))
+            continue
         changed.append(str(path.relative_to(folder)))
     return changed
 
 
+def write_in_place(path: Path, data: bytes) -> None:
+    """Written through the file itself, so its owner and mode stay the mind's."""
+    with path.open('r+b') as stream:
+        stream.write(data)
+        stream.truncate()
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+#: Files that are databases the harness keeps and this rename carries field by field.
+CARRIED_DATABASES = ('.codex/state_5.sqlite', '.codex/thread_history_1.sqlite')
+
+
+def binary_still_named(folder: Path, old: str) -> list[str]:
+    """Files under the start folders that are not text, are not carried field by field, and still
+    hold the old folder's name: the harness's diagnostic logs, say. They cannot be rewritten without
+    corrupting them, so they are named, to the person at the page, and never skipped quietly."""
+    out = []
+    for path in start_tree(folder):
+        relative = str(path.relative_to(folder))
+        if path.suffix == '.pyc' or any(relative.startswith(db) for db in CARRIED_DATABASES):
+            continue
+        try:
+            with path.open('rb') as stream:
+                if b'\0' not in stream.read(8192):
+                    continue
+            if path.stat().st_size > 2_000_000_000:
+                out.append(relative + ' (too large to search)')
+                continue
+            pattern, tail = folder_pattern(old), b''
+            with path.open('rb') as stream:
+                while True:
+                    chunk = stream.read(1 << 22)
+                    if not chunk:
+                        break
+                    if pattern.search(tail + chunk):
+                        out.append(relative)
+                        break
+                    tail = chunk[-256:]
+        except OSError:
+            out.append(relative + ' (could not be read)')
+    return out
+
+
 def still_named(folder: Path, old: str) -> list[str]:
-    needle = f'/minds/{old}/'.encode()
     out = []
     for path in start_tree(folder):
         try:
-            if path.stat().st_size < BIG and needle in path.read_bytes():
-                out.append(str(path.relative_to(folder)))
-        except OSError:
+            data = path.read_bytes() if path.suffix == '.pyc' else read_text_file(path, old)
+        except (ValueError, OSError):
             out.append(str(path.relative_to(folder)) + ' (could not be read)')
+            continue
+        if data is not None and names_folder(data, old):
+            out.append(str(path.relative_to(folder)))
     return out
 
+
+
+# --------------------------------------------------------------------------------------------
+# Who owns what a rename writes. The put-right step may be run as root (the container file is
+# root's); a file it writes keeps the owner and mode the mind had, never root's.
+
+def _keep_owner(path: Path, like: os.stat_result) -> None:
+    os.chmod(path, like.st_mode & 0o7777)
+    if os.geteuid() == 0:
+        os.chown(path, like.st_uid, like.st_gid)
+
+
+def replace_file(path: Path, data: bytes | None = None, source: Path | None = None) -> None:
+    """The file made again in one step, with the owner and mode of the one it replaces."""
+    like = path.stat()
+    temporary = path.with_name(path.name + '.moving')
+    if source is not None:
+        shutil.copyfile(source, temporary)
+    else:
+        temporary.write_bytes(data)
+    _keep_owner(temporary, like)
+    os.replace(temporary, path)
+
+
+def make_folder(path: Path, mode: int, like: Path) -> None:
+    """A folder made with the mode the harness itself makes it with, owned as its parent is."""
+    path.mkdir(parents=False, exist_ok=True)
+    os.chmod(path, mode)
+    if os.geteuid() == 0:
+        parent = like.stat()
+        os.chown(path, parent.st_uid, parent.st_gid)
+
+
+# --------------------------------------------------------------------------------------------
+# Conversation records. A field is rewritten only where the harness reads it as a place; what
+# was said and what a tool printed is history and is never altered.
+
+JSON = dict(separators=(',', ':'), ensure_ascii=False)
+
+
+def _dump(value) -> str:
+    return json.dumps(value, **JSON)
+
+
+def _swapped(old: str, new: str, claude: bool = False):
+    """The function that turns a place with the old name into one with the new. For Claude a path
+    into a conversation's own folder also spells the folder's name (`-minds-<name>-` in
+    `.claude/projects`), which moves with it."""
+    slug_old, slug_new = re.sub(r'[^A-Za-z0-9]', '-', old), re.sub(r'[^A-Za-z0-9]', '-', new)
+    slug = re.compile(r'-minds-' + re.escape(slug_old) + r'(?![A-Za-z0-9])')
+
+    def change(value: str) -> str:
+        if not names_folder(value.encode(), old):
+            return value
+        value = swap(value, old, new)
+        return slug.sub('-minds-' + slug_new, value) if claude and '/.claude/projects/' in value else value
+    return change
+
+
+#: Claude: keys whose string is a place wherever they stand in a record (the working folder of
+#: a record, a file a tool was handed, the file a long output was kept in).
+CLAUDE_PLACES = ('cwd', 'workingDirectory', 'originalCwd', 'projectPath', 'filePath', 'file_path',
+                 'notebook_path', 'persistedOutputPath', 'filename')
+
+
+def _place_keys(node, keys, change) -> bool:
+    """`change` applied to the string of each of `keys` in a record, however deep. Words (text,
+    content, output) are strings under other keys and are never visited."""
+    done = False
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in keys and isinstance(value, str):
+                new_value = change(value)
+                if new_value != value:
+                    node[key] = new_value
+                    done = True
+            elif isinstance(value, (dict, list)):
+                done = _place_keys(value, keys, change) or done
+    elif isinstance(node, list):
+        for item in node:
+            done = _place_keys(item, keys, change) or done
+    return done
+
+
+def fix_claude(record, change) -> bool:
+    done = _place_keys(record, CLAUDE_PLACES, change)
+    attachment = record.get('attachment') if isinstance(record, dict) else None
+    if isinstance(attachment, dict):
+        for item in attachment.get('files') or []:       # the files a record says were in context
+            if isinstance(item, dict) and isinstance(item.get('path'), str):
+                value = change(item['path'])
+                if value != item['path']:
+                    item['path'], done = value, True
+        for item in attachment.get('changes') or []:     # a change of working folder
+            if isinstance(item, dict) and item.get('field') == 'workingDirectory':
+                for key in ('from', 'to'):
+                    if isinstance(item.get(key), str) and change(item[key]) != item[key]:
+                        item[key], done = change(item[key]), True
+    return done
+
+
+def fix_claude_history(record, change) -> bool:
+    return _place_keys(record, ('project',), change)
+
+
+def fix_codex(record, change) -> bool:
+    done = _place_keys(record, ('cwd',), change)
+
+    def walk(node):
+        nonlocal done
+        if isinstance(node, dict):
+            if node.get('type') == 'path' and isinstance(node.get('path'), str):
+                value = change(node['path'])
+                if value != node['path']:
+                    node['path'], done = value, True
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    payload = record.get('payload') if isinstance(record, dict) else None
+    if isinstance(payload, dict):
+        for key in ('permission_profile', 'file_system_sandbox_policy'):
+            walk(payload.get(key))
+    return done
+
+
+class Shifts:
+    """How the bytes of a record file moved when some lines were made again: a byte offset at the
+    start of a line follows the lines before it."""
+
+    def __init__(self):
+        self.lines = []  # (old start, old length, new length)
+
+    def add(self, start, before, after):
+        if before != after:
+            self.lines.append((start, before, after))
+
+    def __bool__(self):
+        return bool(self.lines)
+
+    def to_new(self, offset: int) -> int:
+        delta = 0
+        for start, before, after in self.lines:
+            if start + before <= offset:
+                delta += after - before
+            elif start < offset:
+                raise ValueError(f'the offset {offset} is inside a line that was made again')
+        return offset + delta
+
+
+def rewrite_records(path: Path, old: str, new: str, fix, dry_run: bool = False,
+                    offsets=()) -> Shifts:
+    """Each line of a record file that names the old folder is read as JSON, has its place fields
+    rewritten and is written back. A line that cannot be read, or whose text would not come back
+    exactly as it was, raises, naming the file and the line: nothing is lost quietly. Every offset
+    of `offsets` must fall on the start of a line. Returns how the bytes moved."""
+    change = _swapped(old, new, claude=fix is fix_claude)
+    shifts, wanted = Shifts(), set(offsets)
+    temporary = None if dry_run else path.with_name(path.name + '.moving')
+    position = 0
+    try:
+        with path.open('rb') as source:
+            sink = temporary.open('wb') if temporary else None
+            try:
+                for number, raw in enumerate(source, 1):
+                    wanted.discard(position)
+                    out = raw
+                    if names_folder(raw, old):
+                        body = raw.rstrip(b'\n')
+                        try:
+                            record = json.loads(body.decode('utf-8'))
+                        except (ValueError, UnicodeDecodeError) as exc:
+                            raise ValueError(f'{path.name}, line {number}, names the old folder and cannot be '
+                                             f'read as a record ({exc})') from exc
+                        exact = _dump(record) == body.decode('utf-8')
+                        if fix(record, change):
+                            if not exact:
+                                raise ValueError(f'{path.name}, line {number}, would not be written back exactly '
+                                                 f'as it is, so it cannot be carried')
+                            out = _dump(record).encode('utf-8') + raw[len(body):]
+                            shifts.add(position, len(raw), len(out))
+                    if sink:
+                        sink.write(out)
+                    position += len(raw)
+            finally:
+                if sink:
+                    sink.close()
+        wanted.discard(position)
+        if wanted:
+            raise ValueError(f'{path.name}: its saved positions {sorted(wanted)[:3]} do not fall on the start of a line')
+        if temporary and shifts:
+            _keep_owner(temporary, path.stat())
+            os.replace(temporary, path)
+        return shifts
+    finally:
+        if temporary and temporary.exists():
+            temporary.unlink()
+
+
+# ---- dsh
 
 def _header_cwd(path: Path):
     if path.name.endswith('.zstd'):
@@ -169,28 +487,25 @@ def _rewrite_header(path: Path, new_cwd: str) -> None:
         first, newline, rest = raw.partition(b'\n')
     header = json.loads(first)
     header['cwd'] = new_cwd
-    line = json.dumps(header, separators=(',', ':'), ensure_ascii=False).encode() + newline
+    line = _dump(header).encode() + newline
     if path.name.endswith('.zstd'):
         out = zstandard.ZstdCompressor(write_checksum=True).compress(line) + rest
     else:
         out = line + rest
-    mode = path.stat().st_mode & 0o777
-    temporary = path.with_name(path.name + '.moving')
-    temporary.write_bytes(out)
-    os.chmod(temporary, mode)
-    os.replace(temporary, path)
+    replace_file(path, out)
 
 
-def carry_conversations(folder: Path, old: str, new: str, moved: list) -> list[dict]:
+def carry_dsh(folder: Path, old: str, new: str, dry_run: bool = False) -> list[str]:
     """dsh files each conversation under the folder it ran in and names that folder in the
-    conversation's first line, and a conversation is found again only where both agree.
-    So each conversation that ran under the old name is moved to the place its new folder
-    names and its first line says so; its history is carried unchanged. `moved` is added to
-    as each one is done, so an undo knows what to put back. Raises, naming the log, when one
-    cannot be carried: the rename then fails and nothing is left under the new name."""
+    conversation's first line (`cwd`), and a conversation is found again only where both agree.
+    So each conversation that ran under the old name is moved to the place its new folder names
+    and its first line says so. The only field dsh reads as a place is that one; its history
+    (what a tool printed, the paths in a tool's result) is not altered, and dsh does not read a
+    place out of it to resume (its read-before-write record is kept in memory per session)."""
+    done = []
     root = folder / '.dsh' / 'sessions'
     if not root.is_dir():
-        return moved
+        return done
     for project in sorted(p for p in root.iterdir() if p.is_dir()):
         for session in sorted(p for p in project.iterdir() if p.is_dir()):
             log = next((session / n for n in LOGS if (session / n).is_file()), None)
@@ -201,49 +516,33 @@ def carry_conversations(folder: Path, old: str, new: str, moved: list) -> list[d
             except (ValueError, OSError, zstandard.ZstdError) as exc:
                 raise ValueError(f'the conversation {session.name} could not be read, so it cannot be '
                                  f'carried to the new name: {exc}') from exc
-            if not isinstance(cwd, str) or swap(cwd, old, new) == cwd:
+            if not isinstance(cwd, str):
+                continue
+            if swap(cwd, old, new) == cwd:
                 continue
             new_cwd = swap(cwd, old, new)
             target = root / project_key(new_cwd) / session.name
-            if target.exists():
+            if target != session and target.exists():
                 raise ValueError(f'the conversation {session.name} already exists under the new name')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(session, target)
-            moved.append({'from': str(session.relative_to(folder)), 'to': str(target.relative_to(folder)),
-                          'old_cwd': cwd, 'new_cwd': new_cwd})
+            done.append(f'dsh conversation {session.name}')
+            if dry_run:
+                continue
             try:
-                _rewrite_header(target / log.name, new_cwd)
+                _rewrite_header(log, new_cwd)       # in place first: a stop here leaves it where it was
             except (ValueError, OSError, zstandard.ZstdError) as exc:
                 raise ValueError(f'the conversation {session.name} could not be rewritten: {exc}') from exc
-        try:
-            project.rmdir()
-        except OSError:
-            pass
-    return moved
-
-
-def carry_conversations_back(folder: Path, moved: list) -> list[str]:
-    problems = []
-    for item in reversed(moved):
-        source, target = folder / item['to'], folder / item['from']
-        try:
-            if source.exists():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.rename(source, target)
-            log = next((target / n for n in LOGS if (target / n).is_file()), None)
-            if log is not None and _header_cwd(log) != item['old_cwd']:
-                _rewrite_header(log, item['old_cwd'])
-        except (ValueError, OSError, zstandard.ZstdError) as exc:
-            problems.append(f"{item['to']}: {exc}")
-    root = folder / '.dsh' / 'sessions'
-    if root.is_dir():
-        for project in root.iterdir():
+            if target != session:
+                make_folder(target.parent, 0o700, root)   # dsh makes its own project folders 0700
+                os.rename(session, target)
+        if not dry_run:
             try:
                 project.rmdir()
             except OSError:
                 pass
-    return problems
+    return done
 
+
+# ---- Claude
 
 def _claude_cwd(project: Path):
     """The folder a Claude conversation ran in, read from the first record that names it."""
@@ -259,119 +558,284 @@ def _claude_cwd(project: Path):
     return None
 
 
-def _claude_slug(cwd: str) -> str:
-    return re.sub(r'[^A-Za-z0-9]', '-', cwd)
+def _claude_slug(path: str) -> str:
+    return re.sub(r'[^A-Za-z0-9]', '-', path)
 
 
-def carry_claude(folder: Path, old: str, new: str, moved: list) -> list:
+def carry_claude(folder: Path, old: str, new: str, dry_run: bool = False) -> list[str]:
     """Claude keeps a conversation under `.claude/projects/<working folder spelled as a name>`.
-    That folder moves with the mind. Where the working folder is the mind's own, the name
-    changes, so the conversation is moved to the name Claude will look for. A conversation
-    that ran elsewhere (the usual case) is carried by the move of the folder alone."""
+    The fields it reads as a place are rewritten in every record of every conversation: the
+    working folder of each record (`cwd`, `workingDirectory`, `originalCwd`, `projectPath`), a file
+    a tool was handed (`file_path`, `filePath`, `notebook_path`, which Claude reads on resume to
+    know what the conversation has read), the file a long output was kept in
+    (`persistedOutputPath`), the files named as in context, and the working folder of the person's
+    typed-line history (`project`). Where the working folder is the mind's own, the project folder
+    is moved to the name Claude looks for. What was said and what a tool printed is not altered."""
+    done = []
     root = folder / '.claude' / 'projects'
-    if not root.is_dir():
-        return moved
-    for project in sorted(p for p in root.iterdir() if p.is_dir()):
+    slug_old, slug_new = _claude_slug(old), _claude_slug(new)
+    own = re.compile(r'-minds-' + re.escape(slug_old) + r'(?![A-Za-z0-9])')
+    if root.is_dir():
+        for project in sorted(p for p in root.iterdir() if p.is_dir()):
+            try:
+                cwd = _claude_cwd(project)
+            except OSError as exc:
+                raise ValueError(f'the Claude conversations in {project.name} could not be read, so they '
+                                 f'cannot be carried to the new name: {exc}') from exc
+            moves = bool(own.search(project.name))
+            target = root / own.sub('-minds-' + slug_new, project.name) if moves else None
+            if moves and cwd is not None and names_folder(cwd.encode(), old) and project.name != _claude_slug(cwd):
+                raise ValueError(f'the Claude conversations in {project.name} ran in {cwd}, which is not the '
+                                 f'folder name Claude files them under, so they cannot be carried')
+            if moves and target.exists():
+                raise ValueError(f'the Claude conversations for {target.name} already exist under the new name')
+            for log in sorted(project.rglob('*.jsonl')):
+                try:
+                    shifts = rewrite_records(log, old, new, fix_claude, dry_run)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f'the Claude conversation {log.name} could not be carried to the new '
+                                     f'name: {exc}') from exc
+                if shifts:
+                    done.append(f'Claude conversation {log.name}')
+            if moves:
+                done.append(f'Claude project folder {project.name}')
+                if not dry_run:
+                    os.rename(project, target)
+    history = folder / '.claude' / 'history.jsonl'
+    if history.is_file():
         try:
-            cwd = _claude_cwd(project)
-        except OSError as exc:
-            raise ValueError(f'the Claude conversations in {project.name} could not be read, so they '
-                             f'cannot be carried to the new name: {exc}') from exc
-        if cwd is None:
-            if re.search(r'-minds-' + re.escape(re.sub(r'[^A-Za-z0-9]', '-', old)) + r'(-|$)', project.name):
-                raise ValueError(f'the Claude conversations in {project.name} name the old folder but '
-                                 f'no record says where they ran, so they cannot be carried to the new name')
-            continue
-        new_cwd = swap(cwd, old, new)
-        if new_cwd == cwd:
-            continue
-        target = root / _claude_slug(new_cwd)
-        if target.exists():
-            raise ValueError(f'the Claude conversations for {new_cwd} already exist under the new name')
-        os.rename(project, target)
-        moved.append({'harness': 'claude', 'from': str(project.relative_to(folder)),
-                      'to': str(target.relative_to(folder))})
-    return moved
+            if rewrite_records(history, old, new, fix_claude_history, dry_run):
+                done.append('Claude typed-line history (its project field)')
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'the Claude typed-line history could not be carried to the new name: {exc}') from exc
+    return done
 
 
-def _codex_header(path: Path):
-    with path.open('rb') as stream:
-        line = stream.readline()
-    header = json.loads(line)
-    if header.get('type') != 'session_meta':
-        raise ValueError('its first line is not a session header')
-    return header
+# ---- codex
+
+def _connect(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    connection.execute('PRAGMA busy_timeout=30000')
+    return connection
 
 
-def carry_codex(folder: Path, old: str, new: str, moved: list) -> list:
-    """Codex names the folder a conversation ran in on the first line of its record. Each
-    record naming the old folder has that line rewritten (history after it is untouched)."""
-    root = folder / '.codex' / 'sessions'
-    if not root.is_dir():
-        return moved
-    for log in sorted(root.rglob('*.jsonl')):
-        try:
-            with log.open('rb') as stream:
-                first = stream.readline()
-            if f'/minds/{old}'.encode() not in first:
+def _keep_database_owner(path: Path, like: os.stat_result) -> None:
+    """A database opened by root makes its -wal and -shm files root's; the mind could not
+    write them. Made the database's own."""
+    if os.geteuid() != 0:
+        return
+    for suffix in ('', '-wal', '-shm'):
+        part = Path(str(path) + suffix)
+        if part.exists():
+            os.chown(part, like.st_uid, like.st_gid)
+
+
+def _rollout_file(folder: Path, value: str):
+    """Where on this machine a rollout path as the mind's container wrote it is: the part
+    under the mind's own `.codex`, whichever name the folder had when it was written."""
+    index = value.find('/.codex/')
+    return (folder / value[index + 1:]) if index >= 0 else None
+
+
+def _json_cell(text, change, fix):
+    """A cell holding JSON: its place fields rewritten; the text must come back exactly."""
+    record = json.loads(text)
+    if _dump(record) != text:
+        raise ValueError('a stored item would not be written back exactly as it is')
+    return _dump(record) if fix(record, change) else None
+
+
+def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list[str]:
+    """Codex names the folder a conversation ran in in its record files (`cwd` on the first line,
+    on each turn, on a world-state line and a thread-settings line, and the folders its sandbox
+    policy lists), in its thread database (`threads.cwd`, `threads.rollout_path`, which is how it
+    finds the record file, `project_roots.path`, and the rollout path of a skipped one) and in
+    the items of its thread history (the `cwd` of a command). It also keeps byte positions into the
+    record files, which are moved with the lines. What was said and what a tool ran or printed
+    is not altered."""
+    done = []
+    code = folder / '.codex'
+    state_path, history_path = code / 'state_5.sqlite', code / 'thread_history_1.sqlite'
+    change = _swapped(old, new)
+    like = {p: p.stat() for p in (state_path, history_path) if p.is_file()}
+    state = _connect(state_path) if state_path in like else None
+    history = _connect(history_path) if history_path in like else None
+    try:
+        thread_file = {}
+        if state is not None:
+            for thread_id, rollout in state.execute('select id, rollout_path from threads'):
+                found = _rollout_file(folder, rollout) if isinstance(rollout, str) else None
+                if found is not None:
+                    thread_file[thread_id] = found
+        offsets_by_file = {}
+        if history is not None:
+            for thread_id, a, b in history.execute('select thread_id, rollout_byte_offset, rollout_end_byte_offset from thread_turns'):
+                if thread_id in thread_file:
+                    offsets_by_file.setdefault(thread_file[thread_id], set()).update(x for x in (a, b) if x is not None)
+            for thread_id, next_offset, _ in history.execute('select * from thread_history_projection_state'):
+                if thread_id in thread_file and next_offset is not None:
+                    offsets_by_file.setdefault(thread_file[thread_id], set()).add(next_offset)
+        records = [p for sub in ('sessions', 'archived_sessions') if (code / sub).is_dir()
+                   for p in sorted((code / sub).rglob('*.jsonl'))]
+        for log in records:
+            try:
+                shifts = rewrite_records(log, old, new, fix_codex, dry_run, offsets_by_file.get(log, ()))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'the codex conversation {log.name} could not be carried to the new name: {exc}') from exc
+            if not shifts:
                 continue
-            header = json.loads(first)
-            if header.get('type') != 'session_meta':
-                raise ValueError('its first line is not a session header')
-        except (ValueError, OSError) as exc:
-            raise ValueError(f'the codex conversation {log.name} could not be read, so it cannot be '
-                             f'carried to the new name: {exc}') from exc
-        before = first.rstrip(b'\n')
-        after = swap(before.decode(), old, new).encode()
-        if after == before:
-            continue
-        data = log.read_bytes()
-        temporary = log.with_name(log.name + '.moving')
-        temporary.write_bytes(after + data[len(before):])
-        os.chmod(temporary, log.stat().st_mode & 0o777)
-        os.replace(temporary, log)
-        moved.append({'harness': 'codex', 'file': str(log.relative_to(folder)), 'old_line': before.decode()})
-    return moved
+            done.append(f'codex conversation {log.name}')
+            if dry_run or history is None:
+                continue
+            ids = [t for t, f in thread_file.items() if f == log]
+            try:
+                history.execute('BEGIN IMMEDIATE')
+                for thread_id in ids:
+                    for row, a, b in history.execute(
+                            'select rowid, rollout_byte_offset, rollout_end_byte_offset from thread_turns where thread_id=?',
+                            (thread_id,)).fetchall():
+                        history.execute('update thread_turns set rollout_byte_offset=?, rollout_end_byte_offset=? where rowid=?',
+                                        (shifts.to_new(a) if a is not None else None,
+                                         shifts.to_new(b) if b is not None else None, row))
+                    held = history.execute('select next_rollout_byte_offset from thread_history_projection_state '
+                                           'where thread_id=?', (thread_id,)).fetchone()
+                    if held and held[0] is not None:
+                        history.execute('update thread_history_projection_state set next_rollout_byte_offset=? '
+                                        'where thread_id=?', (shifts.to_new(held[0]), thread_id))
+                history.execute('COMMIT')
+            except Exception:
+                try:
+                    history.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                rewrite_records(log, new, old, fix_codex)   # this one file back as it was
+                raise
+        if state is not None:
+            rows = state.execute('select id, cwd, rollout_path from threads').fetchall()
+            roots = state.execute('select rowid, path from project_roots').fetchall()
+            skipped = state.execute('select rowid, rollout_path from rollout_migration_skipped_rollouts').fetchall()
+            if not dry_run:
+                state.execute('BEGIN IMMEDIATE')
+            try:
+                for thread_id, cwd, rollout in rows:
+                    a, b = change(cwd or ''), change(rollout or '')
+                    if (a, b) != (cwd or '', rollout or ''):
+                        done.append(f'codex thread {thread_id}')
+                        if not dry_run:
+                            state.execute('update threads set cwd=?, rollout_path=? where id=?', (a, b, thread_id))
+                for table, column, items in (('project_roots', 'path', roots), ('rollout_migration_skipped_rollouts', 'rollout_path', skipped)):
+                    for row, value in items:
+                        if isinstance(value, str) and change(value) != value and not dry_run:
+                            state.execute(f'update {table} set {column}=? where rowid=?', (change(value), row))
+                if not dry_run:
+                    state.execute('COMMIT')
+            except Exception:
+                if not dry_run:
+                    state.execute('ROLLBACK')
+                raise
+        if history is not None:
+            for table in ('thread_items', 'thread_realtime_items'):
+                rows = history.execute(f'select rowid, item_json from {table} where item_json like ?', (f'%/minds/{old}%',)).fetchall()
+                changes = []
+                for row, text in rows:
+                    try:
+                        fixed = _json_cell(text, change, fix_codex)
+                    except ValueError as exc:
+                        raise ValueError(f'the codex thread history ({table}, row {row}): {exc}') from exc
+                    if fixed is not None:
+                        changes.append((fixed, row))
+                if changes:
+                    done.append(f'codex thread history ({len(changes)} items of {table})')
+                    if not dry_run:
+                        history.execute('BEGIN IMMEDIATE')
+                        history.executemany(f'update {table} set item_json=? where rowid=?', changes)
+                        history.execute('COMMIT')
+    finally:
+        for connection in (state, history):
+            if connection is not None:
+                connection.close()
+        for path, stat in like.items():
+            _keep_database_owner(path, stat)
+    return done
 
 
-def carry_others_back(folder: Path, moved: list) -> list[str]:
-    problems = []
-    for item in reversed([m for m in moved if m.get('harness') in ('claude', 'codex')]):
-        try:
-            if item['harness'] == 'claude':
-                source, target = folder / item['to'], folder / item['from']
-                if source.exists():
-                    os.rename(source, target)
-            else:
-                log = folder / item['file']
-                data = log.read_bytes()
-                first = data.partition(b'\n')[0]
-                temporary = log.with_name(log.name + '.moving')
-                temporary.write_bytes(item['old_line'].encode() + data[len(first):])
-                os.chmod(temporary, log.stat().st_mode & 0o777)
-                os.replace(temporary, log)
-        except (OSError, KeyError) as exc:
-            problems.append(f"{item.get('to') or item.get('file')}: {exc}")
-    return problems
-
-
-def carry_all(folder: Path, old: str, new: str, moved: list) -> list:
+def carry_all(folder: Path, old: str, new: str, dry_run: bool = False) -> list[str]:
     """Every conversation the mind has, on every harness, carried; raises, naming what and
-    why, when one cannot be."""
-    carry_conversations(folder, old, new, moved)
-    carry_claude(folder, old, new, moved)
-    carry_codex(folder, old, new, moved)
-    return moved
+    why, when one cannot be. Carrying back is this with the two names the other way round: it
+    reads the fields, so it undoes a carry that stopped half way as well as a whole one.
+    With `dry_run` nothing is written and every refusal is raised."""
+    done = carry_dsh(folder, old, new, dry_run)
+    done += carry_claude(folder, old, new, dry_run)
+    done += carry_codex(folder, old, new, dry_run)
+    return done
 
 
-def put_right(folder: Path, old: str, new: str) -> dict:
+def names_new_already(folder: Path, new: str) -> list[str]:
+    """What under the mind's folder already names the new folder in a field a rename rewrites. A
+    rename could not tell that from what it carried, and its undo would change it, so such a
+    rename is refused before anything moves."""
+    return carry_all(folder, new, new + '-x', dry_run=True)
+
+
+def check(folder: Path, old: str, new: str) -> list[str]:
+    """Everything a rename would change under the mind's folder, found without writing anything,
+    and every reason it cannot be done raised before anything moves: a record that cannot be
+    read or written back exactly, a position that is not the start of a line, a file too large to
+    rewrite, a name already taken. Returns what would be carried."""
+    rewrite_files(folder, old, new, lambda path: True, dry_run=True)
+    return carry_all(folder, old, new, dry_run=True)
+
+
+# --------------------------------------------------------------------------------------------
+
+def _running(compose_path: Path, name: str):
+    """Whether the mind's container is running: True, False, or None when this machine cannot
+    say (no docker)."""
+    container = f'hive-mind-{name}'
+    try:
+        container = (yaml_load(compose_path)['services'][name].get('container_name')) or container
+    except Exception:  # noqa: BLE001 - the container is then named as every mind's is
+        pass
+    try:
+        result = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', container],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return False if 'No such' in (result.stderr + result.stdout) else None
+    return result.stdout.strip() == 'true'
+
+
+def yaml_load(path: Path):
+    import yaml
+    return yaml.safe_load(path.read_text())
+
+
+def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -> dict:
     """Put right a stopped mind an older rename left half-named: its container file, its
     settings file, the files it reads at start and its conversations all come to spell the
     new name, and a mount that was written twice is written once. Run again on a mind
-    already right, it changes nothing."""
+    already right, it changes nothing. It refuses a mind that is running, or that this machine
+    cannot say is stopped (then `confirm_stopped` says the operator stopped it). Everything that
+    can be refused is checked before anything is written. Files keep their owner and mode, so
+    it may be run as root, which the container file needs."""
     import yaml
-    report = {'files': [], 'conversations': []}
     compose_path = folder / 'container' / 'compose.yaml'
+    if compose_path.is_file():
+        running = _running(compose_path, new)
+        if running is True:
+            raise ValueError(f'{new} is running: stop it first, or its later turns would be written to a log '
+                             f'nobody can see')
+        if running is None and not confirm_stopped:
+            raise ValueError(f'this machine cannot say whether {new} is running (no docker): stop it, then run '
+                             f'this again with --confirm-stopped')
+    report = {'files': [], 'conversations': []}
+    runtime_path = folder / 'runtime.yaml'
+    for path in (compose_path, runtime_path):
+        if path.is_file() and os.geteuid() != 0 and not os.access(path, os.W_OK):
+            raise ValueError(f'{path.relative_to(folder)} is owned by {path.stat().st_uid} and this account '
+                             f'cannot write it: run this as root (the files it writes keep their owners)')
+    check(folder, old, new)
     if compose_path.is_file():
         document = yaml.safe_load(compose_path.read_text())
         fixed = swap_everywhere(document, old, new)
@@ -379,17 +843,17 @@ def put_right(folder: Path, old: str, new: str) -> dict:
             if isinstance(service.get('volumes'), list):
                 service['volumes'] = one_of_each(service['volumes'])
         if fixed != document:
-            compose_path.write_text(yaml.safe_dump(fixed, sort_keys=False))
+            replace_file(compose_path, yaml.safe_dump(fixed, sort_keys=False).encode())
             report['files'].append('container/compose.yaml')
-    runtime_path = folder / 'runtime.yaml'
     if runtime_path.is_file():
         runtime = yaml.safe_load(runtime_path.read_text())
         fixed = swap_everywhere(runtime, old, new)
         if fixed != runtime:
-            runtime_path.write_text(yaml.safe_dump(fixed, sort_keys=False))
+            replace_file(runtime_path, yaml.safe_dump(fixed, sort_keys=False).encode())
             report['files'].append('runtime.yaml')
     report['files'] += rewrite_files(folder, old, new, lambda p: True)
-    report['conversations'] = carry_all(folder, old, new, [])
+    report['conversations'] = carry_all(folder, old, new)
+    report['still_name_the_old_folder'] = binary_still_named(folder, old)
     return report
 
 
@@ -399,5 +863,16 @@ if __name__ == '__main__':
     parser.add_argument('--folder', required=True, type=Path, help="the mind's folder, e.g. minds/torq")
     parser.add_argument('--old', required=True)
     parser.add_argument('--new', required=True)
+    parser.add_argument('--confirm-stopped', action='store_true',
+                        help='this machine cannot ask docker: the mind has been stopped')
+    parser.add_argument('--check', action='store_true', help='change nothing; say what would be changed')
     args = parser.parse_args()
-    print(json.dumps(put_right(args.folder, args.old, args.new), indent=1))
+    try:
+        if args.check:
+            print(json.dumps({'files': rewrite_files(args.folder, args.old, args.new, lambda p: True, dry_run=True),
+                              'conversations': check(args.folder, args.old, args.new)}, indent=1))
+        else:
+            print(json.dumps(put_right(args.folder, args.old, args.new, args.confirm_stopped), indent=1))
+    except ValueError as exc:
+        print(f'ERROR: {exc}')
+        raise SystemExit(1)

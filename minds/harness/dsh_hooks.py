@@ -205,7 +205,7 @@ def timeout_drift(minds_dir: Path) -> list[str]:
 #: folder above the minds folder.
 CONTAINER_APP_ROOT = "/usr/src/app"
 
-def _under_its_own_folder(word: str, minds_dir: Path, mind: str | None) -> Path | None:
+def _under_its_own_folder(word: str, minds_dir: Path) -> Path | None:
     """The place on this machine for a path inside the container under the minds folder.
     A path under another mind's folder is read as it says: it is judged, not excused."""
     prefix = f"{CONTAINER_APP_ROOT}/minds/"
@@ -214,27 +214,33 @@ def _under_its_own_folder(word: str, minds_dir: Path, mind: str | None) -> Path 
     return Path(minds_dir) / word[len(prefix):]
 
 
+def named_foreign_minds(text: str, mind: str) -> list[str]:
+    """The minds whose folder a file's text runs something from, other than `mind` itself. The
+    shared harness folder is not a mind's."""
+    prefix = f"{CONTAINER_APP_ROOT}/minds/"
+    return sorted({m for m in re.findall(re.escape(prefix) + r"([A-Za-z0-9_-]+)(?=[/\"'\s]|$)", text)
+                   if m != mind and m != "harness"})
+
+
 def foreign_folder_notes(minds_dir: Path) -> list[str]:
     """Every dsh mind whose hook file runs a file from the folder of a mind that is not
     itself, as ``<mind>: ...``. A fault, said plainly: after a rename the hook file names
     the mind's own folder under its new name and no other."""
     out: list[str] = []
-    prefix = f"{CONTAINER_APP_ROOT}/minds/"
     for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
         for config_path, _ in hook_files(mind):
             try:
                 text = config_path.read_text()
             except OSError:
                 continue
-            named = sorted({m for m in re.findall(re.escape(prefix) + r"([A-Za-z0-9_-]+)/", text)
-                            if m != mind.name and m != "harness"})
+            named = named_foreign_minds(text, mind.name)
             if named:
                 out.append(f"{mind.name}: its hook file runs programs from the folder of {', '.join(named)}, "
                            f"which is not this mind's own folder {mind.name}")
     return out
 
 
-def missing_hook_paths(config: dict, minds_dir: Path, mind: str | None = None) -> list[str]:
+def missing_hook_paths(config: dict, minds_dir: Path) -> list[str]:
     """Every hook entry in these hook-file contents that runs a file under the minds
     folder which is not there, as ``<event>: <command> -> <path>``. Only paths inside
     the minds folder are judged: that is where a misspelt mind name or a file never
@@ -253,7 +259,7 @@ def missing_hook_paths(config: dict, minds_dir: Path, mind: str | None = None) -
                 except ValueError:
                     words = command.split()
                 for word in words:
-                    host = _under_its_own_folder(word, root, mind)
+                    host = _under_its_own_folder(word, root)
                     if host is not None and not host.exists():
                         found.append(f"{event}: {command.strip()[:120]} -> {word}")
     return found
@@ -271,7 +277,7 @@ def path_drift(minds_dir: Path) -> list[str]:
                 out.append(f"{mind.name}: its hook file could not be read ({type(exc).__name__})")
                 continue
             out += [f"{mind.name}: a hook entry runs a file that is not there: {line}"
-                    for line in missing_hook_paths(config, minds_dir, mind.name)]
+                    for line in missing_hook_paths(config, minds_dir)]
     return out
 
 
@@ -309,20 +315,39 @@ OTHER_PROGRAM_FILES = ("dsh_transcript.py", "auto_remember.py", "rotation_check.
 #: the savers and the size check whichever of them the folder runs.
 SUPPORT_FILES = ("dsh_transcript.py",)
 
-#: Folders that keep a different rotation check on purpose, as ``(mind, folder below the
-#: mind's own, file)`` with why. The check names them as held, so they are neither called
-#: out of date nor passed over in silence. A folder is added here only by a reviewed change.
+#: Folders that keep a different rotation check on purpose, as ``(mind's permanent id, folder
+#: below the mind's own, file)`` with why. The check names them as held, so they are neither
+#: called out of date nor passed over in silence. Held by the id in the mind's runtime.yaml,
+#: which a rename keeps, so a renamed mind is still held. A folder is added here only by a
+#: reviewed change.
+_EDGE_ROTATION = ("the edge repository's rotation check, which carries the rotation memory, "
+                  "the summary and the model name that the tracked one does not")
 HELD_ON_PURPOSE = {
-    **{(m, ".dsh/hooks", f): "the edge repository's rotation check, which carries the rotation memory, "
-                            "the summary and the model name that the tracked one does not"
-       for m in ("ada", "bilby", "bob", "nagatha") for f in ("rotation_check.py", "rotation_fire.py")},
-    **{("cypher", "hooks", f): "its own rotation check, which the tracked one does not replace"
+    **{(mind_id, ".dsh/hooks", f): _EDGE_ROTATION
+       for mind_id in ("565e5a66-d20c-4266-872a-3268c4c894fc",   # ada
+                       "37cd48f9-1ed5-4875-91c1-a3b0464deafc",   # bilby
+                       "b9f2dc0c-e0c5-466f-b6ab-30ed9bf60fae",   # bob
+                       "128c1768-b659-4c83-86df-706690e344f4")   # nagatha
+       for f in ("rotation_check.py", "rotation_fire.py")},
+    **{("41984804-3ac1-4442-8f1b-606d8dd61d95", "hooks", f):     # cypher
+       "its own rotation check, which the tracked one does not replace"
        for f in ("rotation_check.py", "rotation_fire.py")},
 }
 
 
-def _host_path(word: str, minds_dir: Path, mind: str | None = None) -> Path | None:
-    inside = _under_its_own_folder(word, minds_dir, mind)
+def _mind_id(mind_dir: Path) -> str | None:
+    """The permanent id in a mind's runtime.yaml (a rename keeps it), or None."""
+    try:
+        for line in (Path(mind_dir) / "runtime.yaml").read_text().splitlines():
+            if line.startswith("mind_id:"):
+                return line.split(":", 1)[1].strip().strip("'\"") or None
+    except OSError:
+        return None
+    return None
+
+
+def _host_path(word: str, minds_dir: Path) -> Path | None:
+    inside = _under_its_own_folder(word, minds_dir)
     if inside is not None:
         return inside
     if word.startswith("/"):
@@ -357,7 +382,7 @@ def program_folders(minds_dir: Path) -> list[tuple[str, Path, set[str]]]:
                         except ValueError:
                             words = command.split()
                         for word in words:
-                            path = _host_path(word, minds_dir, mind.name)
+                            path = _host_path(word, minds_dir)
                             if path is not None and path.stem in stems:
                                 found.setdefault((mind.name, path.parent), set()).add(stems[path.stem])
         role = mind / ".dsh" / "role-hooks"
@@ -371,7 +396,8 @@ def _held_reason(mind: str, folder: Path, name: str, minds_dir: Path) -> str | N
         below = folder.relative_to(Path(minds_dir) / mind).as_posix()
     except ValueError:
         return None
-    return HELD_ON_PURPOSE.get((mind, below, name))
+    mind_id = _mind_id(Path(minds_dir) / mind)
+    return HELD_ON_PURPOSE.get((mind_id, below, name)) if mind_id else None
 
 
 def program_report(minds_dir: Path) -> tuple[list[str], list[str]]:
@@ -479,7 +505,7 @@ def install_memory_entry(mind: str, minds_dir: Path) -> dict:
     if encoded != original:
         hook_install.write_text_whole(config_path, encoded)
     return {"mind": mind, "files_replaced": replaced, "hook_file_changed": encoded != original,
-            "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir, mind)}
+            "missing_paths": missing_hook_paths(json.loads(encoded), minds_dir)}
 
 
 def write_hooks(mind: str, minds_dir: Path,
@@ -533,7 +559,7 @@ def write_hooks(mind: str, minds_dir: Path,
         written = True
     if written:
         hook_install.write_text_whole(config_path, encoded)
-    missing = missing_hook_paths(json.loads(encoded), Path(minds_dir), mind) if home is None else []
+    missing = missing_hook_paths(json.loads(encoded), Path(minds_dir)) if home is None else []
     return {
         "missing_paths": missing,
         "mind": mind,

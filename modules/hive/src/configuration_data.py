@@ -26,10 +26,13 @@ HIVE_MIND_MINDS_DIR = Path("/minds_hive_mind")
 HIVE_MIND_MINDS_CONFIG_DIR = Path("/minds_hive_mind_config")
 EDGE_MINDS_DIR = Path("/minds_edge")
 
-#: The install's own minds folder, read-only, where the tracked programs a new mind is
-#: given are kept (`harness/prompt_hooks.py`). Read-only on purpose: this console
-#: runs code from here, and must not be able to change it.
-TRACKED_PROGRAMS_DIR = Path("/minds_hive_mind")
+#: Where this console's own image holds the tracked programs a new mind is given and the
+#: installer that places them (`minds/harness`, copied in at build from the checkout: see
+#: the Dockerfile and the build context `tracked_harness` in docker-compose.yml). The console
+#: runs code from here, so it is a place no mind can write. It is never the minds folder:
+#: every container mind can write that, and a mind could then run code inside the console,
+#: which holds every mind's key folder.
+TRACKED_PROGRAMS_DIR = Path("/opt/tracked_programs/minds")
 
 #: The stack file whose ``include:`` list is what makes a mind's own compose
 #: fragment reachable. Scaffolding one without this writes a fragment no
@@ -255,10 +258,11 @@ _RELEASE_CONTEXT_RE = re.compile(r"([a-z][a-z0-9+.-]*://[^\s#]+|git@[^\s#:]+:[^\
 
 def _tracked_installer():
     """The hive's own installer of the per-message and after-turn programs
-    (`minds/harness/prompt_hooks.py`, the one the operator runs), read from the minds
-    folder this console mounts read-only: the code is the checkout's, so the programs a
-    new mind is given are the ones the check compares. Raises ``ValueError``, saying
-    where it looked, when it is not there."""
+    (`minds/harness/prompt_hooks.py`, the one the operator runs), from the copy this
+    console's image holds (built from the checkout, so the programs a new mind is given
+    are the ones the check compares once the image is current). Never read from the minds
+    folder, which every container mind can write. Raises ``ValueError``, saying where it
+    looked, when it is not there."""
     import importlib
     import sys
     import types
@@ -266,7 +270,7 @@ def _tracked_installer():
     shell = TRACKED_PROGRAMS_DIR / "harness" / "prompt_hooks.py"
     if not shell.is_file():
         raise ValueError(f"the tracked installer of a mind's memory programs is not at {shell}, "
-                         "so this mind could not be given them")
+                         "so this mind could not be given them; the console's image is built without it")
     if "minds" not in sys.modules or not hasattr(sys.modules["minds"], "__path__"):
         package = types.ModuleType("minds")
         package.__path__ = [str(TRACKED_PROGRAMS_DIR)]

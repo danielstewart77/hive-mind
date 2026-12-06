@@ -22,6 +22,14 @@ def project(tmp_path):
     (folder / 'container' / 'compose.yaml').write_text(yaml.safe_dump(compose))
     (root / 'docker-compose.yml').write_text('include:\n  - minds/original/container/compose.yaml\nservices: {}\nnetworks:\n  hivemind:\n    external: true\n')
     (root / '.env').write_text('HOST_PROJECT_DIR=' + str(root) + '\nPROXY_TOKEN_ORIGINAL=unchanged-key\nUNRELATED=keep\n')
+    # Files a mind reads or runs that name its folder as real ones do: a string that ends at the
+    # name, in a harness folder and in the hooks and skill folders beside them.
+    (folder / '.codex').mkdir()
+    (folder / '.codex' / 'config.toml').write_text('cwd = "/usr/src/app/minds/original"\n')
+    (folder / 'hooks').mkdir()
+    (folder / 'hooks' / 'rotation_fire.sh').write_text('ROOT=/usr/src/app/minds/original\nsource $ROOT/hooks/x\n')
+    (folder / 'reference' / 'skills').mkdir(parents=True)
+    (folder / 'reference' / 'skills' / 'SKILL.md').write_text('run /usr/src/app/minds/original/data/x\n')
     return root
 
 
@@ -43,6 +51,9 @@ def test_physical_rename_preserves_conversation_settings_and_internal_paths(proj
     assert 'original' not in (folder / 'container' / 'compose.yaml').read_text().replace('hive/mind:original', '')
     assert 'MIND_PROXY_KEY=${PROXY_TOKEN_RENAMED}' in service['environment']
     assert 'PROXY_TOKEN_RENAMED=unchanged-key' in (project / '.env').read_text()
+    assert (folder / '.codex' / 'config.toml').read_text() == 'cwd = "/usr/src/app/minds/renamed"\n'
+    assert (folder / 'hooks' / 'rotation_fire.sh').read_text() == 'ROOT=/usr/src/app/minds/renamed\nsource $ROOT/hooks/x\n'
+    assert (folder / 'reference' / 'skills' / 'SKILL.md').read_text() == 'run /usr/src/app/minds/renamed/data/x\n'
     # The suite blocks engine mutations. This CLI call only parses this
     # disposable configuration, and the test container has no Docker socket.
     process = subprocess.Popen(['docker', 'compose', '-f', str(project / 'docker-compose.yml'), 'config', '--format', 'json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -322,52 +333,100 @@ def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_sa
     assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
 
 
-def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_finds_it(project):
-    """Story 892, protected behaviour 2: after the undo the mind under its old name
-    finds each conversation it had, with its history, and nothing is left under the new."""
+def _compact(value):
+    """A record as the harnesses write one: no spaces."""
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+
+
+def _dsh_log(old_cwd, line_text):
+    import zstandard
+    body = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
+                        'delegationDepth': 0}) + '\n'
+            + _compact({'type': 'tool/result', 'data': {'message': {'text': line_text}}}) + '\n').encode()
+    return body, zstandard.ZstdCompressor(write_checksum=True).compress(body)
+
+
+def _plain(raw):
     import io
     import zstandard
+    return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+
+
+def test_a_rename_that_fails_puts_every_conversation_back_where_the_old_name_finds_it(project):
+    """Story 892, protected behaviour 2: after the undo the mind under its old name finds each
+    conversation it had, with its history; and the carry the undo reverses was done (the first
+    line named the new folder and the conversation sat where the new name finds it), so an undo
+    that has nothing to put back cannot pass."""
     from tools import mind_rename
     old_cwd = '/usr/src/app/minds/original/data'
     session = project / 'minds' / 'original' / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
     session.mkdir(parents=True)
-    body = (json.dumps({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1, 'cwd': old_cwd,
-                        'delegationDepth': 0}) + '\n{"type":"turn/start","seq":0}\n').encode()
-    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(write_checksum=True).compress(body))
+    body, packed = _dsh_log(old_cwd, 'it printed /usr/src/app/minds/original/data/x')
+    (session / 'session.jsonl.zstd').write_bytes(packed)
     operation = mind_rename.reserve(project, 'op-c', 'uuid-kept', 'original', 'renamed', 'hive-site')
     mind_rename.rename_files(project, operation)
     moved = project / 'minds' / 'renamed' / '.dsh' / 'sessions' / '--usr-src-app-minds-renamed-data--' / 'abc'
-    assert moved.is_dir()
+    carried = _plain((moved / 'session.jsonl.zstd').read_bytes())
+    assert json.loads(carried.split(b'\n')[0])['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert b'it printed /usr/src/app/minds/original/data/x' in carried      # history is not altered
+    assert oct(moved.parent.stat().st_mode & 0o777) == '0o700'
     mind_rename.rollback_files(project, operation)
-    assert session.is_dir()
-    raw = (session / 'session.jsonl.zstd').read_bytes()
-    text = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
-    assert json.loads(text.split(b'\n')[0])['cwd'] == old_cwd
-    assert text.endswith(b'{"type":"turn/start","seq":0}\n')
+    assert _plain((session / 'session.jsonl.zstd').read_bytes()) == body
     assert not (project / 'minds' / 'renamed').exists()
 
 
 def test_a_rename_that_fails_puts_back_the_claude_and_codex_conversations_it_carried(project):
-    """Story 892, protected behaviour 2: after the undo the old name finds each Claude and
-    codex conversation exactly as it was, and nothing is left under the new name."""
+    """Story 892, protected behaviour 2: after the undo the old name finds each Claude and codex
+    conversation exactly as it was. The carry is shown to have happened first: every place field
+    named the new folder and none of the words did."""
     from tools import mind_rename
     mind = project / 'minds' / 'original'
     cwd = '/usr/src/app/minds/original/data'
     claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
     claude.mkdir(parents=True)
-    record = json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n{"type":"assistant"}\n'
+    record = (_compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1', 'message': {'content': 'see ' + cwd}}) + '\n'
+              + _compact({'type': 'attachment', 'cwd': cwd, 'attachment': {'files': [{'path': cwd + '/a.txt'}]}}) + '\n'
+              + '{"type":"assistant"}\n')
     (claude / 's1.jsonl').write_text(record)
+    (mind / '.claude' / 'history.jsonl').write_text(_compact({'display': 'say ' + cwd, 'project': cwd}) + '\n')
     codex = mind / '.codex' / 'sessions' / '2026' / '12' / '01'
     codex.mkdir(parents=True)
-    header = json.dumps({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}})
-    (codex / 'rollout-c1.jsonl').write_text(header + '\n{"type":"event"}\n')
+    header = _compact({'type': 'session_meta', 'payload': {'id': 'c1', 'cwd': cwd}})
+    turn = _compact({'type': 'turn_context', 'payload': {'cwd': cwd, 'summary': 'ran in ' + cwd}})
+    (codex / 'rollout-c1.jsonl').write_text(header + '\n' + turn + '\n{"type":"event"}\n')
     operation = mind_rename.reserve(project, 'op-d', 'uuid-kept', 'original', 'renamed', 'hive-site')
     mind_rename.rename_files(project, operation)
-    new_claude = project / 'minds' / 'renamed' / '.claude' / 'projects' / '-usr-src-app-minds-renamed-data' / 's1.jsonl'
-    assert json.loads(new_claude.read_text().split('\n')[0])['sessionId'] == 's1'
-    new_codex = project / 'minds' / 'renamed' / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl'
-    assert json.loads(new_codex.read_text().split('\n')[0])['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    new = project / 'minds' / 'renamed'
+    new_claude = [json.loads(l) for l in (new / '.claude' / 'projects' / '-usr-src-app-minds-renamed-data' / 's1.jsonl').read_text().splitlines()]
+    assert new_claude[0]['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert new_claude[1]['attachment']['files'][0]['path'] == '/usr/src/app/minds/renamed/data/a.txt'
+    assert new_claude[0]['message']['content'] == 'see ' + cwd                  # words are history
+    assert json.loads((new / '.claude' / 'history.jsonl').read_text())['project'] == '/usr/src/app/minds/renamed/data'
+    lines = [json.loads(l) for l in (new / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-c1.jsonl').read_text().splitlines()]
+    assert lines[0]['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert lines[1]['payload']['cwd'] == '/usr/src/app/minds/renamed/data'
+    assert lines[1]['payload']['summary'] == 'ran in ' + cwd
     mind_rename.rollback_files(project, operation)
     assert (claude / 's1.jsonl').read_text() == record
-    assert (codex / 'rollout-c1.jsonl').read_text() == header + '\n{"type":"event"}\n'
+    assert (codex / 'rollout-c1.jsonl').read_text() == header + '\n' + turn + '\n{"type":"event"}\n'
     assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_a_conversation_that_cannot_be_carried_refuses_the_rename_before_the_mind_is_stopped(project, monkeypatch):
+    """Story 892, protected behaviour 2: a rename that cannot be carried out leaves the mind running
+    under its old name. Here nothing is stopped, nothing is moved, and the record says why."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    claude = mind / '.claude' / 'projects' / '-usr-src-app-minds-original-data'
+    claude.mkdir(parents=True)
+    (claude / 's1.jsonl').write_text('{"type":"user","cwd":"/usr/src/app/minds/original/data"}\nnot json /usr/src/app/minds/original\n')
+    state = _engine(project, monkeypatch)
+    operation = _authorized(project)
+
+    with pytest.raises(ValueError, match='s1.jsonl, line 2'):
+        mind_rename.transition(project, operation)
+
+    assert not any(call[1] in ('stop', 'start') for call in state['calls'])
+    assert state['original_running'] is True
+    assert mind.is_dir() and not (project / 'minds' / 'renamed').exists()
+    assert 'line 2' in mind_rename.load(project, 'op-b')['failure']

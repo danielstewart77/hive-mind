@@ -421,7 +421,29 @@ def path_drift(minds_dir: Path) -> list[str]:
                 out.append(f"{mind.name}/{kind}: its settings could not be read ({type(exc).__name__})")
                 continue
             out += [f"{mind.name}/{kind}: a hook entry runs a file that is not there: {line}"
-                    for line in missing_hook_paths({"hooks": hooks}, Path(minds_dir), mind.name)]
+                    for line in missing_hook_paths({"hooks": hooks}, Path(minds_dir))]
+    return out
+
+
+def foreign_folder_notes(minds_dir: Path) -> list[str]:
+    """Every Claude or codex mind whose settings file runs a file from the folder of a mind that
+    is not itself, as ``<mind>/<kind>: ...``: a fault, said plainly, as it is for a dsh mind's
+    hook file. After a rename the settings name the mind's own folder under its new name only."""
+    from minds.harness.dsh_hooks import named_foreign_minds
+    out: list[str] = []
+    for mind in sorted(p for p in Path(minds_dir).iterdir() if p.is_dir()):
+        for kind, settings in SETTINGS.items():
+            path = mind / settings
+            if not path.is_file():
+                continue
+            try:
+                named = named_foreign_minds(path.read_text(), mind.name)
+            except OSError as exc:
+                out.append(f"{mind.name}/{kind}: its settings could not be read ({type(exc).__name__})")
+                continue
+            if named:
+                out.append(f"{mind.name}/{kind}: its settings run programs from the folder of "
+                           f"{', '.join(named)}, which is not this mind's own folder {mind.name}")
     return out
 
 
@@ -692,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.install:
         for line in timeout_drift(args.minds_dir):
             print(f"WARNING: {line}")
-    broken = path_drift(args.minds_dir)
+    broken = path_drift(args.minds_dir) + foreign_folder_notes(args.minds_dir)
     for line in broken:
         print(f"ERROR: {line}")
     warning = _session_start_warning(args.minds_dir)

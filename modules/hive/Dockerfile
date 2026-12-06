@@ -29,6 +29,15 @@ RUN pip install --no-cache-dir --no-deps -e ./hive_site
 
 COPY src/ ./src/
 
+# The tracked programs a new Claude or codex mind is given, and the installer that places
+# them: minds/harness of this checkout, from a build context of its own (docker-compose.yml).
+# The console runs this code, and holds every mind's key folder, so it runs a copy its image
+# holds, which no mind can write, and never the minds folder, which every container mind can.
+COPY --from=tracked_harness . /opt/tracked_programs/minds/harness
+RUN touch /opt/tracked_programs/minds/__init__.py \
+    && find /opt/tracked_programs -name __pycache__ -prune -exec rm -rf {} + \
+    && chmod -R go-w /opt/tracked_programs
+
 ENV HIVE_HOST=0.0.0.0
 
 CMD ["python", "src/main.py"]
