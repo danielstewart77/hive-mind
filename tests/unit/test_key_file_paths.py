@@ -251,21 +251,6 @@ def test_a_key_file_the_save_cannot_use_is_told_to_the_mind_on_its_next_message(
     assert not leaked
 
 
-# Behaviour 5: a soul that could not be read is never written over, for a key file mind.
-def test_a_soul_that_could_not_be_read_is_not_written_over_for_a_key_file_mind(tmp_path):
-    soul = {**NO_SAVE, "self": {"present": True, "reason": "x"}}
-    routes = {**WORKING, "/graph/query": (500, {"detail": "down"}),
-              "/ollama/structured": (200, {**soul, "update": True, "reason": "x",
-                                           "additions": ["I am new"]}),
-              "/graph/properties/merge": (200, {"ok": True})}
-    with _Store(routes) as store:
-        _save(tmp_path, store, MIND_KEY_FILE=_key_file(tmp_path, FILE_KEY))
-        time.sleep(1.0)
-
-    assert "/graph/properties/merge" not in store.seen
-    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in _notes(tmp_path))
-
-
 # Behaviour 3: a turn log the saver cannot read is a failed save told to the mind, not
 # "no content" and not nothing worth saving.
 def test_a_turn_log_the_saver_cannot_read_is_a_note_and_not_no_content(tmp_path):

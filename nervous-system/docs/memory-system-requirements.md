@@ -133,7 +133,7 @@ Verifiable requirements for the memory system. Source of truth:
 
 **REQ-050** | Capture output destinations are limited to: vector store (`save-vector`), knowledge graph (`save-graph`), reminder (`notify`), or discard. No other destinations. | Code inspection of the hook's routing branch.
 
-**REQ-051** | Soul updates are written by the Stop hook's parallel self-reflect branch directly to the KG mind node's `soul_values` field, with `source: self`. They are not a route out of the classifier. | Code inspection.
+**REQ-051** | Superseded 2026-12-07 (Daniel): the Stop hook never writes a soul. A soul is changed only by the mind itself, through its own review, by the store's soul route. Soul updates are still not a route out of the classifier. | Code inspection.
 
 ---
 
