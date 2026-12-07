@@ -2008,6 +2008,9 @@ async def start_remote_control(session_id: str, request: Request):
 async def stop_remote_control(session_id: str, request: Request):
     """Stop the Remote Control subprocess for a session."""
     await _refuse_foreign_session(request, session_id)
+    row = await session_mgr.get_session(session_id)
+    if row:
+        sessions._refuse_pending_creation(row)
     await session_mgr.kill_rc_process(session_id)
     return {"ok": True, "session_id": session_id}
 

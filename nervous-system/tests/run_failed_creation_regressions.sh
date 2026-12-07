@@ -38,5 +38,6 @@ sudo -n docker run --rm --name "$runner" --network "$network" \
         /tmp/test-venv/bin/pip install -q pytest pytest-asyncio aiohttp fastapi httpx requests asyncpg pyyaml python-dotenv
         /tmp/test-venv/bin/python -m pytest -q -p no:cacheprovider \
             tests/test_failed_session_creation.py tests/test_failed_session_creation_pg.py \
-            tests/test_failed_session_creation_asgi.py tests/test_creation_publication_arbitration.py
+            tests/test_failed_session_creation_asgi.py tests/test_creation_publication_arbitration.py \
+            tests/test_pending_creation_destructive_guards.py
     '

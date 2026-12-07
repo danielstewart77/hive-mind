@@ -4735,10 +4735,13 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
         level = str(level or "").strip().lower()
 
         lock = self._claim_turn_lock(session_id)
         async with lock:
+            session = await self._get_row(session_id) or session
+            _refuse_pending_creation(session)
             offered = await self._current_model_row(session)
             levels = effort_levels_of(offered)
             # "default" hands the conversation back to the harness's own
@@ -4785,6 +4788,7 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise LookupError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
 
         proc_info = self._procs.get(session_id)
         if not proc_info:
@@ -5657,13 +5661,14 @@ class SessionManager:
             ValueError: If the session has no ``conversation_id``.
             RuntimeError: If the URL cannot be parsed within *timeout*.
         """
-        # If there is already an RC process running for this session, kill it first
-        if session_id in self._rc_procs:
-            await self.kill_rc_process(session_id)
-
         row = await self._get_row(session_id)
         if not row:
             raise LookupError(f"Session not found: {session_id}")
+        _refuse_pending_creation(row)
+
+        # Only an acknowledged conversation may replace an existing RC process.
+        if session_id in self._rc_procs:
+            await self.kill_rc_process(session_id)
 
         conversation_id = row.get("conversation_id")
         if not conversation_id:

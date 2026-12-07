@@ -18,7 +18,9 @@ All three creation states are returned by the ordinary owner-filtered
 active-session/turn processing. Starting/unknown cannot activate, attach, send,
 switch model/harness, suspend, resume or delete. Accepted-unbound must be
 explicitly activated after another read-only confirmation; attach/send remain
-blocked until then. None of these operations silently re-POSTs a pending UUID.
+blocked until then. All three states reject interrupt, effort teardown/respawn,
+and Remote Control start/stop before any remote call, RC teardown or CLI launch.
+None of these operations silently re-POSTs a pending UUID.
 A canceled state write can leave `starting` rather than `creation_unknown`; both
 have the same discoverable, non-running recovery semantics.
 
@@ -34,6 +36,9 @@ adapter session IDs and `status: running`, not a guessed health heuristic.
   changes. The owner can then explicitly use the existing activation route.
   Activation read-confirms the identity again (including after a further
   gateway restart) and binds the already accepted process without a spawn.
+  The no-kill/no-release recovery guarantee is for reconciliation and
+  same-surface activation; ordinary cross-surface adoption retains its
+  separately defined outgoing-terminal release semantics.
 - If the query fails, is refused, is malformed, or does not list the UUID, the
   state remains unknown/starting. Absence does not establish no-start while a
   delayed POST may still arrive. The action never deletes, kills or retries the
