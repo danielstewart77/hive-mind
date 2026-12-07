@@ -146,3 +146,69 @@ def test_real_spawn_maps_explicit_refusal(monkeypatch, status, expected):
     with pytest.raises(expected):
         asyncio.run(mgr._spawn("new", "model", resume_sid="conversation", mind_id="test"))
     assert "new" not in mgr._procs
+
+
+@pytest.fixture
+def create_endpoint():
+    # Execute the actual endpoint body, without importing server startup and
+    # its unrelated live-service dependencies. This tests API mapping rather
+    # than duplicating the handler's exception logic in a test helper.
+    import ast
+    from pathlib import Path
+    from starlette.responses import JSONResponse
+
+    source = Path(sessions.__file__).with_name("server.py").read_text()
+    endpoint = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "create_session")
+    endpoint.decorator_list = []
+    for argument in endpoint.args.args:
+        argument.annotation = None
+    namespace = {
+        "sessions": sessions, "JSONResponse": JSONResponse,
+        "_caller": lambda request: "test",
+        "user_access": SimpleNamespace(owns_mind=AsyncMock(return_value=True)),
+        "_caller_reaches_mind": AsyncMock(return_value=True),
+        "surface_claims": SimpleNamespace(sender_reaches=AsyncMock(return_value=True)),
+    }
+    exec(compile(ast.Module(body=[endpoint], type_ignores=[]), "server.py", "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("failure", [sessions.MindSpawnNotStarted("DNS connection failed"),
+                                      sessions.MindSpawnNotStarted("HTTP 409 refusal"),
+                                      sessions.MindCallFailed("spawn outcome unknown")])
+def test_create_api_maps_typed_failure_to_meaningful_503(create_endpoint, failure):
+    import json
+    create_endpoint["session_mgr"] = SimpleNamespace(create_session=AsyncMock(side_effect=failure))
+    body = SimpleNamespace(surface="telegram", surface_id="123", client_ref="123",
+                           model="model", surface_prompt=None, allowed_directories=None,
+                           mind_id="test", name=None, color=None)
+    response = asyncio.run(create_endpoint["create_session"](body, object()))
+    assert response.status_code == 503
+    assert json.loads(response.body) == {
+        "mind_id": "test", "error": "mind_call_failed", "detail": str(failure)}
+
+
+def test_dns_failure_reaches_api_as_503_and_leaves_no_ghost(creation, create_endpoint):
+    creation.mgr._spawn.side_effect = aiohttp.ClientConnectorError(
+        SimpleNamespace(host="invalid", port=1, ssl=False), OSError("DNS"))
+    create_endpoint["session_mgr"] = creation.mgr
+    body = SimpleNamespace(surface="telegram", surface_id="123", client_ref="123",
+                           model="model", surface_prompt=None, allowed_directories=None,
+                           mind_id="test", name=None, color=None)
+    response = asyncio.run(create_endpoint["create_session"](body, object()))
+    assert response.status_code == 503
+    assert b"could not be reached" in response.body
+    assert set(creation.rows) == {"previous"}
+    assert creation.bindings[("telegram", "123")] == "previous"
+
+
+@pytest.mark.parametrize("failure", [ValueError("validation"), RuntimeError("programming bug"),
+                                      asyncio.CancelledError()])
+def test_create_api_does_not_mask_other_errors(create_endpoint, failure):
+    create_endpoint["session_mgr"] = SimpleNamespace(create_session=AsyncMock(side_effect=failure))
+    body = SimpleNamespace(surface="telegram", surface_id="123", client_ref="123",
+                           model="model", surface_prompt=None, allowed_directories=None,
+                           mind_id="test", name=None, color=None)
+    with pytest.raises(type(failure)):
+        asyncio.run(create_endpoint["create_session"](body, object()))

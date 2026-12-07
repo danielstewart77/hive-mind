@@ -908,6 +908,13 @@ async def create_session(body: CreateSessionRequest, request: Request):
             color=body.color,
         )
         return session
+    except sessions.MindCallFailed as exc:
+        # Typed transport/refusal failures only. Validation, programming errors
+        # and cancellation must keep their own meaning rather than become 503.
+        return JSONResponse(
+            {"mind_id": body.mind_id, "error": "mind_call_failed", "detail": str(exc)},
+            status_code=503,
+        )
     except ConnectionError:
         return JSONResponse(
             {"mind_id": body.mind_id, "error": "mind_unreachable"},
