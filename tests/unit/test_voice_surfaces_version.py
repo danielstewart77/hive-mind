@@ -122,30 +122,32 @@ def test_a_voice_server_with_no_expected_version_says_it_only_reported_it(
                and r.levelno == logging.WARNING for r in caplog.records)
 
 
-def test_a_gateway_that_refuses_the_voice_servers_key_is_named_on_health_not_swallowed() -> None:
-    import asyncio
+def test_a_refused_listing_is_logged_at_error_naming_the_callers_key_and_again_after_another_callers_good_read(
+        caplog) -> None:
+    import logging
     import urllib.error
 
     vs = _import_voice_server()
+    now = [0.0]
 
-    def refused(url, token, timeout):
-        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+    def listing(url, token, timeout):
+        if token == "refused-key":
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+        return [{"name": "cypher", "voice": "bm_george"}]
 
-    vs._MIND_VOICES = vs.MindVoiceResolver("http://comms", "k", fetch=refused)
-    vs._MIND_VOICES.resolve("cypher", env_map={}, default="af_heart")
+    caller = ["refused-key"]
+    resolver = vs.MindVoiceResolver("http://comms", lambda: caller[0], fetch=listing,
+                                    clock=lambda: now[0], ttl_seconds=30.0)
+    caplog.set_level(logging.INFO)
 
-    health = asyncio.run(vs.health())
+    resolver.resolve("cypher", env_map={}, default="af_heart")
+    caller[0] = "good-key"
+    assert resolver.resolve("cypher", env_map={}, default="af_heart") == "bm_george"
+    now[0] = 31.0
+    caller[0] = "refused-key"
+    resolver.resolve("cypher", env_map={}, default="af_heart")
 
-    assert "refused this voice server's key" in health["gateway_problem"]
-    assert "401" in health["gateway_problem"]
-
-
-def test_health_names_no_gateway_problem_while_the_listing_reads() -> None:
-    import asyncio
-
-    vs = _import_voice_server()
-    vs._MIND_VOICES = vs.MindVoiceResolver(
-        "http://comms", "k", fetch=lambda url, token, timeout: [{"name": "cypher", "voice": "bm_george"}])
-    vs._MIND_VOICES.resolve("cypher", env_map={}, default="af_heart")
-
-    assert asyncio.run(vs.health())["gateway_problem"] == ""
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2
+    assert all("401" in m and "caller" in m for m in errors)
+    assert not any("voice server's key" in m for m in errors)

@@ -46,7 +46,7 @@ DEFAULT_ENGINE = CHATTERBOX
 DEFAULT_TTL_SECONDS = 30.0
 
 
-def _fetch_minds(url: str, token: str, timeout: float) -> list[dict]:
+def fetch_minds(url: str, token: str, timeout: float) -> list[dict]:
     """The broker's mind listing. The service token is enough; no admin."""
     request = urllib.request.Request(
         url.rstrip("/") + "/broker/minds",
@@ -98,7 +98,7 @@ class VoiceServerResolver:
         fallback_url: str = "",
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         timeout: float = 3.0,
-        fetch=_fetch_minds,
+        fetch=fetch_minds,
         clock=time.monotonic,
     ) -> None:
         self._url = comms_url or ""

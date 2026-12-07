@@ -218,11 +218,12 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
   The two voice servers (`hive-mind-voice`, `hive-mind-voice-kokoro`) install the
   same package from the same build context and run the same check at start:
   `HIVE_SURFACES_EXPECTED_VERSION` names the version, and a server on any other
-  refuses to start, logs `voice server starting on hive-surfaces <version>`, and
-  can be asked with `docker exec <voice container> /opt/venv/bin/python3 -m surfaces.version --expect <version>`.
+  refuses to start. A server on the right version logs
+  `voice server starting on hive-surfaces <version>` and can be asked with `docker exec <voice container> /opt/venv/bin/python3 -m surfaces.version --expect <version>`.
   A voice server holds no key of its own and sends no message to a mind, so an
   interrupted or refused turn never reaches it; what it can be refused is the
-  gateway's mind listing, which `/health` reports as `gateway_problem`.
+  gateway's mind listing, which it logs at ERROR as `mind voice listing unreadable`
+  (once per refused key per thirty seconds); read the voice server's log for it.
 - `git -C <checkout> rev-parse HEAD` equals the tag's commit; each of the two
   modules is detached at the commit `git ls-tree HEAD modules` shows.
 - Run the release record again and compare `identity.hive_mind_commit`.

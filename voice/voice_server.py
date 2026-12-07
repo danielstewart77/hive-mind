@@ -788,9 +788,6 @@ async def health():
         "tts_engine": _TTS_ENGINE,
         "device": _DEVICE,
         "whisper_model": _WHISPER_MODEL,
-        # Empty while the gateway's listing is readable. Never silent: a voice
-        # server that cannot read it speaks every mind in the default voice.
-        "gateway_problem": _MIND_VOICES.problem,
     }
 
 

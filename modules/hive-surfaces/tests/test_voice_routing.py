@@ -161,12 +161,12 @@ class TestTheListing:
         resolver = voice_routing.VoiceServerResolver(
             "http://comms:8426", "t", {voice_routing.KOKORO: KOKORO_URL}
         )
-        assert resolver._fetch is voice_routing._fetch_minds
+        assert resolver._fetch is voice_routing.fetch_minds
 
 
 
 class TestFetchingTheListing:
-    """`_fetch_minds` itself, not a stand-in for it."""
+    """`fetch_minds` itself, not a stand-in for it."""
 
     def _urlopen(self, monkeypatch, body):
         import json as _json
@@ -199,7 +199,7 @@ class TestFetchingTheListing:
             monkeypatch, [{"name": "ada", "voice_engine": "kokoro"}]
         )
 
-        rows = voice_routing._fetch_minds("http://comms:8426/", "svc-token", 3.0)
+        rows = voice_routing.fetch_minds("http://comms:8426/", "svc-token", 3.0)
 
         assert seen["url"] == "http://comms:8426/broker/minds"
         assert seen["headers"]["Authorization"] == "Bearer svc-token"
@@ -210,21 +210,21 @@ class TestFetchingTheListing:
         """The gateway answers a bare list today and may wrap it tomorrow."""
         self._urlopen(monkeypatch, {"minds": [{"name": "ada"}]})
 
-        assert voice_routing._fetch_minds("http://comms:8426", "t", 3.0) == [
+        assert voice_routing.fetch_minds("http://comms:8426", "t", 3.0) == [
             {"name": "ada"}
         ]
 
     def test_it_drops_entries_that_are_not_rows(self, monkeypatch):
         self._urlopen(monkeypatch, ["not-a-row", {"name": "ada"}])
 
-        assert voice_routing._fetch_minds("http://comms:8426", "t", 3.0) == [
+        assert voice_routing.fetch_minds("http://comms:8426", "t", 3.0) == [
             {"name": "ada"}
         ]
 
     def test_it_sends_no_authorization_when_there_is_no_token(self, monkeypatch):
         seen = self._urlopen(monkeypatch, [])
 
-        voice_routing._fetch_minds("http://comms:8426", "", 3.0)
+        voice_routing.fetch_minds("http://comms:8426", "", 3.0)
 
         assert "Authorization" not in seen["headers"]
 

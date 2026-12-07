@@ -32,7 +32,10 @@ RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.voice.kokoro.txt
 # `additional_contexts: hive_surfaces: ./modules/hive-surfaces` in compose, or
 # `--build-context hive_surfaces=modules/hive-surfaces` on the command line.
 COPY --from=hive_surfaces . /tmp/hive-surfaces
-RUN /opt/venv/bin/pip install --no-cache-dir /tmp/hive-surfaces \
+# Without its dependencies: the Telegram and Discord libraries are the bots'
+# and are not wanted here. The package imports aiohttp, so that alone is added.
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps /tmp/hive-surfaces \
+    && /opt/venv/bin/pip install --no-cache-dir aiohttp \
     && rm -rf /tmp/hive-surfaces
 
 # Kokoro's English G2P (misaki) loads spaCy's en_core_web_sm and, if missing,
@@ -48,7 +51,8 @@ from faster_whisper import WhisperModel; \
 import torchaudio; \
 import spacy; spacy.load('en_core_web_sm'); \
 import multipart; \
-import hive_surfaces.gateway_client; \
+import hive_surfaces.voice_routing; \
+import surfaces.version; \
 print('Kokoro voice deps OK')"
 
 # CUDA-12 invariant -- ctranslate2 (faster-whisper's GPU backend) dlopens
