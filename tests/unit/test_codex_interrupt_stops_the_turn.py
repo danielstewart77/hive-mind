@@ -81,7 +81,7 @@ THREAD_SCRIPT = SCRIPT.replace(
     1,
 )
 
-RECORDER = """import json, pathlib, sys
+RECORDER = """import pathlib, sys
 log = pathlib.Path(sys.argv[1])
 with log.open("a") as out:
     out.write(sys.stdin.read() + "\\n")
