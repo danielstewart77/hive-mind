@@ -272,6 +272,15 @@ def _resolve_kokoro_voice(voice_id: str) -> str:
 async def startup():
     global _whisper, _chatterbox_model, _kokoro_loaded
 
+    # Before any model loads: a container that was not rebuilt stops loudly
+    # rather than serving on old code, as the bots do. The release names the
+    # version in HIVE_SURFACES_EXPECTED_VERSION.
+    from surfaces import version as surfaces_version
+    installed = surfaces_version.require_expected_at_start()
+    log.info("voice server starting on hive-surfaces %s", installed)
+    if not os.environ.get(surfaces_version.EXPECT_ENV):
+        log.warning("%s is not set: the surfaces version was reported, not checked",
+                    surfaces_version.EXPECT_ENV)
     log.info("Voice server starting on device: %s | TTS engine: %s", _DEVICE, _TTS_ENGINE)
 
     from faster_whisper import WhisperModel

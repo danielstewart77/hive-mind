@@ -154,6 +154,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.voice
+      additional_contexts:
+        # The surfaces are this repository's own modules/hive-surfaces.
+        hive_surfaces: ./modules/hive-surfaces
     container_name: hive-mind-voice
     init: true
     working_dir: /usr/src/app
@@ -185,11 +188,14 @@ services:
     environment:
       - WHISPER_MODEL=medium
       # Which reference clip a mind is spoken from lives on that mind's broker
-      # row, so this server has to be able to read the listing. Without these
+      # row, so this server has to be able to read the listing. Without this
       # it resolves nobody, every mind falls back to `voice_ref.wav`, and the
       # console's clip picker reports a save that changes nothing audible.
       - COMMS_URL=http://hive-comms:8424
-      - COMMS_BEARER_TOKEN=${COMMS_BEARER_TOKEN}
+      # The surfaces version the release names; the server refuses to start on
+      # any other, as the bots do. Set it to the version in
+      # modules/hive-surfaces/pyproject.toml.
+      - HIVE_SURFACES_EXPECTED_VERSION=${HIVE_SURFACES_EXPECTED_VERSION:-}
     deploy:
       resources:
         reservations:
@@ -207,6 +213,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.voice.kokoro
+      additional_contexts:
+        # The surfaces are this repository's own modules/hive-surfaces.
+        hive_surfaces: ./modules/hive-surfaces
     container_name: hive-mind-voice-kokoro
     init: true
     working_dir: /usr/src/app
@@ -244,10 +253,13 @@ services:
       # this server never consults — a Save that reports success and changes
       # nothing audible.
       - COMMS_URL=http://hive-comms:8424
-      - COMMS_BEARER_TOKEN=${COMMS_BEARER_TOKEN}
       # Legacy per-mind overrides, JSON: {"ada":"af_bella"}. The Mind's own
       # record wins over this; it remains only for a Mind that has chosen none.
       - KOKORO_VOICE_MAP=${KOKORO_VOICE_MAP:-}
+      # The surfaces version the release names; the server refuses to start on
+      # any other, as the bots do. Set it to the version in
+      # modules/hive-surfaces/pyproject.toml.
+      - HIVE_SURFACES_EXPECTED_VERSION=${HIVE_SURFACES_EXPECTED_VERSION:-}
     deploy:
       resources:
         reservations:
