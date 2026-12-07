@@ -150,7 +150,7 @@ class MindVoiceResolver:
             # Logged at ERROR on every failed read, once per asking key per TTL.
             # There is no shared field to show it on: one caller's good read
             # would clear another caller's refusal.
-            log.error("mind voice listing unreadable: %s", _describe_listing_failure(exc, bool(self._token_now)))
+            log.error("mind voice listing unreadable: %s", _describe_listing_failure(exc, bool(token)))
             # Keep whatever was last known and try again after the TTL rather
             # than hammering a gateway that is down once per spoken sentence.
             old = held[1:] if held else ({}, {})
