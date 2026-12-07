@@ -89,9 +89,13 @@ def name_index(rows: list[dict]) -> dict[str, str]:
     return index
 
 
-def _describe_listing_failure(exc: Exception) -> str:
+def _describe_listing_failure(exc: Exception, key_sent: bool = True) -> str:
     """Why the listing could not be read, as a person would say it."""
     code = getattr(exc, "code", None)
+    if code in (401, 403) and not key_sent:
+        return (f"the gateway refused a request that carried no key (HTTP {code}), "
+                "so that caller's minds are spoken in the default voice until "
+                "the request carries a key the gateway accepts")
     if code in (401, 403):
         return (f"the gateway refused the key of the caller whose request asked for the "
                 f"listing (HTTP {code}), so that caller's minds are spoken in the "
@@ -146,7 +150,7 @@ class MindVoiceResolver:
             # Logged at ERROR on every failed read, once per asking key per TTL.
             # There is no shared field to show it on: one caller's good read
             # would clear another caller's refusal.
-            log.error("mind voice listing unreadable: %s", _describe_listing_failure(exc))
+            log.error("mind voice listing unreadable: %s", _describe_listing_failure(exc, bool(self._token_now)))
             # Keep whatever was last known and try again after the TTL rather
             # than hammering a gateway that is down once per spoken sentence.
             old = held[1:] if held else ({}, {})

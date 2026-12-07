@@ -34,6 +34,10 @@ RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.voice.kokoro.txt
 COPY --from=hive_surfaces . /tmp/hive-surfaces
 # Without its dependencies: the Telegram and Discord libraries are the bots'
 # and are not wanted here. The package imports aiohttp, so that alone is added.
+# EXPECTED: `pip check` in this image reports hive-surfaces' python-telegram-bot
+# and discord.py as not installed; that is this choice, not a broken image. The
+# build check imports only hive_surfaces: the surfaces folder is repository code
+# that arrives by bind mount at run time, and the start-up check imports it there.
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps /tmp/hive-surfaces \
     && /opt/venv/bin/pip install --no-cache-dir aiohttp \
     && rm -rf /tmp/hive-surfaces
@@ -52,7 +56,6 @@ import torchaudio; \
 import spacy; spacy.load('en_core_web_sm'); \
 import multipart; \
 import hive_surfaces.voice_routing; \
-import surfaces.version; \
 print('Kokoro voice deps OK')"
 
 # CUDA-12 invariant -- ctranslate2 (faster-whisper's GPU backend) dlopens

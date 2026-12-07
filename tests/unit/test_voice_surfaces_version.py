@@ -151,3 +151,24 @@ def test_a_refused_listing_is_logged_at_error_naming_the_callers_key_and_again_a
     assert len(errors) == 2
     assert all("401" in m and "caller" in m for m in errors)
     assert not any("voice server's key" in m for m in errors)
+
+
+def test_a_refused_request_that_carried_no_key_is_logged_as_carrying_none(caplog) -> None:
+    import logging
+    import urllib.error
+
+    vs = _import_voice_server()
+
+    def listing(url, token, timeout):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+    resolver = vs.MindVoiceResolver("http://comms", lambda: "", fetch=listing,
+                                    clock=lambda: 0.0, ttl_seconds=30.0)
+    caplog.set_level(logging.INFO)
+
+    resolver.resolve("cypher", env_map={}, default="af_heart")
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "no key" in errors[0] and "401" in errors[0]
+    assert "refused the key" not in errors[0]
