@@ -236,6 +236,61 @@ def test_a_memory_the_model_wrote_longer_than_one_command_argument_is_stored_who
     assert not _notes(tmp_path)
 
 
+HANDOVER = ("The conversation so far, carried over from the claude harness.\n\n[summary]\n"
+            + "an earlier turn, judged when it happened\n\n---\nnot the join\n\n" * 3000)
+FIRST_MESSAGE = (HANDOVER + "\n\n---\n\n[Monday, December 7, 2026 at 10:45 AM CST]\n"
+                 "what the person said after the rotation")
+
+
+def test_the_first_turn_after_a_rotation_is_judged_without_the_handover(tmp_path):
+    """Daniel, 2026-12-07: "Yes, leave the handover out". Every turn in a
+    handover was judged when it happened, and the judging model answered
+    nothing at all to a turn that carried one."""
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": 7})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_long_transcript(tmp_path, FIRST_MESSAGE))
+        end = time.time() + 20
+        while time.time() < end and "/memory/store" not in server.seen:
+            time.sleep(0.1)
+
+    prompt = json.loads(server.bodies["/ollama/structured"][0])["prompt"]
+    judged = prompt[prompt.rindex("## User\n"):]
+    assert judged.startswith(
+        "## User\nwhat the person said after the rotation\n\n## Assistant\nan answer")
+
+
+def test_a_message_with_no_handover_is_judged_whole_dated_line_and_all(tmp_path):
+    """Only the join a handover leaves is cut. A message the gateway dated,
+    with recalled memory ahead of it, is judged as it always was."""
+    words = "<recent-memory>\n- a thing\n</recent-memory>\n\n[Monday, December 7, 2026 at 10:45 AM CST]\nhello"
+    routes = {**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_long_transcript(tmp_path, words))
+        end = time.time() + 20
+        while time.time() < end and "/ollama/structured" not in server.seen:
+            time.sleep(0.1)
+
+    prompt = json.loads(server.bodies["/ollama/structured"][0])["prompt"]
+    assert "## User\n" + words + "\n\n## Assistant" in prompt
+
+
+def test_the_dsh_program_leaves_the_handover_out_of_what_the_person_said():
+    spec = importlib.util.spec_from_file_location("_ar_handover", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(DSH_DIR))
+    entries = [{"type": "user", "message": {"content": FIRST_MESSAGE}},
+               {"type": "assistant", "message": {"content": [{"type": "text", "text": "an answer"}]}}]
+
+    assert mod.last_exchange(entries) == ("what the person said after the rotation", "an answer")
+
+
 def _curl_that_cannot_start_the_judging_call(tmp_path: Path) -> Path:
     """Every other call goes to the real curl. The judging call ends the way a
     program the system refuses to start ends, which is where the process stops

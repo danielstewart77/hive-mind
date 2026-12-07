@@ -29,6 +29,7 @@ never held.
 
 from __future__ import annotations
 
+import re
 import json
 import os
 import sys
@@ -134,6 +135,26 @@ def _text(entry: dict) -> str:
                      if isinstance(b, dict) and b.get("type") == "text")
 
 
+#: Where a handover ends and what the person said begins: the rule the mind
+#: server puts after a handover, then the gateway's dated line.
+_HANDOVER_JOIN = re.compile(
+    r"\n\n---\n\n\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at "
+    r"[0-9]{1,2}:[0-9]{2} [AP]M [^\]\n]*\]\n")
+
+
+def without_handover(text: str) -> str:
+    """What the person said, with a handover in front of it left out.
+
+    Daniel, 2026-12-07: "Yes, leave the handover out". The first message after
+    a rotation or a harness switch carries the whole handover ahead of the
+    person's words. Every turn in it was judged when it happened, and one that
+    size is more than the judging model can read. Only that exact join is cut:
+    a message with no handover is returned as it came.
+    """
+    joins = list(_HANDOVER_JOIN.finditer(text))
+    return text[joins[-1].end():] if joins else text
+
+
 def last_exchange(entries: list[dict]) -> tuple[str, str]:
     """The last real user message and the last assistant text, in that order.
 
@@ -142,6 +163,7 @@ def last_exchange(entries: list[dict]) -> tuple[str, str]:
     """
     user = next((_text(e) for e in reversed(entries)
                  if e.get("type") == "user" and _text(e).strip()), "")
+    user = without_handover(user)
     assistant = next((_text(e) for e in reversed(entries)
                       if e.get("type") == "assistant" and not e.get("isCompactSummary")
                       and _text(e).strip()), "")
