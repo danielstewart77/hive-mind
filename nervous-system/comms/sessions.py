@@ -43,7 +43,7 @@ class SenderBusy(RuntimeError):
 
 
 class MindCallFailed(RuntimeError):
-    """A call to a mind did not complete, so its effect did not happen.
+    """A call to a mind did not complete, so its effect is not confirmed.
 
     Distinct from a mind that answered. `release_on_mind` returning False means
     there was nothing to release; this means nobody knows. A caller that reads
@@ -64,6 +64,10 @@ async def _mind_is_cut_off(mind_id: str) -> bool:
         if credential is not None and credential.get("revoked_at"):
             return True
     return False
+
+
+class MindSpawnNotStarted(MindCallFailed):
+    """Spawn was refused or never connected; no remote process was accepted."""
 
 
 class MindRefusedCredential(MindCallFailed):
@@ -1237,10 +1241,8 @@ class SessionManager:
         stays unnamed and every picker draws it as the mind's own name. One
         call cannot half-happen.
         """
-        # Both checked before anything is written. The row and its surface
-        # binding go in one unit of work and the harness is spawned after it,
-        # so a value refused any later would have to be refused by undoing a
-        # conversation that already exists.
+        # Both checked before anything is written. Bootstrap precedes the row;
+        # the surface binding is published only after the mind accepts spawn.
         session_name = normalised_name(name)
         session_color = validated_color(color)
         # The mind's preferred model lives in its registration (set from each
@@ -1278,17 +1280,28 @@ class SessionManager:
 
         harness = normalise_harness(mind_row.get("harness"))
 
+        # Bootstrap before persistence: even a programming error or cancellation
+        # here must not replace the surface's existing conversation.
+        # Preserve the mind-name notice composed by the current bootstrap.
+        if mind_row.get("name"):
+            self._remember_mind_name(mind_id, mind_row["name"])
+        system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
+            mind_id=mind_id,
+            mind_name=mind_name,
+            client_ref=client_ref,
+            argv_bound=harness_is_argv_bound(harness),
+            extra_failures=self._names_file_failures(),
+        )
+
         async def _write(unit) -> None:
             await core.create_session(
                 id=session_id, surface=surface, surface_id=surface_id,
                 mind_id=mind_id, created_at=now, last_active=now,
-                status="running", conversation_id=conversation_id, model=model,
+                # Not yet an open conversation. Keep the identity if a spawn
+                # response is lost: it may name a process the mind accepted.
+                status="closed", conversation_id=conversation_id, model=model,
                 harness=harness or None, conversation_started_at=now,
                 name=session_name, color=session_color, unit=unit,
-            )
-            await core.bind_surface(
-                client_type=surface, client_ref=client_ref,
-                session_id=session_id, unit=unit,
             )
 
         try:
@@ -1300,31 +1313,51 @@ class SessionManager:
         # Graph is authoritative; MIND.md soul_seed is one-time bootstrap only
         soul_file = None
 
-        # A new conversation remembers the mind's name too, and carries the
-        # notice when the remembered names cannot be kept.
-        if mind_row.get("name"):
-            self._remember_mind_name(mind_id, mind_row["name"])
-        system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
-            mind_id=mind_id,
-            mind_name=mind_name,
-            client_ref=client_ref,
-            argv_bound=harness_is_argv_bound(harness),
-            extra_failures=self._names_file_failures(),
-        )
+        import aiohttp
+        try:
+            await self._spawn(
+                session_id,
+                model,
+                resume_sid=conversation_id,
+                surface_prompt=surface_prompt,
+                allowed_directories=allowed_directories,
+                soul_file=soul_file,
+                mind_id=mind_id,
+                client_ref=client_ref,
+                surface=surface,
+                surface_id=surface_id,
+                system_prompt_blocks=system_prompt_blocks,
+            )
+        except aiohttp.ClientConnectorError as exc:
+            await core.delete_session(session_id)
+            raise MindSpawnNotStarted(
+                f"Mind {mind_id} could not be reached to create session {session_id}"
+            ) from exc
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise MindCallFailed(
+                f"Spawn outcome unknown for session {session_id} on mind {mind_id}; "
+                "retained closed and unbound, not retried"
+            ) from exc
+        except (MindSpawnNotStarted, MindRefusedCredential):
+            # Delete only this newly minted row. No binding was changed, so
+            # neither the previous conversation nor a concurrent rebind moves.
+            await core.delete_session(session_id)
+            raise
+        except (MindCallFailed, asyncio.CancelledError):
+            # The POST may have reached the mind. Retain its closed, unbound
+            # identity for reconciliation; never retry or kill on uncertainty.
+            log.warning("Creation of session %s did not complete; retained closed "
+                        "and unbound (remote spawn outcome unknown)", session_id)
+            raise
 
-        await self._spawn(
-            session_id,
-            model,
-            resume_sid=conversation_id,
-            surface_prompt=surface_prompt,
-            allowed_directories=allowed_directories,
-            soul_file=soul_file,
-            mind_id=mind_id,
-            client_ref=client_ref,
-            surface=surface,
-            surface_id=surface_id,
-            system_prompt_blocks=system_prompt_blocks,
-        )
+        async def _publish(unit) -> None:
+            await core.update_session(session_id, status="running", unit=unit)
+            await core.bind_surface(
+                client_type=surface, client_ref=client_ref,
+                session_id=session_id, unit=unit,
+            )
+
+        await _atomically(_publish)
         log.info("Created session %s (model=%s, mind=%s, owner=%s)", session_id, model, mind_id, surface_id)
         log_event(
             log, "session.created", session_id=session_id, conversation_id=conversation_id,
@@ -5010,14 +5043,18 @@ class SessionManager:
             ) as resp:
                 if resp.status == 401:
                     await resp.read()
-                    raise RuntimeError(
+                    raise MindRefusedCredential(
                         f"Mind {mind_id} refused this gateway's credential on "
                         f"spawn. Re-register the mind so the broker holds its "
                         f"current session token."
                     )
                 if resp.status != 200:
                     body = await resp.text()
-                    raise RuntimeError(f"Mind container {mind_id} spawn failed: {body}")
+                    failure = MindSpawnNotStarted if 400 <= resp.status < 500 else MindCallFailed
+                    raise failure(
+                        f"Mind {mind_id} did not accept spawn for session {session_id} "
+                        f"(HTTP {resp.status}: {body[:200]})"
+                    )
 
         self._procs[session_id] = {"_mind_url": mind_url}
         self._mind_ids[session_id] = mind_id
