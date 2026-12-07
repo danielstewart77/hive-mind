@@ -12,7 +12,7 @@ differs between the three baseline hooks.
 
 | Event | Script | What it does |
 |---|---|---|
-| `Stop` | `auto_remember.sh` | Per-turn memory capture and soul self-reflection |
+| `Stop` | `auto_remember.sh` | Per-turn memory capture |
 | `Stop` | `rotation_check.py` | Token-threshold check; on hit, writes carry-forward and triggers `/clear` |
 | `UserPromptSubmit` | `contextual_retrieval.sh` | Top-3 similarity search over the `feedback` data class; injects `<behavior-rules>` |
 | `SessionStart` *(Claude-CLI minds only)* | `plugin_skills_sync.sh` | Symlinks plugin-provided skills into `~/.claude/skills/` |
@@ -34,11 +34,21 @@ instantly. The script:
    specs in `specs/data-classes/` via hive-tools `/ollama/structured`,
    then POSTs each `save-vector` verdict to lucent `/memory/store` with
    `tier=contextual`, `source=session`, `mind_id=$MIND_ID`.
-3. **Soul self-reflect branch** — fetches the mind's current
-   `soul_values` from the KG, asks Ollama whether the turn warrants a
-   soul addition. On `update=true`, merges the new list back via
-   `POST /graph/properties/merge` (additive, preserves other
-   properties). Default verdict is `update=false`.
+
+It never writes a mind's soul. A soul is changed by the mind itself,
+through its own review, and by nothing else (Daniel, 2026-12-07). Until
+then this hook asked a model whether the turn warranted a soul addition
+and wrote it; the store refuses that write, and on that day the model
+proposed a line about another mind.
+
+Nothing of the turn is passed as a command argument: the judging request
+and each store request are written to the run's folder and sent from
+there. Linux refuses a single argument over 131,072 bytes, and the first
+turn after a rotation carries a handover larger than that. A failed
+judging call is noted as what it was — not written, not sent, service
+not reached, no answer in time, an error status, or a model that was
+reached and gave no usable answer — and `runs.jsonl` carries the same
+as `cause`.
 
 The hook reads `MIND_ID` (the UUID) for every lucent `mind_id=…` field
 and `MIND_NAME` only for entity-name capitalisation and log paths.
@@ -144,8 +154,6 @@ Every hook writes its own JSONL log under
 
 - `runs.jsonl` — one line per capture/classify run, with the chosen
   data classes, scores, and lucent write IDs.
-- `soul_updates.jsonl` — one line per Branch B run, including `update`
-  verdict and reason.
 - `rotation.log` — token counts, threshold crossings, dispatched
   envelope IDs.
 
