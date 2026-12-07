@@ -30,6 +30,9 @@ TURN_FINISHED = "finished"
 TURN_FAILED = "failed"            # the mind or gateway reported an error result
 TURN_REFUSED = "refused"          # the gateway would not take the message
 TURN_INTERRUPTED = "interrupted"  # the stream ended or broke without a finish
+#: Somebody asked for the turn to be stopped, and the gateway says so: its
+#: result carries ``stopped_on_request``. Not a fault, so it has no reason.
+TURN_STOPPED = "stopped"
 
 
 @dataclass
@@ -48,7 +51,7 @@ class GatewayTurnError(RuntimeError):
     """A turn that did not finish. ``status`` is one of the TURN_* values."""
 
     def __init__(self, status: str, reason: str):
-        super().__init__(f"Turn {status}: {reason}")
+        super().__init__(f"Turn {status}: {reason}" if reason else f"Turn {status}")
         self.status = status
         self.reason = reason
 
@@ -325,6 +328,8 @@ class GatewayClient:
         yielded_any = False
         result_fallback = ""
         saw_result = False
+        #: The gateway's own word that somebody asked for this turn to stop.
+        stopped_on_request = False
         error_reason: str | None = None
         error_status = TURN_FAILED
         if outcome is None:
@@ -477,6 +482,8 @@ class GatewayClient:
                             tail_newlines = len(text) - len(text.rstrip("\n"))
                     elif etype == "result":
                         saw_result = True
+                        if event.get("stopped_on_request"):
+                            stopped_on_request = True
                         stopped = event.get("stop_reason") in ("stopped", "cancelled") or (
                             event.get("error_code") == "TURN_INCOMPLETE"
                         )
@@ -494,6 +501,15 @@ class GatewayClient:
                             result_fallback = event.get("result", "")
 
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        if stopped_on_request:
+            # Whatever else the result said, the gateway named the cause: the
+            # stop was asked for. It is not a fault and carries no reason.
+            outcome.status, outcome.reason = TURN_STOPPED, ""
+            log_event(
+                log, "gateway.turn.stopped_on_request", session_id=session_id,
+                mind_id=self.mind_id, elapsed_ms=elapsed_ms, yielded_text=yielded_any,
+            )
+            return
         if error_reason is None and not saw_result:
             error_reason, error_status = (
                 "the stream ended without a finishing event", TURN_INTERRUPTED,
@@ -546,8 +562,13 @@ def turn_marker(outcome: TurnOutcome, shown_text: bool) -> str:
     """The plain notice a chat surface shows for a turn that did not finish.
 
     Both bots use this one wording, so a refusal or a cut-short turn reads the
-    same on Telegram and Discord and never like an answer.
+    same on Telegram and Discord and never like an answer. A stop somebody asked
+    for reads as that, with no reason; a stream that broke reads as a fault and
+    keeps its reason.
     """
+    if outcome.status == TURN_STOPPED:
+        # Asked for by a person, so it is told as that and never as a fault.
+        return "\u23f9 Stopped on request" if shown_text else "\u23f9 Stopped on request before any answer"
     if outcome.status == TURN_INTERRUPTED:
         head = "\u26a0 Interrupted" if shown_text else "\u26a0 Interrupted before any answer"
     elif outcome.status == TURN_REFUSED:

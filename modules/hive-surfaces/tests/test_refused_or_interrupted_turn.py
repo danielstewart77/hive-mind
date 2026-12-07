@@ -387,3 +387,57 @@ async def test_turn_incomplete_result_says_it_was_stopped():
     shown = sent.edit.await_args.kwargs["content"]
     assert "Interrupted" in shown and "stopped before it finished" in shown
     assert speak.call_count == 0
+
+
+STOPPED = {"type": "result", "stop_reason": "stopped", "is_error": False, "stopped_on_request": True}
+
+
+@pytest.mark.parametrize("partial,expected", [
+    ("Half an answ", "Half an answ\n\n\u23f9 Stopped on request"),
+    ("", "\u23f9 Stopped on request before any answer"),
+])
+@pytest.mark.asyncio
+async def test_telegram_shows_a_stop_somebody_asked_for_as_that_and_not_as_a_fault(
+        partial, expected, monkeypatch):
+    events = ([_text(partial)] if partial else []) + [STOPPED]
+    spoken = []
+    monkeypatch.setattr(tb, "gateway", _client(_sse(*events)))
+    monkeypatch.setattr(tb, "_tts", AsyncMock(side_effect=lambda t: spoken.append(t) or b"x"))
+    bubbles: list = []
+    chat = MagicMock(send_voice=AsyncMock())
+
+    await tb._stream_to_message(_TgMessage(bubbles, "\u2026"), 1, 2, "hi",
+                                edit_interval=0, voice=True, chat=chat)
+    await __import__("asyncio").sleep(0)
+
+    assert bubbles[0].edits[-1] == expected
+    assert "stream ended" not in bubbles[0].edits[-1] and "\u26a0" not in bubbles[0].edits[-1]
+    assert spoken == [] and chat.send_voice.await_count == 0
+
+
+@pytest.mark.parametrize("partial,expected", [
+    ("Half an answ", "Half an answ\n\n\u23f9 Stopped on request"),
+    ("", "\u23f9 Stopped on request before any answer"),
+])
+@pytest.mark.asyncio
+async def test_discord_shows_a_stop_somebody_asked_for_as_that_and_not_as_a_fault(
+        partial, expected):
+    events = ([_text(partial)] if partial else []) + [STOPPED]
+
+    sent, speak, play = await _run_discord_skill(_client(_sse(*events)))
+
+    assert sent.edit.await_args.kwargs["content"] == expected
+    assert speak.call_count == 0 and play.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stop_somebody_asked_for_is_never_returned_as_an_answer_and_names_no_fault():
+    from hive_surfaces.gateway_client import GatewayTurnError, TURN_STOPPED
+
+    client = _client(_sse(_text("Half"), STOPPED))
+
+    with pytest.raises(GatewayTurnError) as raised:
+        await client.query(1, 2, "hi")
+
+    assert raised.value.status == TURN_STOPPED and raised.value.reason == ""
+

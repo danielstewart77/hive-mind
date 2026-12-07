@@ -686,6 +686,11 @@ class SessionManager:
         self._mind_ids: dict[str, str] = {}  # session_id -> mind_id
         self._rc_procs: dict[str, asyncio.subprocess.Process] = {}  # RC subprocesses
         self._locks: dict[str, asyncio.Lock] = {}
+        #: Sessions whose turn in flight somebody asked to stop (story 1058).
+        #: Set by `interrupt_session` before it calls the mind, taken by the
+        #: turn when its stream ends, so a stop asked for is told apart from a
+        #: stream that broke. Cleared when the next turn takes the lock.
+        self._interrupts_asked: set[str] = set()
         self._observer_queues: dict[str, set[asyncio.Queue]] = {}
         #: The hive-wide live view a dashboard reads. Text only, sequenced,
         #: and with an explicit notion of which conversations are producing —
@@ -2705,6 +2710,10 @@ class SessionManager:
             # so a message typed meanwhile queues behind the re-send rather
             # than overtaking it onto the fresh conversation.
             async with lock:
+                # An interrupt asked while nothing was running, or asked of a
+                # turn that finished first, must not make this turn's own
+                # dropped stream read as a stop somebody asked for.
+                self._interrupts_asked.discard(session_id)
                 outcome: dict = {}
                 try:
                     from comms import mind_maintenance
@@ -2778,8 +2787,40 @@ class SessionManager:
         reason = result.get("stop_reason") or result.get("outcome")
         return not (
             result.get("is_error") or result.get("error_code")
+            # Cut short by a request to stop: a turn that did not finish, so
+            # its watcher is told it died, as it was for a cut stream.
+            or result.get("stopped_on_request")
             or result.get("subtype") == "error"
             or reason in ("error", "failed", "cancelled", ROTATION_NEEDED))
+
+    @staticmethod
+    def _result_says_cut_short(event: dict) -> bool:
+        """A result the harness itself marks as stopped before it finished."""
+        return (
+            event.get("stop_reason") in ("stopped", "cancelled")
+            or event.get("error_code") == "TURN_INCOMPLETE"
+            or event.get("subtype") in ("interrupted", "error_during_execution")
+        )
+
+    def _take_interrupt_request(self, session_id: str) -> bool:
+        """Whether somebody asked to stop this session's turn; asking is spent."""
+        if session_id in self._interrupts_asked:
+            self._interrupts_asked.discard(session_id)
+            return True
+        return False
+
+    @staticmethod
+    def _stopped_on_request_event(session_id: str) -> dict:
+        """The result a turn ends on when somebody asked for it to stop.
+
+        `stop_reason: stopped` is what the dsh harness already says for a turn
+        killed on purpose, so a surface reads one word for every harness.
+        """
+        return {
+            "type": "result", "session_id": session_id,
+            "stop_reason": "stopped", "is_error": False,
+            "stopped_on_request": True,
+        }
 
     async def _finish_turn(
         self, session_id: str, turn: dict, *, brief_from: str | None,
@@ -3229,6 +3270,14 @@ class SessionManager:
                                 )
                                 break
 
+                            if event.get("type") == "result" and self._take_interrupt_request(session_id):
+                                # The turn ended on a result of its own. If that
+                                # result says it was cut short, it was cut short
+                                # by the stop somebody asked for; a result that
+                                # says anything else (an error, an answer) is
+                                # reported as it came, never relabelled.
+                                if self._result_says_cut_short(event):
+                                    event = {**event, "stopped_on_request": True}
                             await self._publish_session_event(session_id, event)
                             if observer_only:
                                 continue
@@ -3295,6 +3344,17 @@ class SessionManager:
                                     log.warning("send_message: slow response session=%s mind=%s elapsed=%.1fs", session_id, mind_id, elapsed)
                                 return
                         else:
+                            # The stream ended with no result. Somebody asking
+                            # for the stop is the one cause the gateway knows
+                            # of, so it says so: without this the surface sees
+                            # only a stream that ended, which is what a broken
+                            # connection looks like too.
+                            if self._take_interrupt_request(session_id):
+                                stopped = self._stopped_on_request_event(session_id)
+                                if resend:
+                                    await self._clear_resend(session_id)
+                                await self._publish_session_event(session_id, stopped)
+                                yield stopped
                             return  # stream exhausted
             except aiohttp.ClientError as exc:
                 # Not taken only while the mind never answered. Once it has
@@ -3304,6 +3364,16 @@ class SessionManager:
                 # beside the first.
                 if not _turn_events and outcome.get("unaccepted") is not False:
                     outcome["unaccepted"] = True
+                if not outcome.get("unaccepted") and self._take_interrupt_request(session_id):
+                    # The interrupt closes the mind's end of this stream, and a
+                    # closed stream can surface here as a transport error. It is
+                    # the stop that was asked for, not a mind that fell over.
+                    stopped = self._stopped_on_request_event(session_id)
+                    if resend:
+                        await self._clear_resend(session_id)
+                    await self._publish_session_event(session_id, stopped)
+                    yield stopped
+                    return
                 log.error("Mind container %s unreachable for session %s: %s", mind_url, session_id, exc)
                 if resend:
                     await self._clear_resend(session_id)
@@ -4533,6 +4603,18 @@ class SessionManager:
             raise ValueError(f"No mind container URL for session {session_id}")
 
         import aiohttp
+        # Recorded before the mind is asked: the mind's end of the stream may
+        # close before this call returns, and the turn reads the flag then.
+        # Only a turn actually in flight is stopped by it; an idle session's
+        # next turn is not made to read as a stop nobody asked it to have.
+        # Keyed by the name the turn took its lock under, which is the one it
+        # will look the flag up by.
+        row_id = next(
+            (key for key in (session_id, session["id"])
+             if self._locks.get(key) and self._locks[key].locked()), None)
+        asked = row_id is not None
+        if asked:
+            self._interrupts_asked.add(row_id)
         try:
             async with aiohttp.ClientSession() as http:
                 async with http.post(
@@ -4552,9 +4634,26 @@ class SessionManager:
                         )
                     result = await resp.json()
         except aiohttp.ClientError as exc:
+            if asked:
+                self._interrupts_asked.discard(row_id)
             raise RuntimeError(
                 f"Mind container unreachable for session {session_id}: {exc}"
             ) from exc
+        except BaseException:
+            # The mind refused it (or this call was cancelled), so nothing was
+            # stopped on request and a stream that breaks now is a fault.
+            if asked:
+                self._interrupts_asked.discard(row_id)
+            raise
+
+        if asked and (
+            not isinstance(result, dict)
+            or result.get("error") or result.get("ok") is False
+            or result.get("message") == "nothing_running"
+        ):
+            # The mind did not stop anything, so a stream that breaks after
+            # this is a fault and must not be told as a stop asked for.
+            self._interrupts_asked.discard(row_id)
 
         # The interrupted subprocess is no longer trustworthy. Remove the live
         # process so the next message respawns cleanly against the saved thread.
