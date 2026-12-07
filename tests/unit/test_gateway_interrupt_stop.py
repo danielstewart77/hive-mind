@@ -240,10 +240,28 @@ async def test_a_stream_closed_by_the_interrupt_as_a_transport_error_is_still_a_
 
 async def test_a_stale_request_to_stop_does_not_colour_the_next_turn(gateway, mind):
     session = await _session(gateway)
-    gateway._interrupts_asked.add(session["id"])
+    gateway._interrupts_asked[session["id"]] = 1
 
     turn = asyncio.ensure_future(_turn(gateway, session["id"]))
     await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
     mind.released.setdefault(session["id"], asyncio.Event()).set()
 
     assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_second_stop_that_finds_nothing_running_does_not_undo_the_first(gateway, mind):
+    session = await _session(gateway)
+    mind.ends_on_interrupt = True
+    answers = iter([{"ok": True, "message": "interrupted"}, {"ok": True, "message": "nothing_running"}])
+    mind.interrupt_answer = next(answers)
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The first stop is asked and the mind has not yet closed the stream (held), then the second.
+    mind.ends_on_interrupt = False
+    await gateway.interrupt_session(session["id"])
+    mind.interrupt_answer = next(answers)
+    await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1]["stopped_on_request"] is True

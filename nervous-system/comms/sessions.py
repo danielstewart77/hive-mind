@@ -690,7 +690,7 @@ class SessionManager:
         #: Set by `interrupt_session` before it calls the mind, taken by the
         #: turn when its stream ends, so a stop asked for is told apart from a
         #: stream that broke. Cleared when the next turn takes the lock.
-        self._interrupts_asked: set[str] = set()
+        self._interrupts_asked: dict[str, int] = {}
         self._observer_queues: dict[str, set[asyncio.Queue]] = {}
         #: The hive-wide live view a dashboard reads. Text only, sequenced,
         #: and with an explicit notion of which conversations are producing —
@@ -2713,7 +2713,7 @@ class SessionManager:
                 # An interrupt asked while nothing was running, or asked of a
                 # turn that finished first, must not make this turn's own
                 # dropped stream read as a stop somebody asked for.
-                self._interrupts_asked.discard(session_id)
+                self._interrupts_asked.pop(session_id, None)
                 outcome: dict = {}
                 try:
                     from comms import mind_maintenance
@@ -2730,6 +2730,10 @@ class SessionManager:
                             if event.get("type") == "result":
                                 turn["result"] = event
                             yield event
+                        # A request to stop belongs to the pass it was asked
+                        # of. A replacement pass (rotation, overflow re-send,
+                        # next goal round) is a different turn and starts clean.
+                        self._interrupts_asked.pop(session_id, None)
                         if outcome.get("started"):
                             turn["user_turn_id"] = outcome.get("user_turn_id")
                             turn["answer_turn_id"] = outcome.get("answer_turn_id")
@@ -2804,10 +2808,20 @@ class SessionManager:
 
     def _take_interrupt_request(self, session_id: str) -> bool:
         """Whether somebody asked to stop this session's turn; asking is spent."""
-        if session_id in self._interrupts_asked:
-            self._interrupts_asked.discard(session_id)
-            return True
-        return False
+        return self._interrupts_asked.pop(session_id, 0) > 0
+
+    def _withdraw_interrupt_request(self, keys: set[str]) -> None:
+        """Take back one request that stopped nothing, leaving any other standing.
+
+        Counted, so a second stop that finds nothing running (the first already
+        ended the process) cannot erase the first one's request.
+        """
+        for key in keys:
+            left = self._interrupts_asked.get(key, 0) - 1
+            if left > 0:
+                self._interrupts_asked[key] = left
+            else:
+                self._interrupts_asked.pop(key, None)
 
     @staticmethod
     def _stopped_on_request_event(session_id: str) -> dict:
@@ -4613,7 +4627,8 @@ class SessionManager:
         asked = any(self._locks.get(k) and self._locks[k].locked() for k in keys)
         row_id = session["id"]
         if asked:
-            self._interrupts_asked.update(keys)
+            for key in keys:
+                self._interrupts_asked[key] = self._interrupts_asked.get(key, 0) + 1
         try:
             async with aiohttp.ClientSession() as http:
                 async with http.post(
@@ -4634,7 +4649,7 @@ class SessionManager:
                     result = await resp.json()
         except aiohttp.ClientError as exc:
             if asked:
-                self._interrupts_asked.difference_update(keys)
+                self._withdraw_interrupt_request(keys)
             raise RuntimeError(
                 f"Mind container unreachable for session {session_id}: {exc}"
             ) from exc
@@ -4642,7 +4657,7 @@ class SessionManager:
             # The mind refused it (or this call was cancelled), so nothing was
             # stopped on request and a stream that breaks now is a fault.
             if asked:
-                self._interrupts_asked.difference_update(keys)
+                self._withdraw_interrupt_request(keys)
             raise
 
         if asked and (
@@ -4655,7 +4670,7 @@ class SessionManager:
         ):
             # The mind did not stop anything, so a stream that breaks after
             # this is a fault and must not be told as a stop asked for.
-            self._interrupts_asked.difference_update(keys)
+            self._withdraw_interrupt_request(keys)
 
         # The interrupted subprocess is no longer trustworthy. Remove the live
         # process so the next message respawns cleanly against the saved thread.
