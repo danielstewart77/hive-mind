@@ -1513,7 +1513,7 @@ def _resident_dispatch(line: str) -> dict | None:
         return {"kind": "refused", "detail": parsed["refused"]}
     delta = _delta_frame(text)
     if delta is not None:
-        return {"kind": "frame", "id": None, "frame": delta}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": delta}
     if parsed.get("unsolicited") is True and isinstance(parsed.get("message"), str):
         # Nobody is waiting for this. It is the mind speaking of its own
         # accord, which on this harness means a background child settled and
@@ -1524,13 +1524,16 @@ def _resident_dispatch(line: str) -> dict | None:
         return {"kind": "frame", "id": parsed.get("id"), "frame": message}
     call = _tool_frame(text)
     if call is not None:
-        return {"kind": "frame", "id": None, "frame": call, "call": _tool_call(text)}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": call,
+                "call": _tool_call(text), "requires_owner": True,
+                "unsolicited": parsed.get("unsolicited") is True}
     ended = _tool_done(text)
     if ended is not None:
-        return {"kind": "tool_done", "id": None, "call_id": ended}
+        return {"kind": "tool_done", "id": parsed.get("id"), "call_id": ended,
+                "requires_owner": True, "unsolicited": parsed.get("unsolicited") is True}
     progress = _progress_frame(text)
     if progress is not None:
-        return {"kind": "frame", "id": None, "frame": progress}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": progress}
     return None
 
 
@@ -1616,7 +1619,22 @@ async def _resident_reader(resident: _Resident, state: dict) -> None:
         if kind == "unsolicited":
             _buffer_unsolicited(state, routed["text"])
             continue
-        queue = resident.waiting.get(routed["id"]) if routed.get("id") else resident.current
+        turn_id = routed.get("id")
+        if routed.get("requires_owner"):
+            # A resident spans turns and idle/background work. Only the outer
+            # request id owns a tool; its nested call id cannot identify a turn.
+            # No legacy current-turn fallback: a late untagged call is ambiguous.
+            queue = (resident.waiting.get(turn_id)
+                     if isinstance(turn_id, str) and turn_id and not routed.get("unsolicited")
+                     else None)
+            if queue is None:
+                log.warning("%s: resident tool event without a pending request owner", NAME)
+                continue
+        elif turn_id is not None:
+            queue = resident.waiting.get(turn_id) if isinstance(turn_id, str) else None
+        else:
+            # Preserve the resident's legacy untagged prose/progress/refusal path.
+            queue = resident.current
         if queue is not None:
             queue.put_nowait(routed)
     # EOF: the process is gone. Anything waiting on it is waiting for nothing.

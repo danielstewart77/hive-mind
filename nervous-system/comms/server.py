@@ -908,11 +908,39 @@ async def create_session(body: CreateSessionRequest, request: Request):
             color=body.color,
         )
         return session
+    except sessions.MindCallFailed as exc:
+        # Typed transport/refusal failures only. Validation, programming errors
+        # and cancellation must keep their own meaning rather than become 503.
+        messages = {
+            "mind_unreachable": "The mind could not be reached.",
+            "gateway_credential_refused": "The mind refused the gateway credential.",
+            "spawn_refused": "The mind refused to start the session.",
+            "spawn_outcome_unknown": "Session creation needs reconciliation; do not retry creation.",
+        }
+        reason = getattr(exc, "reason", "mind_call_failed")
+        if reason not in messages:
+            reason = "mind_call_failed"
+        payload = {"mind_id": body.mind_id, "error": reason,
+                   "detail": messages.get(reason, "The mind call did not complete.")}
+        if isinstance(exc, sessions.MindCreationPending):
+            payload["session_id"] = exc.session_id
+            payload["reconcile"] = f"/sessions/{exc.session_id}/reconcile-creation"
+        return JSONResponse(payload, status_code=503)
     except ConnectionError:
         return JSONResponse(
             {"mind_id": body.mind_id, "error": "mind_unreachable"},
             status_code=503,
         )
+
+
+@app.post("/sessions/{session_id}/reconcile-creation")
+async def reconcile_session_creation(session_id: str):
+    # SessionAccess/UserAccess hold this action to the session's owner/mind.
+    # It queries the mind read-only and never spawns, kills, or changes binding.
+    try:
+        return await session_mgr.reconcile_creation(session_id)
+    except sessions.SessionNotFound:
+        return JSONResponse({"error": "session_not_found"}, status_code=404)
 
 
 @app.get("/sessions", dependencies=[refuse_renamed("owner_ref")])
@@ -1980,6 +2008,9 @@ async def start_remote_control(session_id: str, request: Request):
 async def stop_remote_control(session_id: str, request: Request):
     """Stop the Remote Control subprocess for a session."""
     await _refuse_foreign_session(request, session_id)
+    row = await session_mgr.get_session(session_id)
+    if row:
+        sessions._refuse_pending_creation(row)
     await session_mgr.kill_rc_process(session_id)
     return {"ok": True, "session_id": session_id}
 
@@ -2144,6 +2175,9 @@ async def ws_attach(ws: WebSocket, session_id: str):
         # its `permanentClose` ladder nor its `onclose` branches, so an ended
         # conversation's tile reattached forever and kept its draft.
         await ws.close(code=4410, reason="session ended")
+        return
+    if session.get("status") in sessions._CREATION_PENDING:
+        await ws.close(code=4416, reason="session creation needs reconciliation")
         return
     if session.get("status") == "suspended":
         await ws.close(code=4411, reason="session suspended; resume first")
