@@ -912,6 +912,8 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         state["thread_id"] = None
         THREADS.pop(sid, None)
         state["proc"] = None
+        # Codex fires no Stop for a turn nobody let finish, so measure it here.
+        await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
         yield {"type": "result", "session_id": current_thread_id,
                "stop_reason": "stopped", "is_error": False}
         return

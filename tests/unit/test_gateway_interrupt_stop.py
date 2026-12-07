@@ -177,11 +177,12 @@ async def test_an_interrupt_the_mind_did_not_carry_out_does_not_make_a_later_dro
     assert await asyncio.wait_for(turn, 5) == [PARTIAL]
 
 
-async def test_an_interrupt_asked_when_nothing_was_running_does_not_colour_the_next_turn(
+async def test_an_interrupt_asked_when_nothing_was_running_does_not_colour_the_next_turn_given_both_guards(
         gateway, mind):
     session = await _session(gateway)
-    # An idle session answered "interrupted" would leave a standing request but
-    # for the check that a turn is actually in flight.
+    # Guards the pair, not either alone: the running-turn check and the clearing
+    # of every standing request when the next turn takes the lock each prevent
+    # the colouring, so removing only one of them leaves this passing.
     mind.interrupt_answer = {"ok": True, "session_id": session["id"], "message": "interrupted"}
     await gateway.interrupt_session(session["id"])
     # The interrupt recycled the live process; the next turn is on a respawned one.

@@ -70,3 +70,17 @@ async def test_a_codex_interrupt_with_no_turn_running_says_nothing_was_running(c
     answer = await codex.interrupt_session("s1")
 
     assert answer["message"] == "nothing_running"
+
+
+async def test_a_stopped_codex_turn_still_runs_the_rotation_check_as_killed(codex, monkeypatch):
+    calls: list[str] = []
+
+    async def hook_process(*args, **kwargs):
+        calls.append(kwargs["error_code"])
+
+    # The hook is a process of its own: the place where it stops being ours.
+    monkeypatch.setattr(codex.failed_turn, "run", hook_process)
+
+    await _stopped_turn(codex)
+
+    assert calls == ["TURN_KILLED"]
