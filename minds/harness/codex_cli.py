@@ -713,6 +713,7 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         yield {"type": "result", "is_error": True}
         return
 
+    state.pop("killed", None)
     thread_id = state.get("thread_id")
     cmd = _exec_argv(state["model"], thread_id, state.get("effort"))
     if thread_id:
@@ -903,6 +904,20 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
                    "error_code": code, "error": error_msg}
             return
 
+    if state.pop("killed", False):
+        # `interrupt_session` reaped this turn on purpose. Say so in the
+        # result, in the word dsh already uses, so the gateway and the
+        # surfaces show a stop somebody asked for rather than a finished
+        # answer. The thread is dropped as for any turn that did not finish.
+        state["thread_id"] = None
+        THREADS.pop(sid, None)
+        state["proc"] = None
+        # Codex fires no Stop for a turn nobody let finish, so measure it here.
+        await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
+        yield {"type": "result", "session_id": current_thread_id,
+               "stop_reason": "stopped", "is_error": False}
+        return
+
     # Stream ended without turn.completed or turn.failed — treat as
     # incomplete. Same reasoning as turn.failed: don't leave thread_id
     # dirty or the next turn will resume into a broken thread.
@@ -969,7 +984,16 @@ async def send(sid: str, body: dict) -> Any:
 async def interrupt_session(sid: str) -> Any:
     if sid not in SESSIONS:
         return JSONResponse({"error": f"Session {sid} not found"}, status_code=404)
-    return {"ok": True, "session_id": sid, "message": "codex_per_turn"}
+    sess = SESSIONS[sid]
+    proc = sess.get("proc")
+    if proc is None or proc.returncode is not None:
+        return {"ok": True, "session_id": sid, "message": "nothing_running"}
+    # A turn is its own process, so stopping the turn is reaping it. Marked
+    # first: the turn's stream ends the moment the process dies, and reads the
+    # mark to say it was stopped on purpose.
+    sess["killed"] = True
+    await _reap_proc(proc)
+    return {"ok": True, "session_id": sid, "message": "interrupted"}
 
 
 async def release_session(sid: str, surface: str) -> Any:

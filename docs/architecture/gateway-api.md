@@ -77,6 +77,8 @@ Content-Type: application/json
 
 Response is an SSE stream. Each event is a JSON object with `type` and `content` fields. The stream closes when Claude finishes responding.
 
+A turn ends on a `result` event. When somebody called `POST /sessions/{id}/interrupt` while the turn was running and the mind carried the interrupt out, the gateway ends the turn on a `result` carrying `"stopped_on_request": true` (with `"stop_reason": "stopped"`, `"is_error": false`), whether the mind sent its own result or only closed the stream. A stream that ends with no `result` and no such field is a connection that dropped, and a surface shows it as a fault. The interrupt is recorded in the gateway's memory only: a gateway restart between the interrupt and the end of the stream loses it, and that turn reads as a dropped connection.
+
 ## Slash Commands
 
 `POST /command` handles slash commands routed from clients:

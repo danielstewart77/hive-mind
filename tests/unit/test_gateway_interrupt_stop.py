@@ -1,0 +1,363 @@
+"""An interrupt somebody asked for reaches the surface as a stop, not a fault (story 1058).
+
+Driven against the real session manager and a scratch Postgres of its own. Only
+the process that stops being ours is faked: the mind's HTTP endpoint, which
+streams a turn, can be held open mid-turn, and ends the stream without a
+finishing event when it is interrupted, as a mind killed by an interrupt does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import time
+import uuid
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+NS = os.path.join(os.path.dirname(__file__), "..", "..", "nervous-system")
+sys.path.insert(0, os.path.abspath(NS))
+
+from hive_data import core  # noqa: E402
+
+from comms import sessions as sessions_module  # noqa: E402
+from comms_broker_pg import broker_store, put_mind  # noqa: E402,F401
+
+MIND = "stop-mind-1"
+PARTIAL = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Half an answ"}]}}
+
+
+class FakeMind:
+    """A mind's HTTP endpoint that holds a turn open until it is interrupted."""
+
+    def __init__(self) -> None:
+        self.entered: dict[str, asyncio.Event] = {}
+        self.released: dict[str, asyncio.Event] = {}
+        #: What the mind answers when asked to interrupt.
+        self.interrupt_answer: dict = {"ok": True, "message": "interrupted"}
+        #: Whether the stream ends when interrupted (a mind that is really stopped).
+        self.ends_on_interrupt = True
+        #: What the stream ends with when interrupted: nothing, a result, or a cut.
+        self.final_event: dict | None = None
+        self.abort_on_interrupt = False
+        self.calls = 0
+        #: When set, the first pass ends on this result instead of `final_event`.
+        self.first_pass_result: dict | None = None
+        #: HTTP status of the interrupt answer (401: the credential is refused).
+        self.interrupt_status = 200
+        #: When set, the interrupt's answer is held until this is set.
+        self.interrupt_gate: asyncio.Event | None = None
+        #: Answers handed out in order, each (gate or None, body); falls back to interrupt_answer.
+        self.scripted: list[tuple[asyncio.Event | None, dict]] = []
+        self.app = web.Application()
+        self.app.router.add_post("/sessions/{sid}/message", self._message)
+        self.app.router.add_post("/sessions/{sid}/interrupt", self._interrupt)
+        self.app.router.add_delete("/sessions/{sid}", self._kill)
+        self.app.router.add_post("/sessions", self._spawn)
+        self.server = TestServer(self.app)
+
+    async def _message(self, request: web.Request) -> web.StreamResponse:
+        sid = request.match_info["sid"]
+        self.calls += 1
+        if self.calls > 1:
+            # A later pass on the same conversation holds open afresh.
+            self.released[sid] = asyncio.Event()
+        self.entered.setdefault(sid, asyncio.Event()).set()
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(f"data: {json.dumps(PARTIAL)}\n\n".encode())
+        await self.released.setdefault(sid, asyncio.Event()).wait()
+        if self.abort_on_interrupt:
+            request.transport.abort()
+            return response
+        ending = (self.first_pass_result or self.final_event) if self.calls == 1 else self.final_event
+        if ending:
+            await response.write(f"data: {json.dumps(ending)}\n\n".encode())
+        await response.write_eof()
+        return response
+
+    async def _interrupt(self, request: web.Request) -> web.Response:
+        sid = request.match_info["sid"]
+        gate, answer = self.interrupt_gate, self.interrupt_answer
+        if self.scripted:
+            gate, answer = self.scripted.pop(0)
+        if self.ends_on_interrupt:
+            self.released.setdefault(sid, asyncio.Event()).set()
+        if gate is not None:
+            await gate.wait()
+        return web.json_response(answer, status=self.interrupt_status)
+
+    async def _spawn(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        return web.json_response({"session_id": body["session_id"], "status": "running"})
+
+    async def _kill(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+
+@pytest.fixture
+async def mind():
+    fake = FakeMind()
+    await fake.server.start_server()
+    yield fake
+    await fake.server.close()
+
+
+@pytest.fixture
+async def gateway(broker_store, mind):
+    manager = sessions_module.SessionManager()
+    url = str(mind.server.make_url("")).rstrip("/")
+    await put_mind(MIND, MIND, owner="daniel", gateway_url=url)
+    manager.test_mind = mind
+    yield manager
+
+
+async def _session(manager) -> dict:
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    await core.create_session(
+        id=session_id, surface="broker", surface_id="x", mind_id=MIND,
+        created_at=now, last_active=now, status="idle",
+        conversation_id=str(uuid.uuid4()), model="m", opening_line="opened")
+    url = str(manager.test_mind.server.make_url("")).rstrip("/")
+    manager._procs[session_id] = {"_mind_url": url}
+    manager._mind_ids[session_id] = MIND
+    return await manager._get_row(session_id)
+
+
+async def _turn(manager, session_id: str) -> list[dict]:
+    return [event async for event in manager.send_message(session_id, "go")]
+
+
+async def _interrupted_turn(manager, mind, session_id: str) -> list[dict]:
+    """A turn in flight, then the interrupt, as the surfaces' stop command makes it."""
+    turn = asyncio.ensure_future(_turn(manager, session_id))
+    await asyncio.wait_for(mind.entered.setdefault(session_id, asyncio.Event()).wait(), 5)
+    await manager.interrupt_session(session_id)
+    return await asyncio.wait_for(turn, 5)
+
+
+async def test_a_turn_stopped_by_an_interrupt_ends_on_a_result_that_says_it_was_asked_for(
+        gateway, mind):
+    session = await _session(gateway)
+
+    events = await _interrupted_turn(gateway, mind, session["id"])
+
+    assert events[0] == PARTIAL
+    assert events[-1]["type"] == "result"
+    assert events[-1]["stopped_on_request"] is True and events[-1]["is_error"] is False
+
+
+async def test_a_stream_that_ends_with_nothing_asked_of_it_ends_with_no_result_at_all(
+        gateway, mind):
+    session = await _session(gateway)
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The mind's end closes with nobody having asked: a connection that dropped.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_an_interrupt_the_mind_did_not_carry_out_does_not_make_a_later_drop_read_as_a_stop(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.interrupt_answer = {"ok": True, "session_id": session["id"], "message": "nothing_running"}
+    mind.ends_on_interrupt = False
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_an_interrupt_asked_when_nothing_was_running_does_not_colour_the_next_turn_given_both_guards(
+        gateway, mind):
+    session = await _session(gateway)
+    # Guards the pair, not either alone: the running-turn check and the clearing
+    # of every standing request when the next turn takes the lock each prevent
+    # the colouring, so removing only one of them leaves this passing.
+    mind.interrupt_answer = {"ok": True, "session_id": session["id"], "message": "interrupted"}
+    await gateway.interrupt_session(session["id"])
+    # The interrupt recycled the live process; the next turn is on a respawned one.
+    gateway._procs[session["id"]] = {"_mind_url": str(mind.server.make_url("")).rstrip("/")}
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_mind_that_answers_the_interrupt_with_an_error_leaves_a_later_drop_a_fault(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.interrupt_answer = {"error": "refused"}
+    mind.ends_on_interrupt = False
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_mind_that_says_it_stopped_nothing_leaves_a_later_drop_a_fault(gateway, mind):
+    session = await _session(gateway)
+    mind.interrupt_answer = {"ok": True, "session_id": session["id"], "message": "something_else"}
+    mind.ends_on_interrupt = False
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_mind_that_refuses_the_gateways_credential_on_interrupt_leaves_a_later_drop_a_fault(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.interrupt_status = 401
+    mind.interrupt_answer = {"error": "unauthorized"}
+    mind.ends_on_interrupt = False
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_mind_that_dies_just_as_stop_is_pressed_is_shown_as_a_drop_not_a_stop(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.ends_on_interrupt = False
+    answer_now = asyncio.Event()
+    mind.interrupt_gate = answer_now
+    mind.interrupt_answer = {"ok": True, "message": "nothing_running"}
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    # The stream ends on its own while the mind has not yet answered the stop.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.sleep(0.2)
+    answer_now.set()
+    await stop
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_an_interrupt_the_mind_never_received_leaves_a_later_drop_a_fault(gateway, mind):
+    session = await _session(gateway)
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Only the interrupt goes to a dead address; the turn is already streaming.
+    gateway._procs[session["id"]] = {"_mind_url": "http://127.0.0.1:9"}
+    with pytest.raises(RuntimeError):
+        await gateway.interrupt_session(session["id"])
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_the_minds_own_cut_short_result_after_an_interrupt_is_told_as_asked_for(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.final_event = {"type": "result", "stop_reason": "stopped", "is_error": False}
+
+    events = await _interrupted_turn(gateway, mind, session["id"])
+
+    assert events[-1]["stopped_on_request"] is True
+
+
+async def test_an_error_result_after_an_interrupt_is_reported_as_the_error_it_is(gateway, mind):
+    session = await _session(gateway)
+    mind.final_event = {"type": "result", "is_error": True, "errors": ["boom"]}
+
+    events = await _interrupted_turn(gateway, mind, session["id"])
+
+    assert events[-1] == mind.final_event and "stopped_on_request" not in events[-1]
+
+
+async def test_a_stream_closed_by_the_interrupt_as_a_transport_error_is_still_a_stop(
+        gateway, mind):
+    session = await _session(gateway)
+    mind.abort_on_interrupt = True
+
+    events = await _interrupted_turn(gateway, mind, session["id"])
+
+    assert events[-1]["stopped_on_request"] is True
+
+
+async def test_a_stale_request_to_stop_does_not_colour_the_next_turn(gateway, mind):
+    session = await _session(gateway)
+    gateway._interrupts_asked[session["id"]] = 1
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_second_stop_that_finds_nothing_running_does_not_undo_the_first(gateway, mind):
+    session = await _session(gateway)
+    mind.ends_on_interrupt = False
+    first_answers = asyncio.Event()
+    # Both stops are in flight at once: the first is still waiting for its
+    # answer when the second is answered "nothing_running" and withdraws.
+    mind.scripted = [
+        (first_answers, {"ok": True, "message": "interrupted"}),
+        (None, {"ok": True, "message": "nothing_running"}),
+    ]
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    first = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    await gateway.interrupt_session(session["id"])
+    first_answers.set()
+    await first
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1]["stopped_on_request"] is True
+
+
+async def test_a_stop_asked_of_a_pass_that_ends_for_a_replacement_does_not_colour_the_next_pass(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # Pass one ends on an overflow, which sends the turn again on a fresh
+    # conversation. The replacement itself reaches the mind and is not what is
+    # under test, so it is answered here.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+
+    async def replaced(replacement, content, images):
+        return {"next": {"content": content, "images": images, "resend": False}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    await gateway.interrupt_session(session["id"])
+    # The second pass opens, then its stream drops with nobody asking.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert not any(e.get("stopped_on_request") for e in events)
