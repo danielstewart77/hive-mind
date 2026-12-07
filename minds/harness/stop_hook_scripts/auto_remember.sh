@@ -410,15 +410,21 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     # a handover was judged when it happened, and one that size is more than
     # the judging model can read: it answered nothing at all. Only that exact
     # join is cut, so a message with no handover is judged as it always was.
+    # A new conversation's first message has recalled memory between the rule
+    # and the dated line, and that is the same join.
     # By file: a handover is longer than one argument may be.
     if [ -n "$USER_TEXT" ]; then
         printf '%s' "$USER_TEXT" > "$RUN_DIR/user.txt"
         _OWN_WORDS=$(jq -rn --rawfile t "$RUN_DIR/user.txt" '
-            def joined: "\n\n---\n\n\\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at [0-9]{1,2}:[0-9]{2} [AP]M [^\\]\n]*\\]\n";
+            def joined: "\n\n---\n\n(<context from memory>\n(.|\n)*?\n</context from memory>\n\n)?\\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at [0-9]{1,2}:[0-9]{2} [AP]M [^\\]\n]*\\]\n";
             $t | . as $all | ([match(joined; "g")] | last) as $m
             | if $m then "cut\n" + $all[($m.offset + $m.length):] else "whole" end' 2>/dev/null)
         case "$_OWN_WORDS" in
             cut*) USER_TEXT=${_OWN_WORDS#cut}; USER_TEXT=${USER_TEXT#$'\n'} ;;
+            whole) ;;
+            # Neither answer is the looking itself failing. The message is
+            # judged as it came, and the record says a handover may be in it.
+            *) _hook_log "the last message could not be searched for a handover, so it is judged whole" ;;
         esac
         rm -f "$RUN_DIR/user.txt"
     fi

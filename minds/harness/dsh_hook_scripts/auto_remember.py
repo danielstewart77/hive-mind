@@ -136,9 +136,11 @@ def _text(entry: dict) -> str:
 
 
 #: Where a handover ends and what the person said begins: the rule the mind
-#: server puts after a handover, then the gateway's dated line.
+#: server puts after a handover, then the gateway's dated line (with recalled
+#: memory between them on a new conversation's first message).
 _HANDOVER_JOIN = re.compile(
-    r"\n\n---\n\n\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at "
+    r"\n\n---\n\n(?:<context from memory>\n[\s\S]*?\n</context from memory>\n\n)?"
+    r"\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at "
     r"[0-9]{1,2}:[0-9]{2} [AP]M [^\]\n]*\]\n")
 
 
