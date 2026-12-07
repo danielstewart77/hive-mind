@@ -422,6 +422,23 @@ async def _deliver(bot, chat_id: int, text: str) -> bool:
 # is killed with the message in its hands and nothing written anywhere.
 _PLACEHOLDER_WINDOW_S = 15.0
 _PLACEHOLDER_BACKOFF_S = 1.0
+# One attempt is cut off here. The library's own limits are ten and twenty
+# seconds, so on a network that hangs rather than fails a single attempt
+# would outlast the whole window.
+_PLACEHOLDER_ATTEMPT_S = 5.0
+_tellings: set[asyncio.Task] = set()
+
+
+def _tell_later(bot, chat_id: int, text: str) -> None:
+    """Put ``text`` in front of the person through `_deliver`, off the handler.
+
+    `_deliver` tries three times and each try may wait out the library's
+    limits, a minute in all on a network that hangs. Awaited inside a handler
+    that is the chat's lock held for a minute to say that something failed.
+    """
+    task = asyncio.ensure_future(_deliver(bot, chat_id, text))
+    _tellings.add(task)
+    task.add_done_callback(_tellings.discard)
 #: How much of a lost message is quoted back, so the person knows which one.
 _LOST_EXCERPT_CHARS = 120
 
@@ -436,7 +453,7 @@ def _is_passing_send_failure(exc: BaseException) -> bool:
     return isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
 
 
-async def _report_lost(bot, chat_id: int, what: str, content: str, why: BaseException | str) -> None:
+def _report_lost(bot, chat_id: int, what: str, content: str, why: BaseException | str) -> None:
     """Say that a received message never reached the mind: to the log, as an
     error, and to the person, on the chat it came from.
 
@@ -452,7 +469,7 @@ async def _report_lost(bot, chat_id: int, what: str, content: str, why: BaseExce
     if len(excerpt) > _LOST_EXCERPT_CHARS:
         excerpt = excerpt[:_LOST_EXCERPT_CHARS] + "…"
     quoted = f': "{excerpt}"' if excerpt else ""
-    await _deliver(
+    _tell_later(
         bot, chat_id,
         f"⚠ Not delivered. I could not reach Telegram to start an answer, so {what} "
         f"never reached the mind{quoted}. Please send it again.",
@@ -471,7 +488,8 @@ async def _open_answer(send, bot, chat_id: int, what: str, content: str):
     attempt = 0
     while True:
         try:
-            return await send()
+            left = max(deadline - time.monotonic(), 0.05)
+            return await asyncio.wait_for(send(), timeout=min(_PLACEHOLDER_ATTEMPT_S, left))
         except asyncio.CancelledError:
             # The bot is stopping with the message in its hands. Nothing can
             # be sent now; the log is the one place left to say so.
@@ -482,16 +500,21 @@ async def _open_answer(send, bot, chat_id: int, what: str, content: str):
             )
             raise
         except RetryAfter as exc:
-            wait = float(getattr(exc, "retry_after", 1) or 1)
+            asked = getattr(exc, "retry_after", 1) or 1
+            # A number of seconds, or a timedelta when the library is told to
+            # give one.
+            wait = asked.total_seconds() if hasattr(asked, "total_seconds") else float(asked)
             last: BaseException = exc
         except Exception as exc:  # noqa: BLE001
-            if not _is_passing_send_failure(exc):
+            # `wait_for` running out is the attempt hanging: the network, as
+            # surely as a refused connection is.
+            if not (_is_passing_send_failure(exc) or isinstance(exc, asyncio.TimeoutError)):
                 raise
             attempt += 1
             wait = _PLACEHOLDER_BACKOFF_S * attempt
             last = exc
         if time.monotonic() + wait >= deadline:
-            await _report_lost(bot, chat_id, what, content, last)
+            _report_lost(bot, chat_id, what, content, last)
             return None
         await asyncio.sleep(wait)
 
@@ -1858,11 +1881,15 @@ async def cmd_skill(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     lock = get_lock(chat_id)
     async with lock:
-        sent = await update.message.reply_text("\u2026")
-        final_chunks = await _stream_to_message(
-            sent, update.effective_user.id, chat_id, prompt,
-            voice=ALWAYS_VOICE, chat=update.effective_chat,
+        sent = await _open_answer(
+            lambda: update.message.reply_text("\u2026"),
+            update.get_bot(), chat_id, "your skill command", prompt,
         )
+        if sent is not None:
+            final_chunks = await _stream_to_message(
+                sent, update.effective_user.id, chat_id, prompt,
+                voice=ALWAYS_VOICE, chat=update.effective_chat,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1947,9 +1974,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         pos = queue.qsize() + 1
         await queue.put(content)
-        # Through `_deliver`: the message is already queued, and a failed
-        # acknowledgement must not read as a failed message.
-        await _reply_chunked(update, f"Still processing — yours is queued (#{pos}).")
+        # Through `_deliver`, off this handler: the message is already
+        # queued, and a failed acknowledgement must not read as a failed
+        # message.
+        _tell_later(update.get_bot(), chat_id, f"Still processing — yours is queued (#{pos}).")
         return
 
     async with lock:
@@ -1966,7 +1994,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             log.exception("Error processing message in chat %s", chat_id)
             err = f"⚠ {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-            await _deliver(update.get_bot(), chat_id, err)
+            _tell_later(update.get_bot(), chat_id, err)
 
 
         # Drain queue in a loop — new messages may arrive during batch processing
@@ -1993,7 +2021,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await _deliver(update.get_bot(), chat_id, err)
+                _tell_later(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------
@@ -2023,7 +2051,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lock = get_lock(chat_id)
 
     if lock.locked():
-        await _reply_chunked(update, "Still processing your previous message — yours is queued and will follow.")
+        _tell_later(update.get_bot(), chat_id, "Still processing your previous message — yours is queued and will follow.")
 
     async with lock:
         try:
@@ -2075,7 +2103,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
         except Exception:
             log.exception("Error processing photo in chat %s", chat_id)
-            await _deliver(
+            _tell_later(
                 update.get_bot(), chat_id,
                 f"⚠ image {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500],
             )
@@ -2117,7 +2145,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if _is_passing_send_failure(exc):
             # The audio never came down from Telegram, twice. Nothing was
             # transcribed, and saying it could not be is the wrong failure.
-            await _report_lost(update.get_bot(), chat_id, "your voice message", "", exc)
+            _report_lost(update.get_bot(), chat_id, "your voice message", "", exc)
         else:
             await _reply_chunked(update, "Couldn't transcribe your audio.")
         return
@@ -2138,7 +2166,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         pos = queue.qsize() + 1
         await queue.put(text)
-        await _reply_chunked(update, f"Still processing — yours is queued (#{pos}).")
+        _tell_later(update.get_bot(), chat_id, f"Still processing — yours is queued (#{pos}).")
         return
 
     async with lock:
@@ -2155,7 +2183,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             log.exception("Unexpected error in voice handler for chat %s", chat_id)
             err = f"⚠ voice {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-            await _deliver(update.get_bot(), chat_id, err)
+            _tell_later(update.get_bot(), chat_id, err)
 
 
         # Drain queue in a loop — new messages may arrive during batch processing
@@ -2182,7 +2210,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await _deliver(update.get_bot(), chat_id, err)
+                _tell_later(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------
@@ -2215,20 +2243,24 @@ async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_T
     if lock.locked():
         pos = queue.qsize() + 1
         await queue.put(content)
-        await update.message.reply_text(f"Still processing — yours is queued (#{pos}).")
+        _tell_later(update.get_bot(), chat_id, f"Still processing — yours is queued (#{pos}).")
         return
 
     async with lock:
         try:
-            sent = await update.message.reply_text("\u2026")
-            final_chunks = await _stream_to_message(
-                sent, update.effective_user.id, chat_id, content,
-                voice=ALWAYS_VOICE, chat=update.effective_chat,
+            sent = await _open_answer(
+                lambda: update.message.reply_text("\u2026"),
+                update.get_bot(), chat_id, "your command", content,
             )
+            if sent is not None:
+                final_chunks = await _stream_to_message(
+                    sent, update.effective_user.id, chat_id, content,
+                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                )
         except Exception:
             log.exception("Error processing unknown command in chat %s", chat_id)
             err = f"⚠ {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-            await update.message.reply_text(err)
+            _tell_later(update.get_bot(), chat_id, err)
 
 
         # Drain queue in a loop — new messages may arrive during batch processing
@@ -2255,7 +2287,7 @@ async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_T
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await _deliver(update.get_bot(), chat_id, err)
+                _tell_later(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------

@@ -65,6 +65,7 @@ async def _text_arrives(monkeypatch, update, gateway, *, window):
         patch("hive_surfaces.telegram_bot.get_lock", return_value=_lock()),
     ):
         await tb.handle_text(update, context)
+        await asyncio.gather(*tb._tellings)
 
 
 def _lost_events(caplog):
@@ -148,6 +149,10 @@ def _discord_message(replies):
     return message
 
 
+def _reply(message):
+    return lambda: message.reply("\u2026")
+
+
 def _fast(monkeypatch, window):
     monkeypatch.setattr(db, "_PLACEHOLDER_WINDOW_S", window)
     monkeypatch.setattr(db, "_PLACEHOLDER_BACKOFF_S", 0.01)
@@ -160,7 +165,7 @@ async def test_on_discord_the_answer_is_opened_once_a_passing_failure_has_passed
     message = _discord_message([OSError("Name or service not known"),
                                 aiohttp.ClientConnectionError("reset"), opened])
 
-    assert await db._open_answer(message, 77, WORDS) is opened
+    assert await db._open_answer(_reply(message), message.channel, 77, WORDS) is opened
 
 
 async def test_on_discord_a_message_that_cannot_be_delivered_is_told_and_logged_as_an_error(
@@ -170,7 +175,7 @@ async def test_on_discord_a_message_that_cannot_be_delivered_is_told_and_logged_
     message.channel = _Channel(fail_first=2)
 
     with caplog.at_level(logging.INFO):
-        opened = await db._open_answer(message, 77, WORDS)
+        opened = await db._open_answer(_reply(message), message.channel, 77, WORDS)
         await asyncio.gather(*db._notices)
 
     assert opened is None
@@ -178,3 +183,44 @@ async def test_on_discord_a_message_that_cannot_be_delivered_is_told_and_logged_
     assert "Not delivered" in message.channel.sent[0]
     assert f'"{WORDS}"' in message.channel.sent[0]
     assert len(_lost_events(caplog)) == 1
+
+
+async def test_a_send_that_hangs_is_given_up_inside_the_window_and_the_message_reported_lost(
+        monkeypatch):
+    """A network that hangs rather than fails: one attempt must not outlast the
+    window, with the chat's lock held and the service given twenty seconds to
+    stop."""
+    update, gateway = _update(), _Gateway()
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    update.message.reply_text = hang
+    monkeypatch.setattr(tb, "_PLACEHOLDER_ATTEMPT_S", 0.05)
+
+    started = asyncio.get_event_loop().time()
+    await _text_arrives(monkeypatch, update, gateway, window=0.2)
+
+    assert asyncio.get_event_loop().time() - started < 2.0
+    told = update.get_bot.return_value.send_message.call_args_list
+    assert "Not delivered" in told[0].kwargs["text"]
+
+
+async def test_a_slash_command_sent_to_the_mind_is_retried_like_any_other_message(monkeypatch):
+    update, gateway = _update(), _Gateway()
+    update.message.text = "/remember " + WORDS
+    update.message.reply_text = AsyncMock(side_effect=[
+        NetworkError("Name or service not known"), AsyncMock()])
+    monkeypatch.setattr(tb, "_PLACEHOLDER_BACKOFF_S", 0.01)
+    context = MagicMock()
+    context.bot.username = "testbot"
+    with (
+        patch("hive_surfaces.telegram_bot._is_allowed_user", new=AsyncMock(return_value=True)),
+        patch("hive_surfaces.telegram_bot.gateway", gateway),
+        patch("hive_surfaces.telegram_bot.get_lock", return_value=_lock()),
+    ):
+        await tb.handle_unknown_command(update, context)
+
+    assert len(gateway.handed) == 1
+    args, kwargs = gateway.handed[0]
+    assert "/remember " + WORDS in list(args) + list(kwargs.values())

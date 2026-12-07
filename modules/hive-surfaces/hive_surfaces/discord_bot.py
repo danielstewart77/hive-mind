@@ -837,7 +837,12 @@ async def cmd_skill(interaction: discord.Interaction, name: str, args: str = Non
         return
     await interaction.response.defer()
     prompt = f"/{name} {args}" if args else f"/{name}"
-    sent = await interaction.followup.send("\u2026", wait=True)
+    sent = await _open_answer(
+        lambda: interaction.followup.send("\u2026", wait=True),
+        interaction.channel, interaction.channel_id, prompt,
+    )
+    if sent is None:
+        return
     outcome = TurnOutcome()
     response = await _stream_to_message(
         sent, interaction.user.id, interaction.channel_id, prompt, outcome=outcome,
@@ -917,6 +922,9 @@ async def on_ready():
 # and the service is given twenty to stop.
 _PLACEHOLDER_WINDOW_S = 15.0
 _PLACEHOLDER_BACKOFF_S = 1.0
+# One attempt is cut off here: a send that hangs would otherwise outlast the
+# whole window with the channel's lock held.
+_PLACEHOLDER_ATTEMPT_S = 5.0
 _LOST_EXCERPT_CHARS = 120
 # How long a notice the person has not been given is kept trying. This bot
 # has no queue of its own to hand it to, so the trying is done here.
@@ -982,18 +990,20 @@ def _report_lost(channel, channel_id: int, content: str, why: BaseException | st
     )
 
 
-async def _open_answer(message: discord.Message, channel_id: int, content: str):
+async def _open_answer(send, channel, channel_id: int, content: str):
     """Send the message an answer is streamed into, through a passing failure.
 
-    Returns it, or ``None`` when the window closed first: the person's message
-    is then lost and has already been reported as lost. Anything that is not
-    the network is raised as it always was.
+    ``send`` makes one attempt. Returns what it sent, or ``None`` when the
+    window closed first: the person's message is then lost and has already
+    been reported as lost. Anything that is not the network is raised as it
+    always was.
     """
     deadline = time.monotonic() + _PLACEHOLDER_WINDOW_S
     attempt = 0
     while True:
         try:
-            return await message.reply("\u2026")
+            left = max(deadline - time.monotonic(), 0.05)
+            return await asyncio.wait_for(send(), timeout=min(_PLACEHOLDER_ATTEMPT_S, left))
         except asyncio.CancelledError:
             log_event(
                 log, "surface.message.lost", level=logging.ERROR, surface="discord",
@@ -1007,7 +1017,7 @@ async def _open_answer(message: discord.Message, channel_id: int, content: str):
             attempt += 1
             wait = _PLACEHOLDER_BACKOFF_S * attempt
             if time.monotonic() + wait >= deadline:
-                _report_lost(message.channel, channel_id, content, exc)
+                _report_lost(channel, channel_id, content, exc)
                 return None
             await asyncio.sleep(wait)
 
@@ -1049,7 +1059,10 @@ async def on_message(message: discord.Message):
     lock = get_lock(channel_id)
 
     if lock.locked():
-        await message.reply("Still processing your previous message, please wait.")
+        # Kept trying, off this handler: this message is not taken, and a
+        # reply that fails here leaves the person believing it was.
+        _tell_later(message.channel, "Still processing your previous message. This one was "
+                                     "not taken; send it again when I have answered.")
         return
 
     async with lock:
@@ -1063,7 +1076,8 @@ async def on_message(message: discord.Message):
                 for chunk in chunks[1:]:
                     await message.channel.send(chunk)
             else:
-                sent = await _open_answer(message, channel_id, content)
+                sent = await _open_answer(
+                    lambda: message.reply("\u2026"), message.channel, channel_id, content)
                 if sent is not None:
                     outcome = TurnOutcome()
                     response = await _stream_to_message(

@@ -142,10 +142,16 @@ class TestHandleUnknownCommand:
             patch("hive_surfaces.telegram_bot.get_lock", return_value=mock_lock),
             patch("hive_surfaces.telegram_bot.get_queue", return_value=mock_queue),
         ):
+            update.get_bot.return_value.send_message = AsyncMock()
             await handle_unknown_command(update, context)
+            # The acknowledgement goes out through the bot, off the handler,
+            # so a send that fails is retried and then queued, not raised.
+            import asyncio
+            import hive_surfaces.telegram_bot as tb
+            await asyncio.gather(*tb._tellings)
 
-        reply_text_calls = update.message.reply_text.call_args_list
-        assert len(reply_text_calls) == 1
-        msg = reply_text_calls[0][0][0]
+        told = update.get_bot.return_value.send_message.call_args_list
+        assert len(told) == 1
+        msg = told[0].kwargs["text"]
         assert "Still processing" in msg
         assert "queued" in msg
