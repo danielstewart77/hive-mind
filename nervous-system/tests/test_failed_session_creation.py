@@ -103,6 +103,27 @@ def test_success_publishes_only_after_spawn(creation):
     assert creation.rows["previous"]["status"] == "running"
 
 
+def test_cleanup_error_is_logged_without_replacing_spawn_failure(creation, monkeypatch, caplog):
+    failure = sessions.MindSpawnNotStarted("explicit refusal")
+    creation.mgr._spawn.side_effect = failure
+    monkeypatch.setattr(sessions.core, "delete_session", AsyncMock(side_effect=RuntimeError("cleanup broke")))
+    with pytest.raises(sessions.MindSpawnNotStarted) as caught:
+        asyncio.run(creation.create())
+    assert caught.value is failure
+    assert "Failed creation cleanup" in caplog.text
+    assert creation.bindings[("telegram", "123")] == "previous"
+    assert all(row["status"] == "closed" for sid, row in creation.rows.items() if sid != "previous")
+
+
+def test_cleanup_cancellation_keeps_nonrunning_unbound_invariant(creation, monkeypatch):
+    creation.mgr._spawn.side_effect = sessions.MindSpawnNotStarted("explicit refusal")
+    monkeypatch.setattr(sessions.core, "delete_session", AsyncMock(side_effect=asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(creation.create())
+    assert creation.bindings[("telegram", "123")] == "previous"
+    assert all(row["status"] == "closed" for sid, row in creation.rows.items() if sid != "previous")
+
+
 def test_failed_creation_does_not_undo_concurrent_rebind(creation):
     async def spawn(*_args, **_kwargs):
         creation.rows["concurrent"] = {"id": "concurrent", "status": "running"}

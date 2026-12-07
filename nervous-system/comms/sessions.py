@@ -1313,6 +1313,16 @@ class SessionManager:
         # Graph is authoritative; MIND.md soul_seed is one-time bootstrap only
         soul_file = None
 
+        async def _discard_unstarted() -> None:
+            try:
+                await asyncio.wait_for(core.delete_session(session_id), timeout=5)
+            except Exception:
+                # Cleanup failure must not replace the concrete spawn failure.
+                # Cancellation still propagates; either way the durable row
+                # was born closed and unbound, so it cannot strand a live claim.
+                log.exception("Failed creation cleanup for session %s on mind %s; "
+                              "retained closed and unbound", session_id, mind_id)
+
         import aiohttp
         try:
             await self._spawn(
@@ -1329,7 +1339,7 @@ class SessionManager:
                 system_prompt_blocks=system_prompt_blocks,
             )
         except aiohttp.ClientConnectorError as exc:
-            await core.delete_session(session_id)
+            await _discard_unstarted()
             raise MindSpawnNotStarted(
                 f"Mind {mind_id} could not be reached to create session {session_id}"
             ) from exc
@@ -1341,7 +1351,7 @@ class SessionManager:
         except (MindSpawnNotStarted, MindRefusedCredential):
             # Delete only this newly minted row. No binding was changed, so
             # neither the previous conversation nor a concurrent rebind moves.
-            await core.delete_session(session_id)
+            await _discard_unstarted()
             raise
         except (MindCallFailed, asyncio.CancelledError):
             # The POST may have reached the mind. Retain its closed, unbound
