@@ -35,11 +35,31 @@ def creation(monkeypatch):
     async def bind(**fields):
         bindings[(fields["client_type"], fields["client_ref"])] = fields["session_id"]
 
+    async def update_if(sid, expected, **fields):
+        if sid not in rows or any(rows[sid].get(k) != v for k, v in expected.items()):
+            return {"rows": 0}
+        await update(sid, **fields)
+        return {"rows": 1}
+
+    async def bound(surface, ref, **kwargs):
+        sid = bindings.get((surface, ref))
+        return {"session_id": sid} if sid else None
+
+    async def publish(unit, surface, ref, sid, prior):
+        if bindings.get((surface, ref)) != prior:
+            return {"rows": 0}
+        bindings[(surface, ref)] = sid
+        return {"rows": 1}
+
     monkeypatch.setattr(sessions, "_atomically", atomically)
     monkeypatch.setattr(sessions.core, "create_session", insert)
     monkeypatch.setattr(sessions.core, "update_session", update)
     monkeypatch.setattr(sessions.core, "delete_session", delete)
     monkeypatch.setattr(sessions.core, "bind_surface", bind)
+    monkeypatch.setattr(sessions.core, "bound_session", bound)
+    monkeypatch.setattr(sessions.core, "update_session_if", update_if)
+    monkeypatch.setattr(sessions, "_bind_created_if_unchanged", publish)
+    monkeypatch.setattr(mgr, "_get_row", AsyncMock(side_effect=lambda sid: rows.get(sid)))
     monkeypatch.setattr(sessions.core, "get_mind", AsyncMock(return_value={
         "mind_id": "test", "name": "test", "model": "model", "harness": ""}))
     monkeypatch.setattr(mgr, "_refuse_unavailable_harness", AsyncMock())
@@ -87,14 +107,15 @@ def test_unknown_outcome_keeps_closed_unbound_identity_without_retry(creation, f
     with pytest.raises(expected):
         asyncio.run(creation.create())
     fresh = [row for sid, row in creation.rows.items() if sid != "previous"]
-    assert len(fresh) == 1 and fresh[0]["status"] == "closed"
+    assert len(fresh) == 1
+    assert fresh[0]["status"] == ("starting" if isinstance(failure, RuntimeError) and not isinstance(failure, aiohttp.ClientError) else "creation_unknown")
     assert creation.bindings[("telegram", "123")] == "previous"
     assert creation.mgr._spawn.await_count == 1
 
 
 def test_success_publishes_only_after_spawn(creation):
     async def spawn(sid, *_args, **_kwargs):
-        assert creation.rows[sid]["status"] == "closed"
+        assert creation.rows[sid]["status"] == "starting"
         assert creation.bindings[("telegram", "123")] == "previous"
     creation.mgr._spawn.side_effect = spawn
     result = asyncio.run(creation.create())
@@ -112,7 +133,7 @@ def test_cleanup_error_is_logged_without_replacing_spawn_failure(creation, monke
     assert caught.value is failure
     assert "Failed creation cleanup" in caplog.text
     assert creation.bindings[("telegram", "123")] == "previous"
-    assert all(row["status"] == "closed" for sid, row in creation.rows.items() if sid != "previous")
+    assert all(row["status"] == "starting" for sid, row in creation.rows.items() if sid != "previous")
 
 
 def test_cleanup_cancellation_keeps_nonrunning_unbound_invariant(creation, monkeypatch):
@@ -121,7 +142,7 @@ def test_cleanup_cancellation_keeps_nonrunning_unbound_invariant(creation, monke
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(creation.create())
     assert creation.bindings[("telegram", "123")] == "previous"
-    assert all(row["status"] == "closed" for sid, row in creation.rows.items() if sid != "previous")
+    assert all(row["status"] == "starting" for sid, row in creation.rows.items() if sid != "previous")
 
 
 def test_failed_creation_does_not_undo_concurrent_rebind(creation):
@@ -206,8 +227,10 @@ def test_create_api_maps_typed_failure_to_meaningful_503(create_endpoint, failur
                            mind_id="test", name=None, color=None)
     response = asyncio.run(create_endpoint["create_session"](body, object()))
     assert response.status_code == 503
-    assert json.loads(response.body) == {
-        "mind_id": "test", "error": "mind_call_failed", "detail": str(failure)}
+    payload = json.loads(response.body)
+    assert payload["mind_id"] == "test"
+    assert payload["error"] == getattr(failure, "reason", "mind_call_failed")
+    assert str(failure) not in payload["detail"]
 
 
 def test_dns_failure_reaches_api_as_503_and_leaves_no_ghost(creation, create_endpoint):

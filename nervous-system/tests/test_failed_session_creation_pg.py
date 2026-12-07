@@ -31,7 +31,7 @@ def test_creation_failure_and_publication_with_real_persistence(comms_db, varian
 
             async def spawn(sid, *_args, **_kwargs):
                 spawned.append(sid)
-                assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "closed"
+                assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "starting"
                 assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_type='telegram' AND client_ref='123'") == "previous"
                 if variant == "connection":
                     raise aiohttp.ClientConnectorError(
@@ -70,7 +70,7 @@ def test_creation_failure_and_publication_with_real_persistence(comms_db, varian
             elif variant in ("lost_response", "cancel"):
                 assert binding == "previous"
                 assert len(rows) == 2
-                assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "closed"
+                assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "creation_unknown"
             elif variant == "concurrent_rebind":
                 assert binding == "concurrent"
                 assert {row["id"] for row in rows} == {"previous", "concurrent"}
@@ -100,7 +100,8 @@ def test_deferred_binding_races_and_transaction_rollback(comms_db, race):
         release_spawn = asyncio.Event()
         spawned = []
         task = None
-        original_bind = core.bind_surface
+        from comms import sessions
+        original_bind = sessions._bind_created_if_unchanged
         try:
             await register_mind("race-mind", harness="", gateway_url="http://127.0.0.1:9")
             if race != "two_creators_initially_absent":
@@ -117,8 +118,8 @@ def test_deferred_binding_races_and_transaction_rollback(comms_db, race):
                     await release_spawn.wait()
                     raise MindSpawnNotStarted("first creator refused")
 
-            async def bind_then_fail(**kwargs):
-                await original_bind(**kwargs)
+            async def bind_then_fail(*args):
+                await original_bind(*args)
                 raise RuntimeError("injected after binding, before publication commit")
 
             with patch("comms.bootstrap_loader.compose_prompt_blocks", AsyncMock(return_value="soul")), \
@@ -127,12 +128,12 @@ def test_deferred_binding_races_and_transaction_rollback(comms_db, race):
                     patch.object(mgr, "_remember_mind_name", lambda *args: None), \
                     patch.object(mgr, "_names_file_failures", lambda: []):
                 if race == "publication_rollback":
-                    with patch.object(core, "bind_surface", bind_then_fail):
+                    with patch.object(sessions, "_bind_created_if_unchanged", bind_then_fail):
                         with pytest.raises(RuntimeError, match="injected after binding"):
                             await mgr.create_session("telegram", "123", "123", mind_id="race-mind")
                     # UPDATE status and binding share one transaction: neither
                     # half-publishes even after both statements have executed.
-                    assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "closed"
+                    assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "starting"
                     assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='123'") == "prior"
                 else:
                     task = asyncio.create_task(mgr.create_session(
