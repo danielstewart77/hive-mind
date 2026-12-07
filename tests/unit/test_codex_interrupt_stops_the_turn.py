@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import os
 import stat
+import sys
 
 import pytest
 
@@ -72,15 +74,41 @@ async def test_a_codex_interrupt_with_no_turn_running_says_nothing_was_running(c
     assert answer["message"] == "nothing_running"
 
 
-async def test_a_stopped_codex_turn_still_runs_the_rotation_check_as_killed(codex, monkeypatch):
-    calls: list[str] = []
+THREAD_SCRIPT = SCRIPT.replace(
+    "echo '{\"type\":\"item",
+    "echo '{\"type\":\"thread.started\",\"thread_id\":\"thread-under-test\"}'\n"
+    "echo '{\"type\":\"item",
+    1,
+)
 
-    async def hook_process(*args, **kwargs):
-        calls.append(kwargs["error_code"])
+RECORDER = """import json, pathlib, sys
+log = pathlib.Path(sys.argv[1])
+with log.open("a") as out:
+    out.write(sys.stdin.read() + "\\n")
+"""
 
-    # The hook is a process of its own: the place where it stops being ours.
-    monkeypatch.setattr(codex.failed_turn, "run", hook_process)
+
+async def test_a_stopped_codex_turn_runs_the_mind_rotation_check_as_killed_for_its_thread(
+    codex, monkeypatch, tmp_path,
+):
+    # The mind's own registered Stop check is a recorder in a scratch codex
+    # home; the harness's turn, interrupt and failed_turn.run all run for real.
+    home = tmp_path / "codex-home"
+    (home / "hooks").mkdir(parents=True)
+    recorder = home / "hooks" / "rotation_check.py"
+    recorder.write_text(RECORDER)
+    received = tmp_path / "received.jsonl"
+    command = f"{sys.executable} {recorder} {received}"
+    (home / "config.toml").write_text(
+        "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\n"
+        f'type = "command"\ncommand = {json.dumps(command)}\n'
+    )
+    monkeypatch.setattr(codex, "CODEX_HOME", home)
+    (tmp_path / "codex").write_text(THREAD_SCRIPT)
 
     await _stopped_turn(codex)
 
-    assert calls == ["TURN_KILLED"]
+    payloads = [json.loads(line) for line in received.read_text().splitlines()]
+    assert len(payloads) == 1
+    assert payloads[0]["error_code"] == "TURN_KILLED"
+    assert payloads[0]["session_id"] == "thread-under-test"
