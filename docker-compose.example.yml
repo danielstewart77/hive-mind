@@ -154,6 +154,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.voice
+      additional_contexts:
+        # The surfaces are this repository's own modules/hive-surfaces.
+        hive_surfaces: ./modules/hive-surfaces
     container_name: hive-mind-voice
     init: true
     working_dir: /usr/src/app
@@ -190,6 +193,10 @@ services:
       # console's clip picker reports a save that changes nothing audible.
       - COMMS_URL=http://hive-comms:8424
       - COMMS_BEARER_TOKEN=${COMMS_BEARER_TOKEN}
+      # The surfaces version the release names; the server refuses to start on
+      # any other, as the bots do. Set it to the version in
+      # modules/hive-surfaces/pyproject.toml.
+      - HIVE_SURFACES_EXPECTED_VERSION=${HIVE_SURFACES_EXPECTED_VERSION:-}
     deploy:
       resources:
         reservations:
@@ -207,6 +214,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.voice.kokoro
+      additional_contexts:
+        # The surfaces are this repository's own modules/hive-surfaces.
+        hive_surfaces: ./modules/hive-surfaces
     container_name: hive-mind-voice-kokoro
     init: true
     working_dir: /usr/src/app
@@ -248,6 +258,10 @@ services:
       # Legacy per-mind overrides, JSON: {"ada":"af_bella"}. The Mind's own
       # record wins over this; it remains only for a Mind that has chosen none.
       - KOKORO_VOICE_MAP=${KOKORO_VOICE_MAP:-}
+      # The surfaces version the release names; the server refuses to start on
+      # any other, as the bots do. Set it to the version in
+      # modules/hive-surfaces/pyproject.toml.
+      - HIVE_SURFACES_EXPECTED_VERSION=${HIVE_SURFACES_EXPECTED_VERSION:-}
     deploy:
       resources:
         reservations:

@@ -1,0 +1,151 @@
+"""A voice server runs the in-repo surfaces at a named version (story 935).
+
+The heavy speech libraries are mocked so the module imports without a GPU; the
+version check, the start-up and the health answer are the real ones.
+"""
+
+import sys
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+def _can_import(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+
+_NEED_PYDANTIC_MOCK = not _can_import("pydantic")
+
+
+@pytest.fixture(autouse=True)
+def _mock_voice_server_deps(monkeypatch):
+    """Mock heavy deps and force the Kokoro engine before import."""
+    np_mock = MagicMock()
+    np_mock.float32 = "float32"
+    np_mock.ndarray = type("ndarray", (), {})
+    monkeypatch.setitem(sys.modules, "numpy", np_mock)
+
+    torch_mock = MagicMock()
+    torch_mock.cuda.is_available.return_value = False
+    torch_mock.is_tensor.return_value = True
+    monkeypatch.setitem(sys.modules, "torch", torch_mock)
+
+    monkeypatch.setitem(sys.modules, "torchaudio", MagicMock())
+    monkeypatch.setitem(sys.modules, "faster_whisper", MagicMock())
+    monkeypatch.setitem(sys.modules, "soundfile", MagicMock())
+
+    # Mock the kokoro package so importing/loading never touches real weights.
+    kokoro_mod = MagicMock()
+    monkeypatch.setitem(sys.modules, "kokoro", kokoro_mod)
+
+    if _NEED_PYDANTIC_MOCK:
+        pydantic_mock = MagicMock()
+        pydantic_mock.BaseModel = type("BaseModel", (), {})
+        monkeypatch.setitem(sys.modules, "pydantic", pydantic_mock)
+        monkeypatch.setitem(sys.modules, "pydantic_core", MagicMock())
+        fastapi_mock = MagicMock()
+        monkeypatch.setitem(sys.modules, "fastapi", fastapi_mock)
+        monkeypatch.setitem(sys.modules, "fastapi.responses", MagicMock())
+
+    # Force the Kokoro engine — _TTS_ENGINE is read at import time.
+    monkeypatch.setenv("TTS_ENGINE", "kokoro")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    for mod_name in list(sys.modules.keys()):
+        if "voice_server" in mod_name:
+            del sys.modules[mod_name]
+
+
+def _import_voice_server():
+    with patch("ctypes.CDLL", side_effect=OSError("no GPU")):
+        for mod_name in list(sys.modules.keys()):
+            if "voice_server" in mod_name:
+                del sys.modules[mod_name]
+        import voice.voice_server as vs
+        return vs
+
+
+def _start(vs):
+    import asyncio
+
+    from voice.kokoro_pipelines import KokoroPipelines
+
+    vs._KOKORO_PIPELINES = KokoroPipelines("a", factory=lambda code, model=None: MagicMock())
+    vs._kokoro_loaded = False
+    asyncio.run(vs.startup())
+
+
+def test_a_voice_server_on_another_surfaces_version_than_the_release_names_refuses_to_start(
+        monkeypatch) -> None:
+    from surfaces import version
+
+    vs = _import_voice_server()
+    monkeypatch.setenv(version.EXPECT_ENV, "0.0.1-not-this")
+
+    with pytest.raises(version.WrongVersion, match="was not rebuilt"):
+        _start(vs)
+    assert vs._kokoro_loaded is False  # stopped before any model was loaded
+
+
+def test_a_voice_server_logs_the_surfaces_version_it_starts_on(monkeypatch, caplog) -> None:
+    import logging
+
+    from surfaces import version
+
+    vs = _import_voice_server()
+    monkeypatch.setenv(version.EXPECT_ENV, version.installed_version())
+    caplog.set_level(logging.INFO)
+
+    _start(vs)
+
+    assert f"voice server starting on hive-surfaces {version.installed_version()}" in caplog.text
+    assert vs._kokoro_loaded is True
+
+
+def test_a_voice_server_with_no_expected_version_says_it_only_reported_it(
+        monkeypatch, caplog) -> None:
+    import logging
+
+    from surfaces import version
+
+    vs = _import_voice_server()
+    monkeypatch.delenv(version.EXPECT_ENV, raising=False)
+    caplog.set_level(logging.INFO)
+
+    _start(vs)
+
+    assert any(version.EXPECT_ENV in r.getMessage() and "not checked" in r.getMessage()
+               and r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_a_gateway_that_refuses_the_voice_servers_key_is_named_on_health_not_swallowed() -> None:
+    import asyncio
+    import urllib.error
+
+    vs = _import_voice_server()
+
+    def refused(url, token, timeout):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+    vs._MIND_VOICES = vs.MindVoiceResolver("http://comms", "k", fetch=refused)
+    vs._MIND_VOICES.resolve("cypher", env_map={}, default="af_heart")
+
+    health = asyncio.run(vs.health())
+
+    assert "refused this voice server's key" in health["gateway_problem"]
+    assert "401" in health["gateway_problem"]
+
+
+def test_health_names_no_gateway_problem_while_the_listing_reads() -> None:
+    import asyncio
+
+    vs = _import_voice_server()
+    vs._MIND_VOICES = vs.MindVoiceResolver(
+        "http://comms", "k", fetch=lambda url, token, timeout: [{"name": "cypher", "voice": "bm_george"}])
+    vs._MIND_VOICES.resolve("cypher", env_map={}, default="af_heart")
+
+    assert asyncio.run(vs.health())["gateway_problem"] == ""

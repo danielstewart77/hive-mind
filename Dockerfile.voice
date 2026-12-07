@@ -24,12 +24,24 @@ COPY requirements.voice.txt .
 RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.voice.txt
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps chatterbox-tts
 
+# The chat surfaces and the shared gateway client (story 935), from this
+# repository's own modules/hive-surfaces through a named build context, as the
+# bots' image takes them: the commit that built this image names the code the
+# voice server runs, and `python -m surfaces.version` says which version that
+# is. Every build of this Dockerfile needs the context:
+# `additional_contexts: hive_surfaces: ./modules/hive-surfaces` in compose, or
+# `--build-context hive_surfaces=modules/hive-surfaces` on the command line.
+COPY --from=hive_surfaces . /tmp/hive-surfaces
+RUN /opt/venv/bin/pip install --no-cache-dir /tmp/hive-surfaces \
+    && rm -rf /tmp/hive-surfaces
+
 # Build-time validation -- if any voice dep is broken the BUILD fails, not the container.
 # Add new critical imports here whenever new voice deps are introduced.
 RUN /opt/venv/bin/python -c "\
 from chatterbox.tts import ChatterboxTTS; \
 from faster_whisper import WhisperModel; \
 import multipart; \
+import hive_surfaces.gateway_client; \
 print('Voice deps OK')"
 
 RUN chown -R hivemind:hivemind /usr/src/app
