@@ -218,6 +218,24 @@ def test_a_turn_larger_than_one_command_argument_reaches_the_judge_whole_and_is_
     assert not _notes(tmp_path)
 
 
+def test_a_memory_the_model_wrote_longer_than_one_command_argument_is_stored_whole(tmp_path):
+    """What the model writes is as long as the model chose to make it, and it
+    goes to the store the way the turn goes to the model."""
+    prose = "the hive " + "runs on one host and " * (150_000 // 21) + "nothing else"
+    assert len(prose.encode()) > 131_072
+    verdict = {**NO_SAVE, "tech": {**SAVE_TECH["tech"], "prose": prose}}
+    routes = {**WORKING, "/ollama/structured": _verdict_route(verdict),
+              "/memory/store": (200, {"id": 7})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False)
+        end = time.time() + 20
+        while time.time() < end and "/memory/store" not in server.seen:
+            time.sleep(0.1)
+
+    assert json.loads(server.bodies["/memory/store"][0])["content"] == prose
+    assert not _notes(tmp_path)
+
+
 def _curl_that_cannot_start_the_judging_call(tmp_path: Path) -> Path:
     """Every other call goes to the real curl. The judging call ends the way a
     program the system refuses to start ends, which is where the process stops
@@ -263,6 +281,7 @@ def test_a_judging_service_that_answers_an_error_is_named_with_the_status_it_gav
     notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
     assert len(notes) == 1
     assert "answered with an error (HTTP 502)" in notes[0]["reason"]
+    assert '"cause":"answered-error"' in (tmp_path / "log" / "runs.jsonl").read_text()
 
 
 def test_a_model_that_was_reached_and_answered_nothing_usable_is_the_one_blamed(tmp_path):

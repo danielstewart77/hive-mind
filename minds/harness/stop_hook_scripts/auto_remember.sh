@@ -306,9 +306,11 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     ISO_NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     RUN_DIR="$LOG_ROOT/runs/${TS}-${NS}"
     JSONL_LOG="$LOG_ROOT/runs.jsonl"
-    # The run's files hold the turn word for word, and a failed run keeps them.
-    umask 077
     mkdir -p "$RUN_DIR"
+    # The run's files hold the turn word for word, and a failed run keeps
+    # them. Only this folder is closed: the logs and notes beside it keep the
+    # modes whatever reads them expects.
+    chmod 700 "$RUN_DIR" 2>/dev/null
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
 
@@ -557,6 +559,8 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
         exit 0
     fi
     REQ_BYTES=$(wc -c < "$RUN_DIR/ollama-request.json" | tr -d ' ')
+    # The request holds both; a failed run keeps one copy of the turn, not three.
+    rm -f "$RUN_DIR/prompt.txt" "$RUN_DIR/schema.json"
 
     # No -f: the service's own words for an error are the reason, and -f
     # throws them away. curl's complaints go to a file of their own, so they
@@ -576,20 +580,24 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     case "$OLLAMA_HTTP" in ''|*[!0-9]*) OLLAMA_HTTP=0 ;; esac
     if [ $OLLAMA_EXIT -eq 28 ]; then
         JUDGE_CAUSE="no-answer-in-time"
-        JUDGE_WHY="$JUDGE did not answer within 120 seconds"
+        JUDGE_WHY="no answer came from the service in front of $JUDGE within 120 seconds"
     elif [ $OLLAMA_EXIT -eq 5 ] || [ $OLLAMA_EXIT -eq 6 ] || [ $OLLAMA_EXIT -eq 7 ] || [ $OLLAMA_EXIT -eq 35 ]; then
         JUDGE_CAUSE="unreachable"
         JUDGE_WHY="the service in front of $JUDGE could not be reached, so the turn was never judged"
-    elif [ $OLLAMA_EXIT -ge 126 ] || [ $OLLAMA_EXIT -eq 2 ] || [ $OLLAMA_EXIT -eq 3 ] || [ $OLLAMA_EXIT -eq 26 ] || [ $OLLAMA_EXIT -eq 27 ]; then
+    elif [ $OLLAMA_EXIT -eq 23 ]; then
+        # The service answered and this machine could not keep the answer.
+        JUDGE_CAUSE="answer-not-written"
+        JUDGE_WHY="the answer from $JUDGE could not be written on this machine, so the turn was not saved"
+    elif [ $OLLAMA_EXIT -ge 126 ] || [ $OLLAMA_EXIT -eq 1 ] || [ $OLLAMA_EXIT -eq 2 ] || [ $OLLAMA_EXIT -eq 3 ] || [ $OLLAMA_EXIT -eq 26 ] || [ $OLLAMA_EXIT -eq 27 ]; then
         # curl did not run, or could not start or read what it was to send:
         # the request did not get as far as the service.
         JUDGE_CAUSE="not-sent"
-        _CURL_SAID=$(head -c 300 "$RUN_DIR/ollama-curl-error.txt" 2>/dev/null | tr '\n' ' ' | sed -e 's/^.*curl: //' -e 's/ *$//' | cut -c1-90)
+        _CURL_SAID=$(head -c 300 "$RUN_DIR/ollama-curl-error.txt" 2>/dev/null | tr '\n' ' ' | sed -e 's/^.*curl: //' -e 's/^([0-9]*) //' -e 's/ *$//' | cut -c1-90)
         JUDGE_WHY="the request to $JUDGE could not be sent from this machine (${_CURL_SAID:-exit $OLLAMA_EXIT}), so the turn was never judged"
     elif [ $OLLAMA_EXIT -ne 0 ]; then
         JUDGE_CAUSE="connection-failed"
         JUDGE_WHY="the connection to the service in front of $JUDGE failed before an answer arrived whole (curl error $OLLAMA_EXIT)"
-    elif [ "$OLLAMA_HTTP" -ge 400 ]; then
+    elif [ "$OLLAMA_HTTP" -ge 300 ]; then
         JUDGE_CAUSE="answered-error"
         JUDGE_WHY="the service in front of $JUDGE answered with an error (HTTP $OLLAMA_HTTP)"
     fi
@@ -637,11 +645,19 @@ EOF
             --arg dc "$dc" \
             '{content: $c, data_class: $dc, tier: "contextual", mind_id: $a, source: "session"}' \
             > "$RUN_DIR/lucent-request-${branch}.json"
-        local resp exit_code
-        resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
-            -H @<(_lucent_header) -H "Content-Type: application/json" \
-            --data-binary @"$RUN_DIR/lucent-request-${branch}.json" 2>&1)
-        exit_code=$?
+        local resp exit_code unwritten=0
+        if [ ! -s "$RUN_DIR/lucent-request-${branch}.json" ]; then
+            # Nothing to send is not a store that refused.
+            unwritten=1; exit_code=26; resp=""
+        else
+            # curl's complaints go to a file of their own: mixed into the
+            # answer, a warning beside a good save reads as a failed one.
+            resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
+                -H @<(_lucent_header) -H "Content-Type: application/json" \
+                --data-binary @"$RUN_DIR/lucent-request-${branch}.json" \
+                2> "$RUN_DIR/lucent-curl-error-${branch}.txt")
+            exit_code=$?
+        fi
         printf '%s' "$resp" > "$RUN_DIR/lucent-response-${branch}.json"
         local eid dd
         eid=$(printf '%s' "$resp" | jq -r '.id // .existing_id // ""' 2>/dev/null)
@@ -656,7 +672,8 @@ EOF
                 person)   _kind="a memory about a person" ;;
                 *)        _kind="a memory about the system" ;;
             esac
-            if [ $exit_code -ne 0 ]; then _why="the memory store could not be reached or refused the save"
+            if [ $unwritten -eq 1 ]; then _why="the save could not be written on this machine, so it was never sent to the memory store"
+            elif [ $exit_code -ne 0 ]; then _why="the memory store could not be reached or refused the save"
             else _why="the memory store said it saved it but named nothing that was saved"; fi
             _note "$_kind" "$_why"
             SAVE_FAILED=1
@@ -681,7 +698,12 @@ EOF
     P_FITS=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.fits_schema // false' 2>/dev/null)
     P_NAME=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.name // ""' 2>/dev/null)
     P_PROSE=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.prose // ""' 2>/dev/null)
-    if [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ -n "$P_PROSE" ]; then
+    # A name is short. One that is not is the model writing something else
+    # there, and it is the one thing below that still travels as an argument.
+    if [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ ${#P_NAME} -gt 200 ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" --argjson n "${#P_NAME}" \
+            '{ts:$ts, session_id:$sid, status:"discard", branch:"person", reason:"name-too-long", name_chars:$n}')"
+    elif [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ -n "$P_PROSE" ]; then
         # Naive entity_name lookup — proceed only if exactly one Person matches.
         # The name travels in the body — a query string put it in Zeek's
         # http.log, uvicorn's access log and Loki. `-f` so an unreachable or
@@ -725,6 +747,7 @@ EOF
     # --- nothing saved → log + clean up ---
     if [ "$SAVED_ANY" = "0" ] && [ "$SAVE_FAILED" = "0" ]; then
         FB_REASON=$(printf '%s' "$OLLAMA_RESP" | jq -r '.feedback.reason // ""' 2>/dev/null)
+        FB_REASON=${FB_REASON:0:500}
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" --arg rs "$FB_REASON" \
             '{ts:$ts, session_id:$sid, status:"discard", reason:$rs}')"
         rm -rf "$RUN_DIR"
