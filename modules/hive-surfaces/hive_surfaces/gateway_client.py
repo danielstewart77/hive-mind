@@ -51,7 +51,8 @@ class GatewayTurnError(RuntimeError):
     """A turn that did not finish. ``status`` is one of the TURN_* values."""
 
     def __init__(self, status: str, reason: str):
-        super().__init__(f"Turn {status}: {reason}" if reason else f"Turn {status}")
+        super().__init__(f"Turn {status}: {reason}" if reason
+                         else ("Turn stopped on request" if status == TURN_STOPPED else f"Turn {status}"))
         self.status = status
         self.reason = reason
 

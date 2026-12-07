@@ -4609,12 +4609,11 @@ class SessionManager:
         # next turn is not made to read as a stop nobody asked it to have.
         # Keyed by the name the turn took its lock under, which is the one it
         # will look the flag up by.
-        row_id = next(
-            (key for key in (session_id, session["id"])
-             if self._locks.get(key) and self._locks[key].locked()), None)
-        asked = row_id is not None
+        keys = {session_id, session["id"]}
+        asked = any(self._locks.get(k) and self._locks[k].locked() for k in keys)
+        row_id = session["id"]
         if asked:
-            self._interrupts_asked.add(row_id)
+            self._interrupts_asked.update(keys)
         try:
             async with aiohttp.ClientSession() as http:
                 async with http.post(
@@ -4635,7 +4634,7 @@ class SessionManager:
                     result = await resp.json()
         except aiohttp.ClientError as exc:
             if asked:
-                self._interrupts_asked.discard(row_id)
+                self._interrupts_asked.difference_update(keys)
             raise RuntimeError(
                 f"Mind container unreachable for session {session_id}: {exc}"
             ) from exc
@@ -4643,17 +4642,20 @@ class SessionManager:
             # The mind refused it (or this call was cancelled), so nothing was
             # stopped on request and a stream that breaks now is a fault.
             if asked:
-                self._interrupts_asked.discard(row_id)
+                self._interrupts_asked.difference_update(keys)
             raise
 
         if asked and (
             not isinstance(result, dict)
             or result.get("error") or result.get("ok") is False
-            or result.get("message") == "nothing_running"
+            # Only a mind that says it stopped something counts: Claude's
+            # SIGINT answers with no message, dsh with "interrupted". Codex's
+            # per-turn harness answers "codex_per_turn" and stops nothing.
+            or result.get("message") not in (None, "interrupted")
         ):
             # The mind did not stop anything, so a stream that breaks after
             # this is a fault and must not be told as a stop asked for.
-            self._interrupts_asked.discard(row_id)
+            self._interrupts_asked.difference_update(keys)
 
         # The interrupted subprocess is no longer trustworthy. Remove the live
         # process so the next message respawns cleanly against the saved thread.
