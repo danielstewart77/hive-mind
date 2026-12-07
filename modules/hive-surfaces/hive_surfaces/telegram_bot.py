@@ -20,7 +20,7 @@ import aiohttp
 from telegram import ForceReply, Update
 from telegram.constants import ChatAction
 from telegram.error import (
-    BadRequest, ChatMigrated, Forbidden, NetworkError, TimedOut,
+    BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter, TimedOut,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -401,6 +401,99 @@ async def _deliver(bot, chat_id: int, text: str) -> bool:
     # would repeat the part the operator already has.
     proactive.enqueue(chat_id, "".join(chunks[sent:]))
     return False
+
+
+# ---------------------------------------------------------------------------
+# A message that was received is never dropped silently
+# ---------------------------------------------------------------------------
+# Every turn opens by sending "…", the message the answer is streamed into,
+# and only then is the person's message handed to the mind. On 2026-12-07 a
+# name lookup failed at the instant that send was made: the handler's own
+# error reply failed the same way, the global handler logged it at INFO as a
+# transient network error, and a message Daniel had sent reached nobody. He
+# was told nothing ("did you get that last message? you didn't respond").
+#
+# So the send is retried through a passing failure. When it still cannot be
+# made, the message is lost and is said to be: an ERROR in the log, and a
+# notice to the person through `_deliver`, which keeps trying for hours.
+#
+# Fifteen seconds, not minutes. The chat's lock is held throughout, and the
+# service is given twenty seconds to stop: a handler still retrying past that
+# is killed with the message in its hands and nothing written anywhere.
+_PLACEHOLDER_WINDOW_S = 15.0
+_PLACEHOLDER_BACKOFF_S = 1.0
+#: How much of a lost message is quoted back, so the person knows which one.
+_LOST_EXCERPT_CHARS = 120
+
+
+def _is_passing_send_failure(exc: BaseException) -> bool:
+    """Whether a failed send is the network, and so worth making again.
+
+    `BadRequest` is a `NetworkError` in this library and is nothing of the
+    kind: it is Telegram answering that the request is wrong, and it will
+    answer the same way every time.
+    """
+    return isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+
+
+async def _report_lost(bot, chat_id: int, what: str, content: str, why: BaseException | str) -> None:
+    """Say that a received message never reached the mind: to the log, as an
+    error, and to the person, on the chat it came from.
+
+    The log line carries no words of the message. The notice quotes its
+    opening, because by the time it arrives the person may have sent others.
+    """
+    log_event(
+        log, "surface.message.lost", level=logging.ERROR, surface="telegram",
+        client_ref=chat_id, what=what, content_chars=len(content),
+        error=f"{type(why).__name__}: {why}" if isinstance(why, BaseException) else str(why),
+    )
+    excerpt = " ".join(content.split())
+    if len(excerpt) > _LOST_EXCERPT_CHARS:
+        excerpt = excerpt[:_LOST_EXCERPT_CHARS] + "…"
+    quoted = f': "{excerpt}"' if excerpt else ""
+    await _deliver(
+        bot, chat_id,
+        f"⚠ Not delivered. I could not reach Telegram to start an answer, so {what} "
+        f"never reached the mind{quoted}. Please send it again.",
+    )
+
+
+async def _open_answer(send, bot, chat_id: int, what: str, content: str):
+    """Send the message an answer is streamed into, through a passing failure.
+
+    ``send`` makes one attempt. Returns the message it sent, or ``None`` when
+    the window closed first: the person's message is then lost, and has
+    already been reported as lost. Anything that is not the network is raised
+    as it always was.
+    """
+    deadline = time.monotonic() + _PLACEHOLDER_WINDOW_S
+    attempt = 0
+    while True:
+        try:
+            return await send()
+        except asyncio.CancelledError:
+            # The bot is stopping with the message in its hands. Nothing can
+            # be sent now; the log is the one place left to say so.
+            log_event(
+                log, "surface.message.lost", level=logging.ERROR, surface="telegram",
+                client_ref=chat_id, what=what, content_chars=len(content),
+                error="the bot was stopped while still trying to reach Telegram",
+            )
+            raise
+        except RetryAfter as exc:
+            wait = float(getattr(exc, "retry_after", 1) or 1)
+            last: BaseException = exc
+        except Exception as exc:  # noqa: BLE001
+            if not _is_passing_send_failure(exc):
+                raise
+            attempt += 1
+            wait = _PLACEHOLDER_BACKOFF_S * attempt
+            last = exc
+        if time.monotonic() + wait >= deadline:
+            await _report_lost(bot, chat_id, what, content, last)
+            return None
+        await asyncio.sleep(wait)
 
 
 # ---------------------------------------------------------------------------
@@ -1854,20 +1947,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         pos = queue.qsize() + 1
         await queue.put(content)
-        await update.message.reply_text(f"Still processing — yours is queued (#{pos}).")
+        # Through `_deliver`: the message is already queued, and a failed
+        # acknowledgement must not read as a failed message.
+        await _reply_chunked(update, f"Still processing — yours is queued (#{pos}).")
         return
 
     async with lock:
         try:
-            sent = await update.message.reply_text("\u2026")
-            final_chunks = await _stream_to_message(
-                sent, update.effective_user.id, chat_id, content,
-                voice=ALWAYS_VOICE, chat=update.effective_chat,
+            sent = await _open_answer(
+                lambda: update.message.reply_text("\u2026"),
+                update.get_bot(), chat_id, "your message", content,
             )
+            if sent is not None:
+                final_chunks = await _stream_to_message(
+                    sent, update.effective_user.id, chat_id, content,
+                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                )
         except Exception:
             log.exception("Error processing message in chat %s", chat_id)
             err = f"⚠ {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-            await update.message.reply_text(err)
+            await _deliver(update.get_bot(), chat_id, err)
 
 
         # Drain queue in a loop — new messages may arrive during batch processing
@@ -1876,16 +1975,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             while not queue.empty():
                 queued.append(queue.get_nowait())
             batch = _format_queue_batch(queued)
+            # The queued messages are out of the queue and exist nowhere
+            # else, so a batch that cannot be started is every one of them
+            # lost, and is reported as that many.
+            waiting = ("the message you sent while I was busy" if len(queued) == 1
+                       else f"the {len(queued)} messages you sent while I was busy")
             try:
-                sent2 = await update.effective_chat.send_message("\u2026")
-                final_chunks2 = await _stream_to_message(
-                    sent2, update.effective_user.id, chat_id, batch,
-                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                sent2 = await _open_answer(
+                    lambda: update.effective_chat.send_message("\u2026"),
+                    update.get_bot(), chat_id, waiting, " / ".join(queued),
                 )
+                if sent2 is not None:
+                    final_chunks2 = await _stream_to_message(
+                        sent2, update.effective_user.id, chat_id, batch,
+                        voice=ALWAYS_VOICE, chat=update.effective_chat,
+                    )
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await update.effective_chat.send_message(err)
+                await _deliver(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------
@@ -1915,7 +2023,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lock = get_lock(chat_id)
 
     if lock.locked():
-        await update.message.reply_text("Still processing your previous message — yours is queued and will follow.")
+        await _reply_chunked(update, "Still processing your previous message — yours is queued and will follow.")
 
     async with lock:
         try:
@@ -1956,15 +2064,20 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # that is belongs to the mind, not to the surface.
             content_with_path = f"{content}\n\n[image saved to {relative}]"
 
-            sent = await update.message.reply_text("\u2026")
-            final_chunks = await _stream_to_message(
-                sent, update.effective_user.id, chat_id, content_with_path, images=images,
-                voice=ALWAYS_VOICE, chat=update.effective_chat,
+            sent = await _open_answer(
+                lambda: update.message.reply_text("\u2026"),
+                update.get_bot(), chat_id, "your photo", content,
             )
+            if sent is not None:
+                final_chunks = await _stream_to_message(
+                    sent, update.effective_user.id, chat_id, content_with_path, images=images,
+                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                )
         except Exception:
             log.exception("Error processing photo in chat %s", chat_id)
-            await update.message.reply_text(
-                f"⚠ image {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
+            await _deliver(
+                update.get_bot(), chat_id,
+                f"⚠ image {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500],
             )
 
 
@@ -1999,9 +2112,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.sleep(1.0)
             ogg_bytes = await _fetch_voice_bytes()
         text = await _stt(ogg_bytes)
-    except Exception:
+    except Exception as exc:
         log.exception("STT failed in chat %s", chat_id)
-        await update.message.reply_text("Couldn't transcribe your audio.")
+        if _is_passing_send_failure(exc):
+            # The audio never came down from Telegram, twice. Nothing was
+            # transcribed, and saying it could not be is the wrong failure.
+            await _report_lost(update.get_bot(), chat_id, "your voice message", "", exc)
+        else:
+            await _reply_chunked(update, "Couldn't transcribe your audio.")
         return
 
     log.info("STT: %r", text[:80])
@@ -2020,20 +2138,24 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         pos = queue.qsize() + 1
         await queue.put(text)
-        await update.message.reply_text(f"Still processing — yours is queued (#{pos}).")
+        await _reply_chunked(update, f"Still processing — yours is queued (#{pos}).")
         return
 
     async with lock:
         try:
-            sent = await update.message.reply_text("\u2026")
-            final_chunks = await _stream_to_message(
-                sent, update.effective_user.id, chat_id, text,
-                voice=True, chat=update.effective_chat,
+            sent = await _open_answer(
+                lambda: update.message.reply_text("\u2026"),
+                update.get_bot(), chat_id, "your voice message", text,
             )
+            if sent is not None:
+                final_chunks = await _stream_to_message(
+                    sent, update.effective_user.id, chat_id, text,
+                    voice=True, chat=update.effective_chat,
+                )
         except Exception:
             log.exception("Unexpected error in voice handler for chat %s", chat_id)
             err = f"⚠ voice {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-            await update.message.reply_text(err)
+            await _deliver(update.get_bot(), chat_id, err)
 
 
         # Drain queue in a loop — new messages may arrive during batch processing
@@ -2042,16 +2164,25 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             while not queue.empty():
                 queued.append(queue.get_nowait())
             batch = _format_queue_batch(queued)
+            # The queued messages are out of the queue and exist nowhere
+            # else, so a batch that cannot be started is every one of them
+            # lost, and is reported as that many.
+            waiting = ("the message you sent while I was busy" if len(queued) == 1
+                       else f"the {len(queued)} messages you sent while I was busy")
             try:
-                sent2 = await update.effective_chat.send_message("\u2026")
-                final_chunks2 = await _stream_to_message(
-                    sent2, update.effective_user.id, chat_id, batch,
-                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                sent2 = await _open_answer(
+                    lambda: update.effective_chat.send_message("\u2026"),
+                    update.get_bot(), chat_id, waiting, " / ".join(queued),
                 )
+                if sent2 is not None:
+                    final_chunks2 = await _stream_to_message(
+                        sent2, update.effective_user.id, chat_id, batch,
+                        voice=ALWAYS_VOICE, chat=update.effective_chat,
+                    )
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await update.effective_chat.send_message(err)
+                await _deliver(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------
@@ -2106,16 +2237,25 @@ async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_T
             while not queue.empty():
                 queued.append(queue.get_nowait())
             batch = _format_queue_batch(queued)
+            # The queued messages are out of the queue and exist nowhere
+            # else, so a batch that cannot be started is every one of them
+            # lost, and is reported as that many.
+            waiting = ("the message you sent while I was busy" if len(queued) == 1
+                       else f"the {len(queued)} messages you sent while I was busy")
             try:
-                sent2 = await update.effective_chat.send_message("\u2026")
-                final_chunks2 = await _stream_to_message(
-                    sent2, update.effective_user.id, chat_id, batch,
-                    voice=ALWAYS_VOICE, chat=update.effective_chat,
+                sent2 = await _open_answer(
+                    lambda: update.effective_chat.send_message("\u2026"),
+                    update.get_bot(), chat_id, waiting, " / ".join(queued),
                 )
+                if sent2 is not None:
+                    final_chunks2 = await _stream_to_message(
+                        sent2, update.effective_user.id, chat_id, batch,
+                        voice=ALWAYS_VOICE, chat=update.effective_chat,
+                    )
             except Exception:
                 log.exception("Error processing queued batch in chat %s", chat_id)
                 err = f"⚠ queued-batch {type(_exc:=sys.exc_info()[1]).__name__}: {_exc}"[:3500]
-                await update.effective_chat.send_message(err)
+                await _deliver(update.get_bot(), chat_id, err)
 
 
 # ---------------------------------------------------------------------------

@@ -904,6 +904,114 @@ async def on_ready():
     log.info("Allowed users: %s", config.discord_allowed_users)
 
 
+# ---------------------------------------------------------------------------
+# A message that was received is never dropped silently
+# ---------------------------------------------------------------------------
+# The same fault the Telegram bot had (2026-12-07): the turn opens by sending
+# "…", and a send that failed on the network took the person's message with
+# it. discord.py retries a rate limit and a server error by itself; a name
+# lookup or a connection that fails is raised straight out, and the reply in
+# the handler's `except` then fails the same way.
+#
+# Fifteen seconds for the same reason as there: the channel's lock is held,
+# and the service is given twenty to stop.
+_PLACEHOLDER_WINDOW_S = 15.0
+_PLACEHOLDER_BACKOFF_S = 1.0
+_LOST_EXCERPT_CHARS = 120
+# How long a notice the person has not been given is kept trying. This bot
+# has no queue of its own to hand it to, so the trying is done here.
+_NOTICE_ATTEMPTS = 60
+_NOTICE_INTERVAL_S = 30.0
+_notices: set[asyncio.Task] = set()
+
+
+def _is_passing_send_failure(exc: BaseException) -> bool:
+    """Whether a failed send is the network, and so worth making again."""
+    if isinstance(exc, (discord.Forbidden, discord.NotFound)):
+        return False
+    if isinstance(exc, discord.HTTPException):
+        return exc.status >= 500 or exc.status == 429
+    return isinstance(exc, (aiohttp.ClientError, OSError, asyncio.TimeoutError))
+
+
+async def _tell(channel, text: str) -> None:
+    """Put ``text`` on the channel, trying until it lands or the tries run out."""
+    last: BaseException | None = None
+    for attempt in range(_NOTICE_ATTEMPTS):
+        try:
+            await channel.send(text)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if not _is_passing_send_failure(exc):
+                break
+            await asyncio.sleep(_PLACEHOLDER_BACKOFF_S if attempt == 0 else _NOTICE_INTERVAL_S)
+    log_event(
+        log, "surface.delivery.failed", level=logging.ERROR, surface="discord",
+        client_ref=getattr(channel, "id", None), error=f"{type(last).__name__}: {last}",
+        content_chars=len(text),
+    )
+
+
+def _tell_later(channel, text: str) -> None:
+    """Start telling the channel, without holding the caller to the wait."""
+    task = asyncio.ensure_future(_tell(channel, text))
+    _notices.add(task)
+    task.add_done_callback(_notices.discard)
+
+
+def _report_lost(channel, channel_id: int, content: str, why: BaseException | str) -> None:
+    """Say that a received message never reached the mind: to the log, as an
+    error with none of its words, and to the person, on the channel it came
+    from, quoting its opening so they know which one."""
+    log_event(
+        log, "surface.message.lost", level=logging.ERROR, surface="discord",
+        client_ref=channel_id, content_chars=len(content),
+        error=f"{type(why).__name__}: {why}" if isinstance(why, BaseException) else str(why),
+    )
+    excerpt = " ".join(content.split())
+    if len(excerpt) > _LOST_EXCERPT_CHARS:
+        excerpt = excerpt[:_LOST_EXCERPT_CHARS] + "…"
+    quoted = f': "{excerpt}"' if excerpt else ""
+    _tell_later(
+        channel,
+        "⚠ Not delivered. I could not reach Discord to start an answer, so your message "
+        f"never reached the mind{quoted}. Please send it again.",
+    )
+
+
+async def _open_answer(message: discord.Message, channel_id: int, content: str):
+    """Send the message an answer is streamed into, through a passing failure.
+
+    Returns it, or ``None`` when the window closed first: the person's message
+    is then lost and has already been reported as lost. Anything that is not
+    the network is raised as it always was.
+    """
+    deadline = time.monotonic() + _PLACEHOLDER_WINDOW_S
+    attempt = 0
+    while True:
+        try:
+            return await message.reply("\u2026")
+        except asyncio.CancelledError:
+            log_event(
+                log, "surface.message.lost", level=logging.ERROR, surface="discord",
+                client_ref=channel_id, content_chars=len(content),
+                error="the bot was stopped while still trying to reach Discord",
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not _is_passing_send_failure(exc):
+                raise
+            attempt += 1
+            wait = _PLACEHOLDER_BACKOFF_S * attempt
+            if time.monotonic() + wait >= deadline:
+                _report_lost(message.channel, channel_id, content, exc)
+                return None
+            await asyncio.sleep(wait)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.id == bot.user.id:
@@ -955,19 +1063,21 @@ async def on_message(message: discord.Message):
                 for chunk in chunks[1:]:
                     await message.channel.send(chunk)
             else:
-                async with message.channel.typing():
-                    sent = await message.reply("\u2026")
-                outcome = TurnOutcome()
-                response = await _stream_to_message(
-                    sent, message.author.id, channel_id, content, outcome=outcome,
-                )
-                if outcome.finished:
-                    speak_reply(message.channel, response)
-                    await _play_tts_for_member(message.author, response)
+                sent = await _open_answer(message, channel_id, content)
+                if sent is not None:
+                    outcome = TurnOutcome()
+                    response = await _stream_to_message(
+                        sent, message.author.id, channel_id, content, outcome=outcome,
+                    )
+                    if outcome.finished:
+                        speak_reply(message.channel, response)
+                        await _play_tts_for_member(message.author, response)
 
         except Exception:
             log.exception("Error processing message in channel %s", channel_id)
-            await message.reply("Something went wrong. Try again or use /clear.")
+            # Kept trying, off this handler: a reply that fails here is how
+            # the person ends up told nothing at all.
+            _tell_later(message.channel, "Something went wrong. Try again or use /clear.")
 
 
 # ---------------------------------------------------------------------------
