@@ -224,7 +224,8 @@ def _stamp(line: str, turn_id: str | None) -> str:
         return line
     if not isinstance(parsed, dict):
         return line
-    if "sessionId" in parsed or isinstance(parsed.get("message"), str):
+    if ("sessionId" in parsed or isinstance(parsed.get("message"), str)
+            or "tool" in parsed or "tool_done" in parsed):
         parsed["id"] = turn_id
         return json.dumps(parsed) + "\n"
     return line
@@ -2480,3 +2481,70 @@ async def test_a_turn_the_gateway_cannot_say_the_roles_for_is_not_spawned(dsh, m
 
     assert spawn.calls == []
     assert _result(events).get("is_error") is True
+
+
+@pytest.mark.parametrize("owner,unsolicited", [(None, False), ("retired", False),
+                                              ("new", True), ([], False), ("", False)])
+async def test_resident_unknown_tool_owner_never_moves_new_watchdog(dsh, owner, unsolicited):
+    proc = _FakeProc([], ready=False)
+    resident = dsh._Resident(proc, "create", {})
+    queue = asyncio.Queue()
+    resident.current = queue
+    resident.waiting["new"] = queue
+    clock = _Clock()
+    progress = dsh.TurnProgress(5, reports_done=True, clock=clock)
+    clock.now += 4
+    for payload in ({"tool": {"id": "old-call", "name": "bash", "limitMs": 999999}},
+                    {"tool_done": {"id": "old-call"}}):
+        if owner is not None:
+            payload["id"] = owner
+        payload["unsolicited"] = unsolicited
+        proc.stdout.feed(json.dumps(payload))
+    proc.stdout.eof()
+    await dsh._resident_reader(resident, {})
+    assert queue.get_nowait() == {"kind": "closed"}
+    assert queue.empty()
+    clock.now += 1
+    assert progress.stalled()
+
+
+async def test_resident_overlapping_owners_and_retired_tools_are_isolated(dsh):
+    proc = _FakeProc([], ready=False)
+    resident = dsh._Resident(proc, "create", {})
+    old, new = asyncio.Queue(), asyncio.Queue()
+    resident.waiting.update(old=old, new=new)
+    resident.current = new
+    reader = asyncio.create_task(dsh._resident_reader(resident, {}))
+    proc.stdout.feed(_stamp(_call("old-call", "old", 10000), "old"))
+    first = await asyncio.wait_for(old.get(), 1)
+    assert first["id"] == "old" and first["call"]["id"] == "old-call"
+    assert new.empty()
+    resident.waiting.pop("old")
+    proc.stdout.feed(_stamp(_call("old-late", "late", 999999), "old"))
+    proc.stdout.feed(_stamp(_ended("old-call"), "old"))
+    proc.stdout.feed(_stamp(_call("own-call", "own", 10000), "new"))
+    own = await asyncio.wait_for(new.get(), 1)
+    assert own["call"]["id"] == "own-call"
+    assert not own["frame"].get("_observer_only")
+    clock = _Clock()
+    progress = dsh.TurnProgress(5, reports_done=True, clock=clock)
+    progress.call(own["call"])
+    clock.now += 6
+    assert not progress.stalled()
+    proc.stdout.feed(_stamp(_ended("own-call"), "new"))
+    done = await asyncio.wait_for(new.get(), 1)
+    assert done["call_id"] == "own-call"
+    progress.done(done["call_id"])
+    assert "finished 1 command," in progress.describe()
+    clock.now += 5
+    assert progress.stalled()
+    proc.stdout.eof()
+    await reader
+
+
+@pytest.mark.parametrize("payload", [{"delta": {"kind": "text", "text": "late"}},
+                                     {"progress": {"phase": "round", "round": 1}}])
+def test_resident_progress_preserves_explicit_request_id(dsh, payload):
+    payload["id"] = "old"
+    routed = dsh._resident_dispatch(json.dumps(payload))
+    assert routed is not None and routed["id"] == "old"
