@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 import hive_data
 from hive_data import core, sessions_ops, staff, watches
 from hive_data.errors import MissingReference
+from hive_data import errors as data_errors
 from hive_data.rows import UNSET
 
 from comms.dashboard import LiveFeed
@@ -43,7 +44,7 @@ class SenderBusy(RuntimeError):
 
 
 class MindCallFailed(RuntimeError):
-    """A call to a mind did not complete, so its effect did not happen.
+    """A call to a mind did not complete, so its effect is not confirmed.
 
     Distinct from a mind that answered. `release_on_mind` returning False means
     there was nothing to release; this means nobody knows. A caller that reads
@@ -66,6 +67,109 @@ async def _mind_is_cut_off(mind_id: str) -> bool:
     return False
 
 
+class MindSpawnNotStarted(MindCallFailed):
+    """Spawn was refused or never connected; no remote process was accepted.
+
+    ``said`` is the mind's own reason when it gave one, in its words: "codex
+    is not logged in" has a remedy and "refused" does not.
+    """
+    reason = "spawn_refused"
+
+    def __init__(self, message: str = "The mind did not start the session", *,
+                 said: str | None = None):
+        self.said = said
+        super().__init__(f"{message}: {said}" if said else message)
+
+
+class MindUnreachable(MindSpawnNotStarted):
+    reason = "mind_unreachable"
+
+
+class MindSpawnFailed(RuntimeError):
+    """A mind answered the spawn with something other than a started session.
+
+    A plain RuntimeError, and deliberately not a `MindCallFailed`: every
+    caller that respawns a conversation (a turn, a rotation, a switch) lets
+    this through as the failure it is, where a `MindCallFailed` is caught and
+    read as "carry on with what was there". Creating a session is the one
+    caller that reads ``kind``:
+
+    - ``credential``: the mind refused the gateway's credential (401).
+    - ``refused``: refused before anything started (a 4xx, or the preflight's
+      explicit no-start).
+    - ``failed``: any other answer. The harness may be half up.
+
+    ``said`` is the mind's own reason when it gave one.
+    """
+
+    def __init__(self, message: str, *, kind: str, said: str | None = None):
+        self.kind = kind
+        self.said = said
+        super().__init__(f"{message}: {said}" if said else message)
+
+
+class MindCreationPending(MindCallFailed):
+    """Nobody knows whether the mind started this session, and it cannot be asked.
+
+    The request may have reached the mind and nothing came back, so the mind
+    may still be starting the session. The row stays, so the session is not
+    lost if it did start, and is settled by what the mind later says it is
+    running.
+    """
+    reason = "spawn_outcome_unknown"
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        super().__init__("Session creation is not confirmed yet")
+
+
+#: A row whose spawn has not been confirmed. Nothing can be said into one or
+#: changed on one; it can be settled (`reconcile_creation`) and it can be
+#: deleted.
+_CREATION_PENDING = ("starting", "creation_unknown")
+#: How long a `starting` row is a creation still in flight, which nothing
+#: else settles. Three times what the spawn call may take.
+_CREATION_IN_FLIGHT_S = 30.0
+#: How long a mind may still be starting a session nobody heard back about.
+#: The gateway stops waiting after ten seconds and the mind does not: its
+#: handler runs on, and registers the session when the harness is up. Until
+#: this long after the row was written, a mind that does not list the session
+#: has not said the session is not coming.
+_CREATION_SETTLES_AFTER_S = 120.0
+#: How much of a mind's own reason travels on.
+_MIND_SAID_CHARS = 300
+
+
+def _what_the_mind_said(text: str) -> str | None:
+    """The mind's stated reason from a refusal body, or None.
+
+    Only the ``error`` string of a JSON object, and only so much of it: that
+    field is what a mind writes for a person to read. The rest of a body is
+    whatever answered, and is neither shown nor logged.
+    """
+    try:
+        body = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    said = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(said, str) or not said.strip():
+        return None
+    return said.strip()[:_MIND_SAID_CHARS]
+_CREATION_DB_FAILURES = (
+    data_errors.WriteRejected, data_errors.SchemaMismatch,
+    data_errors.Unreachable, data_errors.CredentialRefused,
+    data_errors.DatabaseMissing, data_errors.TimedOut,
+    data_errors.NoConnectionAvailable, data_errors.TransactionAborted,
+)
+
+
+def _refuse_pending_creation(row: dict) -> None:
+    if row.get("status") in _CREATION_PENDING:
+        raise HTTPException(
+            409, "This session's start was never confirmed. Delete it, or settle it "
+                 "with POST /sessions/{id}/reconcile-creation.")
+
+
 class MindRefusedCredential(MindCallFailed):
     """A mind answered, and rejected the credential this gateway presented.
 
@@ -74,6 +178,7 @@ class MindRefusedCredential(MindCallFailed):
     no live terminal, or a mind offering no models. Each of those has a
     remedy, and three of them are remedies applied to the wrong machine.
     """
+    reason = "gateway_credential_refused"
 
 
 class SwitchWontFit(HTTPException):
@@ -203,7 +308,7 @@ if os.environ.get("HOST_SPARK_DIR"):
 # SQLite columns. Handed back as 0/1 so a client comparing with 1 is unchanged.
 _FLAGS = ("terminal_held", "context_has_images")
 # A conversation nobody can type into any more.
-_RETIRED = ("closed", "suspended")
+_RETIRED = ("closed", "suspended", *_CREATION_PENDING)
 
 
 def _session_row(row: dict | None) -> dict | None:
@@ -337,6 +442,30 @@ async def _atomically(work: Any) -> Any:
             return await work(unit)
 
     return await asyncio.create_task(_run())
+
+
+async def _bind_created_if_unchanged(unit, surface, client_ref, session_id, prior_id):
+    """Publish by compare-and-set; never overwrite a newer surface selection.
+
+    An absent key is arbitrated by INSERT ON CONFLICT, not a lock on a
+    nonexistent row. A present predecessor is only an expected value: it is
+    never restored or resurrected. Same-id ABA needs a binding generation and
+    is outside this narrow operation.
+
+    A predecessor that was deleted while the mind was starting took its
+    binding with it, and that is nobody choosing something newer: the key is
+    absent, and is taken the way an absent key is.
+    """
+    absent = ('INSERT INTO core.active_sessions (client_type, client_ref, session_id) '
+              'VALUES ($1,$2,$3) ON CONFLICT (client_type,client_ref) DO NOTHING')
+    if prior_id is None:
+        return await unit.execute(absent, surface, client_ref, session_id)
+    bound = await unit.execute(
+        'UPDATE core.active_sessions SET session_id=$3 WHERE client_type=$1 '
+        'AND client_ref=$2 AND session_id=$4', surface, client_ref, session_id, prior_id)
+    if bound["rows"]:
+        return bound
+    return await unit.execute(absent, surface, client_ref, session_id)
 
 
 def _mind_view(row: dict | None) -> dict | None:
@@ -1237,10 +1366,8 @@ class SessionManager:
         stays unnamed and every picker draws it as the mind's own name. One
         call cannot half-happen.
         """
-        # Both checked before anything is written. The row and its surface
-        # binding go in one unit of work and the harness is spawned after it,
-        # so a value refused any later would have to be refused by undoing a
-        # conversation that already exists.
+        # Both checked before anything is written. Bootstrap precedes the row;
+        # the surface binding is published only after the mind accepts spawn.
         session_name = normalised_name(name)
         session_color = validated_color(color)
         # The mind's preferred model lives in its registration (set from each
@@ -1278,17 +1405,44 @@ class SessionManager:
 
         harness = normalise_harness(mind_row.get("harness"))
 
+        # Bootstrap before persistence: even a programming error or cancellation
+        # here must not replace the surface's existing conversation.
+        # Preserve the mind-name notice composed by the current bootstrap.
+        if mind_row.get("name"):
+            self._remember_mind_name(mind_id, mind_row["name"])
+        system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
+            mind_id=mind_id,
+            mind_name=mind_name,
+            client_ref=client_ref,
+            argv_bound=harness_is_argv_bound(harness),
+            extra_failures=self._names_file_failures(),
+        )
+
+        # An earlier attempt from this address whose start was never confirmed
+        # is settled before another is made. Without this every retry (a
+        # standing wake, a bot, the scheduler) leaves one more such row for
+        # as long as the mind cannot be reached.
+        for unconfirmed in _CREATION_PENDING:
+            for earlier in await sessions_ops.find_sessions(
+                    surfaces=[surface], surface_id=surface_id, mind_id=mind_id,
+                    status=unconfirmed):
+                settled = await self.reconcile_creation(earlier["id"])
+                if settled["outcome"] == "unknown":
+                    raise MindCreationPending(earlier["id"])
+
+        prior_binding = None
+
         async def _write(unit) -> None:
+            nonlocal prior_binding
+            prior_binding = await core.bound_session(surface, client_ref, unit=unit)
             await core.create_session(
                 id=session_id, surface=surface, surface_id=surface_id,
                 mind_id=mind_id, created_at=now, last_active=now,
-                status="running", conversation_id=conversation_id, model=model,
+                # Visible but not usable until acknowledged/reconciled. A
+                # restart must not misrepresent possible remote work as ended.
+                status="starting", conversation_id=conversation_id, model=model,
                 harness=harness or None, conversation_started_at=now,
                 name=session_name, color=session_color, unit=unit,
-            )
-            await core.bind_surface(
-                client_type=surface, client_ref=client_ref,
-                session_id=session_id, unit=unit,
             )
 
         try:
@@ -1300,31 +1454,94 @@ class SessionManager:
         # Graph is authoritative; MIND.md soul_seed is one-time bootstrap only
         soul_file = None
 
-        # A new conversation remembers the mind's name too, and carries the
-        # notice when the remembered names cannot be kept.
-        if mind_row.get("name"):
-            self._remember_mind_name(mind_id, mind_row["name"])
-        system_prompt_blocks = await bootstrap_loader.compose_prompt_blocks(
-            mind_id=mind_id,
-            mind_name=mind_name,
-            client_ref=client_ref,
-            argv_bound=harness_is_argv_bound(harness),
-            extra_failures=self._names_file_failures(),
-        )
+        async def _discard_unstarted() -> None:
+            try:
+                await asyncio.wait_for(core.delete_session(session_id), timeout=5)
+            except Exception as exc:
+                # Cleanup failure must not replace the concrete spawn failure.
+                # Cancellation still propagates. Starting remains discoverable
+                # but blocked; log only type/identity, never driver secret text.
+                log.error("Failed creation cleanup session=%s mind=%s error_type=%s",
+                          session_id, mind_id, type(exc).__name__)
 
-        await self._spawn(
-            session_id,
-            model,
-            resume_sid=conversation_id,
-            surface_prompt=surface_prompt,
-            allowed_directories=allowed_directories,
-            soul_file=soul_file,
-            mind_id=mind_id,
-            client_ref=client_ref,
-            surface=surface,
-            surface_id=surface_id,
-            system_prompt_blocks=system_prompt_blocks,
-        )
+        import aiohttp
+        try:
+            await self._spawn(
+                session_id,
+                model,
+                resume_sid=conversation_id,
+                surface_prompt=surface_prompt,
+                allowed_directories=allowed_directories,
+                soul_file=soul_file,
+                mind_id=mind_id,
+                client_ref=client_ref,
+                surface=surface,
+                surface_id=surface_id,
+                system_prompt_blocks=system_prompt_blocks,
+            )
+        except aiohttp.ClientConnectorError as exc:
+            await _discard_unstarted()
+            raise MindUnreachable("The mind could not be reached") from exc
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            # A timeout or a dropped connection: sent, perhaps, and nothing
+            # came back. The mind's handler does not stop because the gateway
+            # stopped listening, so it may yet finish starting the session.
+            # Telling it to end one it has not registered does nothing, so
+            # the row is kept and settled by what the mind later lists.
+            await self._mark_creation_unknown(session_id)
+            raise MindCreationPending(session_id) from exc
+        except MindSpawnFailed as exc:
+            if exc.kind == "failed":
+                # The mind answered that starting failed, so its handler is
+                # done, and whatever it left half up is ended before the row
+                # goes. If it cannot be told, the row stays.
+                if not await self._ended_on_mind(session_id, mind_id):
+                    await self._mark_creation_unknown(session_id)
+                    raise MindCreationPending(session_id) from exc
+            # Delete only this newly minted row. No binding was changed, so
+            # neither the previous conversation nor a concurrent rebind moves.
+            await _discard_unstarted()
+            if exc.kind == "credential":
+                raise MindRefusedCredential(str(exc)) from exc
+            raise MindSpawnNotStarted(said=exc.said) from exc
+        except asyncio.CancelledError:
+            await self._mark_creation_unknown(session_id)
+            raise
+        except Exception:
+            # Raised before anything was sent: no credential to present, a
+            # mind being renamed, the database failing under the spawn. The
+            # session did not start, and the failure keeps its own meaning.
+            await _discard_unstarted()
+            raise
+
+        async def _publish(unit) -> None:
+            # A successful slow creator must not replace a newer selection.
+            # The one that loses is still a session the mind started: it runs,
+            # answers to its id, and is offered to every picker, like any
+            # conversation no surface is holding.
+            await _bind_created_if_unchanged(
+                unit, surface, client_ref, session_id,
+                prior_binding["session_id"] if prior_binding else None)
+            changed = await core.update_session_if(
+                session_id, expected={"status": "starting"}, status="running", unit=unit)
+            if not changed["rows"]:
+                raise MindCreationPending(session_id)
+
+        try:
+            await _atomically(_publish)
+        except (*_CREATION_DB_FAILURES, MindCreationPending) as exc:
+            if await self._get_row(session_id) is None:
+                # Deleted while the mind was starting it. The mind has
+                # started it by now, so it is told to end it: a 503 naming a
+                # session that no longer exists helps nobody.
+                await self._kill_process(session_id)
+                raise MindSpawnNotStarted(
+                    "The session was deleted while it was starting") from exc
+            await self._mark_creation_unknown(session_id)
+            raise MindCreationPending(session_id) from exc
+        except asyncio.CancelledError:
+            await self._mark_creation_unknown(session_id)
+            raise
         log.info("Created session %s (model=%s, mind=%s, owner=%s)", session_id, model, mind_id, surface_id)
         log_event(
             log, "session.created", session_id=session_id, conversation_id=conversation_id,
@@ -1332,6 +1549,106 @@ class SessionManager:
             client_ref=client_ref,
         )
         return await self._session_dict(session_id)
+
+    async def _mark_creation_unknown(self, session_id: str) -> None:
+        try:
+            await asyncio.wait_for(core.update_session_if(
+                session_id, expected={"status": "starting"}, status="creation_unknown"), 5)
+        except (*_CREATION_DB_FAILURES, asyncio.TimeoutError) as exc:
+            # Do not log driver text: it can contain credentials. A surviving
+            # starting row is equally visible/reconcilable after a DB outage.
+            log.error("Creation state write unavailable session=%s error_type=%s",
+                      session_id, type(exc).__name__)
+
+    async def _ended_on_mind(self, session_id: str, mind_id: str) -> bool:
+        """Ask the mind to end a session; whether the mind says it is gone.
+
+        Ended, or never heard of it. A refusal (401, 503) or a fault is the
+        mind not having ended anything, and no answer is not an answer.
+        """
+        import aiohttp
+        try:
+            mind = await self._get_mind_row(mind_id)
+            headers = await self.mind_auth_headers(mind_id)
+            async with aiohttp.ClientSession() as http:
+                async with http.delete(f"{mind['gateway_url']}/sessions/{session_id}",
+                                       headers=headers,
+                                       timeout=aiohttp.ClientTimeout(total=5)) as response:
+                    await response.read()
+                    if response.status == 404 or 200 <= response.status < 300:
+                        return True
+                    log.warning("Mind %s did not end unconfirmed session %s (HTTP %s)",
+                                mind_id, session_id, response.status)
+                    return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure here is "not ended"
+            log.warning("Could not ask mind %s to end unconfirmed session %s (%s)",
+                        mind_id, session_id, type(exc).__name__)
+            return False
+
+    async def reconcile_creation(self, session_id: str) -> dict:
+        """Settle a session whose start was never confirmed, by asking the mind.
+
+        One bounded query, GET /sessions, the mind's own list of what it is
+        running. Three answers:
+
+        - it lists the session: the session started, and the row says so. It
+          is bound to no surface, and is picked up like any conversation
+          nothing is holding.
+        - it answers and does not list it, two minutes or more after the
+          row was written: the session did not start, or did not survive. It
+          is told to end it all the same, and the row is deleted.
+        - it answers and does not list it sooner than that: it may still be
+          starting it, so unknown.
+        - it does not answer: unknown, and nothing changes.
+
+        A `starting` row young enough to be a creation still in flight is
+        left to the call that is making it. A gateway restart leaves no state
+        this needs: the row is everything.
+        """
+        row = await self._get_row(session_id)
+        if not row:
+            raise SessionNotFound("Session not found")
+        if row.get("status") not in _CREATION_PENDING:
+            return {"session_id": session_id, "status": row["status"], "outcome": "unchanged"}
+        age = time.time() - float(row.get("created_at") or 0)
+        if row["status"] == "starting" and age < _CREATION_IN_FLIGHT_S:
+            return {"session_id": session_id, "status": row["status"], "outcome": "in_progress"}
+        unknown = {"session_id": session_id, "status": row["status"], "outcome": "unknown"}
+        import aiohttp
+        try:
+            mind = await self._get_mind_row(row["mind_id"])
+            headers = await self.mind_auth_headers(row["mind_id"])
+            async with aiohttp.ClientSession() as http:
+                async with http.get(f"{mind['gateway_url']}/sessions", headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=5)) as response:
+                    if response.status != 200:
+                        return unknown
+                    data = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, MindCallFailed, ValueError):
+            return unknown
+        if not isinstance(data, list):
+            return unknown
+        started = any(isinstance(item, dict) and item.get("id") == session_id for item in data)
+        if not started:
+            if age < _CREATION_SETTLES_AFTER_S:
+                return unknown
+            await self._ended_on_mind(session_id, row["mind_id"])
+            await core.delete_session(session_id)
+            log_event(log, "session.creation_settled", session_id=session_id,
+                      mind_id=row["mind_id"], outcome="not_started")
+            return {"session_id": session_id, "status": "gone", "outcome": "not_started"}
+        changed = await core.update_session_if(
+            session_id, expected={"status": row["status"]}, status="running")
+        if changed["rows"]:
+            self._procs[session_id] = {"_mind_url": mind["gateway_url"]}
+            self._mind_ids[session_id] = row["mind_id"]
+            log_event(log, "session.creation_settled", session_id=session_id,
+                      mind_id=row["mind_id"], outcome="started")
+        latest = await self._get_row(session_id)
+        return {"session_id": session_id, "status": latest["status"] if latest else "gone",
+                "outcome": "started" if changed["rows"] else "unchanged"}
 
     async def get_session(self, session_id: str) -> dict | None:
         """Get session details."""
@@ -2582,6 +2899,7 @@ class SessionManager:
             session = await self._get_row(session_id)
             if not session:
                 raise SessionNotFound(f"Session not found: {session_id}")
+            _refuse_pending_creation(session)
             if session["status"] == "closed":
                 raise SessionClosed(f"Session {session_id} is closed")
             resuming = session["status"] == "suspended"
@@ -2948,6 +3266,7 @@ class SessionManager:
         # guard, the respawn path below would resurrect the session
         # (with its old conversation_id as --resume) and the rotation cycle
         # never actually transitions the conversation to a fresh one.
+        _refuse_pending_creation(session)
         if session.get("status") in ("closed", "suspended"):
             status = session["status"]
             log.info("send_message: refusing %s session=%s", status, session_id)
@@ -3712,6 +4031,7 @@ class SessionManager:
             # Read again under the lock: a switch that held it before this
             # call took it has replaced the conversation the first read saw.
             session = await self._get_row(session_id) or session
+            _refuse_pending_creation(session)
             offered = await self.mind_model_row(
                 session["mind_id"], model,
                 harness=await self.conversation_harness(session),
@@ -4076,6 +4396,7 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
         session_id = session["id"]
         mind_id = session["mind_id"]
         target = normalise_harness(harness)
@@ -4570,10 +4891,13 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
         level = str(level or "").strip().lower()
 
         lock = self._claim_turn_lock(session_id)
         async with lock:
+            session = await self._get_row(session_id) or session
+            _refuse_pending_creation(session)
             offered = await self._current_model_row(session)
             levels = effort_levels_of(offered)
             # "default" hands the conversation back to the harness's own
@@ -4620,6 +4944,7 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise LookupError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
 
         proc_info = self._procs.get(session_id)
         if not proc_info:
@@ -4714,6 +5039,7 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
         if session["status"] == "closed":
             raise ValueError(f"Session {session_id} is closed")
 
@@ -4753,6 +5079,7 @@ class SessionManager:
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
+        _refuse_pending_creation(session)
         if session["status"] == "closed":
             raise ValueError(f"Session {session_id} is closed")
         if session["status"] != "suspended":
@@ -4824,6 +5151,9 @@ class SessionManager:
         if not session:
             raise ValueError(f"Session not found: {session_id}")
 
+        # A session whose start was never confirmed is ended like any other:
+        # the mind is told to end it, which is right whether it started or
+        # not, and the row goes. Refusing this left a row nothing could remove.
         # The watches on this session end first, so the dying turn's own
         # ending cannot slip a "died" wake out: no wake is sent for an ending.
         await watches.end_on_session(session["id"])
@@ -4972,6 +5302,9 @@ class SessionManager:
             )
         mind_url = row["gateway_url"]
         mind_name = row["name"]
+        # Before the request is opened: a failure to find the credential is
+        # then a failure with nothing sent.
+        spawn_headers = await self.mind_auth_headers(mind_id)
         import aiohttp
         async with aiohttp.ClientSession() as http:
             # ``async with`` on the response, not just the session. A bare
@@ -5005,19 +5338,36 @@ class SessionManager:
                     "harness": harness or None,
                     "opening_turn": opening_turn,
                 },
-                headers=await self.mind_auth_headers(mind_id),
+                headers=spawn_headers,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 if resp.status == 401:
                     await resp.read()
-                    raise RuntimeError(
+                    raise MindSpawnFailed(
                         f"Mind {mind_id} refused this gateway's credential on "
                         f"spawn. Re-register the mind so the broker holds its "
-                        f"current session token."
+                        f"current session token.", kind="credential",
                     )
                 if resp.status != 200:
-                    body = await resp.text()
-                    raise RuntimeError(f"Mind container {mind_id} spawn failed: {body}")
+                    # The mind's own reason travels on, and nothing else of
+                    # the body does. A refusal before anything started (a
+                    # 4xx, or the preflight's explicit no-start) is known not
+                    # to have started; any other failure may have left a
+                    # harness half up, which creating a session settles.
+                    text = await resp.text()
+                    said = _what_the_mind_said(text)
+                    try:
+                        refusal = json.loads(text)
+                    except (ValueError, TypeError):
+                        refusal = None
+                    preflight = (
+                        resp.status == 503 and isinstance(refusal, dict)
+                        and refusal.get("spawn_started") is False
+                        and refusal.get("reason") == "preflight_refused")
+                    raise MindSpawnFailed(
+                        f"Mind container {mind_id} spawn failed (HTTP {resp.status})",
+                        kind="refused" if preflight or 400 <= resp.status < 500 else "failed",
+                        said=said)
 
         self._procs[session_id] = {"_mind_url": mind_url}
         self._mind_ids[session_id] = mind_id
@@ -5471,13 +5821,14 @@ class SessionManager:
             ValueError: If the session has no ``conversation_id``.
             RuntimeError: If the URL cannot be parsed within *timeout*.
         """
-        # If there is already an RC process running for this session, kill it first
-        if session_id in self._rc_procs:
-            await self.kill_rc_process(session_id)
-
         row = await self._get_row(session_id)
         if not row:
             raise LookupError(f"Session not found: {session_id}")
+        _refuse_pending_creation(row)
+
+        # Only an acknowledged conversation may replace an existing RC process.
+        if session_id in self._rc_procs:
+            await self.kill_rc_process(session_id)
 
         conversation_id = row.get("conversation_id")
         if not conversation_id:

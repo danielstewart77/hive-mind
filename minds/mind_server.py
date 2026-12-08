@@ -538,8 +538,11 @@ async def create_session(req: Request) -> Any:
         refusal = await preflight(harness, model)
         if refusal:
             log_event(log, "session.refused", level=logging.WARNING, mind_id=MIND_ID,
-                      session_id=sid or None, harness=harness, reason=refusal)
-            return JSONResponse({"error": refusal}, status_code=503)
+                      session_id=sid or None, harness=harness, reason="preflight_refused")
+            # The refusal itself, in the harness's own words, so whoever asked
+            # is told what to fix. `spawn_started` says nothing was started.
+            return JSONResponse({"error": refusal, "reason": "preflight_refused",
+                                 "spawn_started": False}, status_code=503)
     previous = HARNESS_OF.get(sid)
     if sid and previous and previous != harness:
         # The gateway kills before it respawns on a switch; a session still

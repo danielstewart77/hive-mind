@@ -43,6 +43,16 @@ const tests = {
         assert.notEqual(refused.message, permanentClose(4415).message);
     },
 
+    "a session whose start was never confirmed says so, and not that a credential was refused"() {
+        // The gateway closes with 4417 for a session the mind never confirmed
+        // starting. Sharing 4416 sent the person to re-register a mind that
+        // had nothing wrong with its credential.
+        const unconfirmed = permanentClose(4417);
+        assert.notEqual(unconfirmed, null);
+        assert.match(unconfirmed.message, /never confirmed/);
+        assert.notEqual(unconfirmed.message, permanentClose(4416).message);
+    },
+
     "the mind's own pre-accept refusal is not retried either"() {
         // 4401 is what a mind closes with when its server cannot send a
         // denial response. Falling through would reattach forever.
