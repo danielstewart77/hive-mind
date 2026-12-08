@@ -328,7 +328,7 @@ token regardless of how the harness was launched.
 
 | Hook | Event | Suppressed when… | What it does |
 |---|---|---|---|
-| `auto_remember.sh` | Stop | `HIVEMIND_GROUP_SESSION` or `HIVEMIND_SCHEDULED_TASK` is set | Two parallel branches: (A) classify last turn pair via `/ollama/structured`, save to lucent if save-vector verdict; (B) soul self-reflect — read current `soul_values` from KG, ask Ollama for additions, upsert if `update=true`. |
+| `auto_remember.sh` | Stop | `HIVEMIND_GROUP_SESSION` or `HIVEMIND_SCHEDULED_TASK` is set | Classifies the last turn pair via `/ollama/structured` and saves to lucent on a save-vector verdict. It never writes a soul: since 2026-12-07 a soul is changed only by the mind, through its own review. |
 | `session_start_bootstrap.sh` | SessionStart | `HIVEMIND_SCHEDULED_TASK` is set | Build four-layer systemMessage: identity + standing rules + decay-weighted recent + carry-forward. Emit `{"systemMessage": "..."}` to stdout. |
 | `contextual_retrieval.sh` | UserPromptSubmit | `HIVEMIND_GROUP_SESSION` is set | Top-3 similarity search against `data_class=feedback`, inject `<behavior-rules>` block on hit. |
 | `rotation_check.sh` | Stop | `HIVEMIND_GROUP_SESSION` or `HIVEMIND_SCHEDULED_TASK` is set | Char-count transcript; if estimated tokens ≥ threshold, kill old session and spawn a new one with same `client_ref`. Drops a `rotation-prior-<client_ref>.path` hint file for the new session's bootstrap to pick up the carry-forward. |
@@ -402,7 +402,7 @@ shell hook) need the following deletions before the new architecture
 takes over:
 
 1. **Delete** `<mind-root>/.claude/hooks/session_start_identity.sh` (replaced by `session_start_bootstrap.sh`).
-2. **Delete** the old `<mind-root>/.claude/hooks/soul_nudge.sh` (replaced by the soul-reflect branch inside `auto_remember.sh`).
+2. **Delete** the old `<mind-root>/.claude/hooks/soul_nudge.sh` (nothing replaces it: since 2026-12-07 `auto_remember.sh` does not touch a soul).
 3. **Remove** the `Stop`/`SessionStart` registrations that pointed at the deleted scripts in `settings.json`/`config.toml`.
 4. **Add** the four new registrations from the block above.
 
@@ -467,7 +467,7 @@ Before declaring a mind successfully integrated:
 2. **Bearer enforcement** — unauthenticated `/memory/list` returns 401; valid bearer returns 200.
 3. **Bootstrap** — start a fresh session; `data/auto-remember/bootstrap.log` shows non-zero `identity` (KG soul_values), `standing` (feedback@standing), and `recent` (decay-weighted) byte counts. Carry-forward is non-zero only after a rotation.
 4. **Capture** — substantive turn produces an entry in `data/auto-remember/runs.jsonl` with `status: pass`.
-5. **Soul reflect** — same turn produces an entry in `data/auto-remember/soul_updates.jsonl` (most often `status: no-update`). At least one `status: updated` entry seen on a clearly identity-shaping turn.
+5. **Soul** — the same turn writes nothing to the mind's soul and no `soul_updates.jsonl` entry; the saver stopped reflecting on the soul on 2026-12-07.
 6. **`/remember`** — produces a lucent entry with `source=user`.
 7. **`/always-remember`** — produces a lucent entry with `tier=standing, source=always-remember, data_class=feedback`.
 8. **Standing-tier overflow** — at 11+ standing entries, an alert fires once (Telegram + `data/auto-remember/alerts.log`); subsequent writes don't repeat the alert; prune-memory removes the warn state when the count drops back to ≤10.
@@ -495,7 +495,6 @@ upfront for the next adopter.
 
 - `source` must be one of `{always-remember, self, session, tool, user}`. Other values return 400. Mapping in use:
   - capture Stop hook → `session`
-  - soul self-reflect branch → `self`
   - `/remember` → `user`
   - `/always-remember` → `always-remember`
 - `tier=standing` requires `source=always-remember` (server-enforced).

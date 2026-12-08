@@ -201,7 +201,7 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
     create a mind (loudly, and undoes the creation), because creating one
     registers its key with the tools.
 12. **Tag the packages.** After merge, someone with push rights cuts
-    `hive-data-v0.8.0` and `hive-surfaces-v0.3.1` (tag equals the package's
+    `hive-data-v0.8.0` and `hive-surfaces-v0.3.2` (tag equals the package's
     `pyproject.toml`), copies `docs/setup/workflows/*.yml.txt` to
     `.github/workflows/` (the push token cannot write there), then tags the
     release. The edge minds' pin moves to the surfaces wheel after that.
@@ -211,7 +211,7 @@ Do these in order, one machine at a time. Steps 1 to 4 change nothing that runs.
 - `scripts/release.sh status` shows the commit and the one it would go back to.
 - **The bots run the in-repo surfaces.** A bot container that was not rebuilt keeps
   the code it was built with. For each bot, run
-  `docker exec <bot> /opt/venv/bin/python3 -m surfaces.version --expect 0.3.1`
+  `docker exec <bot> /opt/venv/bin/python3 -m surfaces.version --expect 0.3.2`
   (the version in `modules/hive-surfaces/pyproject.toml`): it prints the installed
   version and exits 1 when the package is missing or is another version. Each bot
   also logs `surface <name> starting on hive-surfaces <version>` when it starts.

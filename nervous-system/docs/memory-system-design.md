@@ -25,8 +25,9 @@ subprocess, no orchestrator skill, no four-step subagent triad — the hook
 is the orchestrator.
 
 Rotation handles session lifecycle (spawn + bootstrap + kill) but not memory
-capture. Soul self-reflection runs as a parallel branch inside the same
-Stop hook (also Ollama-driven). Manual capture skills (`/remember`,
+capture. The Stop hook does not touch the soul: since 2026-12-07 a soul is
+changed only by the mind itself, through its own review of an identity
+proposal. Manual capture skills (`/remember`,
 `/always-remember`) are the user-invoked escape hatches.
 
 Memory is partitioned into **four classes** (`ephemeral`, `current-state`,
@@ -155,9 +156,8 @@ When the trigger fires:
 
 Memory capture is not a rotation step. Capture happens per turn via the
 Stop hook capture branch (see the capture pipeline section). Soul updates
-are not a rotation step either — they happen per turn via the Stop hook's
-parallel self-reflect branch. By the time rotation fires, the soul is
-already current. Rotation is purely a session-lifecycle event: fresh
+are not a rotation step either, and since 2026-12-07 not a Stop hook step:
+the mind changes its own soul through its own review. Rotation is purely a session-lifecycle event: fresh
 start, bounded transcript.
 
 Rotation happens between turns. The Stop hook fires after the prior
@@ -170,7 +170,7 @@ Every new session — first session for a mind, or the n-th rotation — is boot
 
 | Layer | Source | Cap | Refresh rate |
 |---|---|---|---|
-| Identity | KG, mind node `soul_values` | n/a | Updated by self-reflect at rotation |
+| Identity | KG, mind node `soul_values` | n/a | Changed only by the mind, through its own review |
 | Standing rules | Vector store, `tier=standing` | ~500 tokens | Updated only by manual promotion |
 | Decay-weighted recent | Vector store, score = `exp(-(now - created_at) / 14d)`, top-20 | ~1500 tokens | Reflects all writes since the prior bootstrap |
 | Carry-forward window | Last K turns of the prior session, verbatim | ~2000 tokens (or last 4–6 turns) | Per rotation |
@@ -194,8 +194,9 @@ KG via `/graph/upsert`. Most turns will produce `update: false` and write
 nothing.
 
 This replaces both the previous mod-5 `soul_nudge.sh` mechanism and the
-"self-reflect at rotation" design — one trigger (Stop), two parallel
-branches (capture + self-reflect), both Ollama-driven.
+"self-reflect at rotation" design. Until 2026-12-07 the Stop hook also
+carried a self-reflect branch that wrote the soul; it was removed, and the
+hook now only captures.
 
 ### Auto-compact
 

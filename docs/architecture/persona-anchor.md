@@ -42,9 +42,9 @@ onto it.
 
 ## Where the anchor is written
 
-The anchor is a regular `soul_values` entry — written to the KG via the
-same `POST /graph/properties/merge` call the Stop hook's soul
-self-reflect branch uses. To set or replace an anchor manually, fetch
+The anchor is a regular `soul_values` entry. The general graph routes
+refuse `soul_values`, and the Stop hook has not written a soul since
+2026-12-07; it goes in through the store's soul route. To set or replace an anchor manually, fetch
 the current `soul_values` from the mind's `Mind` node, edit index 0,
 and merge it back.
 

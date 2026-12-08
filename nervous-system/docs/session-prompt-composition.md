@@ -45,9 +45,9 @@ against lucent, pulls `properties.soul_values` from the first matching
 node, and wraps each entry as a line inside `<soul>…</soul>`.
 
 `soul_values` is a list of first-person statements. They are the
-authoritative identity content for the mind. The KG row is updated by
-the soul self-reflect branch of the Stop hook (see capture pipeline in
-`memory-system-design.md`).
+authoritative identity content for the mind. The KG row is changed only
+by the mind itself, through its own review of an identity proposal; the
+Stop hook has not touched it since 2026-12-07.
 
 ### Behaviour rules are not composed here
 
@@ -130,9 +130,10 @@ canonical mind id read from the broker's `minds` table. Short names
 graph-query call, where lucent looks up the `Mind` node by its
 capitalized short-name string (e.g., `entity_name=Ada`).
 
-The soul self-reflect branch of the Stop hook writes back to the same
-KG node via `POST /graph/properties/merge`, keyed on the mind's UUID,
-so the next composition picks up the new `soul_values`.
+The mind's own review writes back to the same KG node through the
+store's soul route, which takes its own credential, so the next
+composition picks up the new `soul_values`. The general graph routes
+refuse `soul_values`.
 
 ## Withholding blocks from a mind
 

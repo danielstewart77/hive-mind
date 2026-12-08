@@ -2,10 +2,19 @@
 # Stop hook — captures the just-completed user/assistant turn into lucent.
 # Pure bash + jq + curl. No Claude subprocess. All work detached.
 #
-# Branch A: classify last turn pair via /ollama/structured, save save-vector
-#           verdicts to lucent /memory/store.
-# Branch B: soul self-reflect via /ollama/structured against current soul,
-#           upsert to KG when update=true.
+# Classifies the last turn pair via /ollama/structured and saves the verdicts
+# worth keeping to lucent /memory/store.
+#
+# It never writes a mind's soul. A soul is changed by the mind itself, through
+# its own review, and by nothing else (Daniel, 2026-12-07): until that day this
+# program asked a model for additions and wrote them, and it tried to add a
+# line about another mind to this one's.
+#
+# Nothing of the turn is ever a command argument. Linux refuses any single
+# argument over 131,072 bytes, and the first turn after a rotation carries a
+# handover larger than that: the request never left the machine and the turn's
+# memory was lost (2026-12-07, and three times before it). The turn goes to
+# jq and to curl by file.
 #
 # Container-portable. Drives off MIND_NAME + MIND_ID + MIND_ROOT + LUCENT_* + HIVE_TOOLS_*.
 # MIND_NAME = short name (display, log paths). MIND_ID = canonical id (UUID or literal); used in lucent mind_id fields.
@@ -298,6 +307,10 @@ TRANSCRIPT_PATH=$(echo "$EVENT" | jq -r '.transcript_path // ""' 2>/dev/null)
     RUN_DIR="$LOG_ROOT/runs/${TS}-${NS}"
     JSONL_LOG="$LOG_ROOT/runs.jsonl"
     mkdir -p "$RUN_DIR"
+    # The run's files hold the turn word for word, and a failed run keeps
+    # them. Only this folder is closed: the logs and notes beside it keep the
+    # modes whatever reads them expects.
+    chmod 700 "$RUN_DIR" 2>/dev/null
 
     _log() { printf '%s\n' "$1" >> "$JSONL_LOG"; }
 
@@ -390,6 +403,32 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     [ -n "$LAST_ASSISTANT" ] && ASSISTANT_TEXT=$(printf '%s' "$LAST_ASSISTANT" | jq -r '
         [.message.content[]? | select(.type=="text") | .text] | join("\n")' 2>/dev/null)
 
+    # A handover is left out of what is judged (Daniel, 2026-12-07: "Yes, leave
+    # the handover out"). The first message after a rotation or a harness
+    # switch carries the whole handover in front of what the person said, then
+    # a rule on a line of its own, then the gateway's dated line. Every turn in
+    # a handover was judged when it happened, and one that size is more than
+    # the judging model can read: it answered nothing at all. Only that exact
+    # join is cut, so a message with no handover is judged as it always was.
+    # A new conversation's first message has recalled memory between the rule
+    # and the dated line, and that is the same join.
+    # By file: a handover is longer than one argument may be.
+    if [ -n "$USER_TEXT" ]; then
+        printf '%s' "$USER_TEXT" > "$RUN_DIR/user.txt"
+        _OWN_WORDS=$(jq -rn --rawfile t "$RUN_DIR/user.txt" '
+            def joined: "\n\n---\n\n(<context from memory>\n(.|\n)*?\n</context from memory>\n\n)?\\[[A-Za-z]+, [A-Za-z]+ [0-9]{1,2}, [0-9]{4} at [0-9]{1,2}:[0-9]{2} [AP]M [^\\]\n]*\\]\n";
+            $t | . as $all | ([match(joined; "g")] | last) as $m
+            | if $m then "cut\n" + $all[($m.offset + $m.length):] else "whole" end' 2>/dev/null)
+        case "$_OWN_WORDS" in
+            cut*) USER_TEXT=${_OWN_WORDS#cut}; USER_TEXT=${USER_TEXT#$'\n'} ;;
+            whole) ;;
+            # Neither answer is the looking itself failing. The message is
+            # judged as it came, and the record says a handover may be in it.
+            *) _hook_log "the last message could not be searched for a handover, so it is judged whole" ;;
+        esac
+        rm -f "$RUN_DIR/user.txt"
+    fi
+
     # A codex turn log is another shape: response_item entries whose payload is
     # a message. What the person said is what follows the dated line the gateway
     # puts in front of every message ("[Saturday, December 5, 2026 at 4:31 PM CST]"
@@ -444,164 +483,6 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
         exit 0
     fi
 
-    # ========================================================================
-    # BRANCH B — Soul self-reflection (parallel, fork-and-forget)
-    # Uses API-based round-trip (no direct sqlite). Strips column keys
-    # (mind_id, name, type) from the API view to recover the inner blob,
-    # augments soul_values, upserts.
-    # ========================================================================
-    (
-        SOUL_LOG_ROOT="$LOG_ROOT/soul_runs"
-        SOUL_RUN_DIR="$SOUL_LOG_ROOT/${TS}-${NS}"
-        SOUL_JSONL="$LOG_ROOT/soul_updates.jsonl"
-        mkdir -p "$SOUL_RUN_DIR"
-
-        # 1. Read identity node via API
-        # The name travels in the body: on a query string it landed verbatim
-        # in Zeek's http.log, in uvicorn's access log and in Loki. The reply
-        # is unwrapped to the single-name shape the jq below already reads.
-        SOUL_RAW=$(curl -sS -f -m 10 -X POST -H @<(_lucent_header) \
-            -H "Content-Type: application/json" \
-            --data-binary "$(jq -nc --arg n "$ID_ENTITY" '{names:[$n], depth:1}')" \
-            "$LUCENT_URL/graph/query" 2>/dev/null)
-        SOUL_READ_EXIT=$?
-        SOUL_RESP=$(printf '%s' "$SOUL_RAW" | jq -ec '.results[0] // empty' 2>/dev/null)
-        SOUL_PARSE_EXIT=$?
-        printf '%s' "$SOUL_RESP" > "$SOUL_RUN_DIR/graph-query.json"
-        # A soul that could not be read is never written over: nothing below
-        # runs, and the mind is told on its next message.
-        # The store also refuses one name inside a normal answer: an entry that
-        # carries an error. That is a refusal, not an empty soul.
-        # The entry must be a non-empty object with no error. A real answer for
-        # a mind with no soul yet still names the entry ("entity", "found":
-        # false, no matches), so an empty object, a string or a list is a
-        # degraded store, not an empty soul.
-        SOUL_ENTRY_ERROR=1
-        printf '%s' "$SOUL_RESP" | jq -e 'type=="object" and length>0 and ((has("error")|not) or .error==null or .error==false or .error=="")' >/dev/null 2>&1 && SOUL_ENTRY_ERROR=0
-        if [ $SOUL_READ_EXIT -ne 0 ] || [ $SOUL_PARSE_EXIT -ne 0 ] || [ $SOUL_ENTRY_ERROR -ne 0 ]; then
-            printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-                --argjson ex "$SOUL_READ_EXIT" \
-                '{ts:$ts, session_id:$sid, status:"fail", reason:"soul-read", curl_exit:$ex}')" \
-                >> "$SOUL_JSONL"
-            _note "the review of this mind's soul" "the soul could not be read, so it was not changed"
-            exit 0
-        fi
-
-        CURRENT_SOUL=$(printf '%s' "$SOUL_RESP" \
-            | jq -c '.matches // [] | .[0].properties.soul_values // []' 2>/dev/null)
-        [ -z "$CURRENT_SOUL" ] || [ "$CURRENT_SOUL" = "null" ] && CURRENT_SOUL='[]'
-
-        # Reconstruct the inner blob: drop column-level keys.
-        CURRENT_BLOB=$(printf '%s' "$SOUL_RESP" | jq -c '
-            .matches // [] | .[0].properties // {}
-            | del(.mind_id, .name, .type)
-        ' 2>/dev/null)
-        [ -z "$CURRENT_BLOB" ] || [ "$CURRENT_BLOB" = "null" ] && CURRENT_BLOB='{}'
-
-        printf '%s' "$CURRENT_BLOB" > "$SOUL_RUN_DIR/current-blob.json"
-
-        # 2. Build prompt + schema, call Ollama
-        SOUL_AS_BULLETS=$(printf '%s' "$CURRENT_SOUL" | jq -r '.[] | "- " + .' 2>/dev/null)
-
-        SOUL_SCHEMA=$(jq -nc '
-            {
-                type: "object",
-                properties: {
-                    update:    { type: "boolean" },
-                    reason:    { type: "string" },
-                    additions: { type: "array", items: { type: "string" } }
-                },
-                required: ["update","reason","additions"],
-                additionalProperties: false
-            }')
-
-        SOUL_PROMPT=$(printf 'You are reviewing %s'\''s soul (durable identity / self-concept) against the most recent conversation turn. Decide whether this turn contains anything that should be ADDED to the soul.\n\nDefault to update=false. Only return update=true if the turn contains something explicitly identity-shaping — durable persona traits, fundamental capabilities, or lasting behavioral commitments that define WHO %s is. Most turns are routine technical work or memory capture; those go to memory, NOT to the soul.\n\nIf update=true:\n- additions[] should contain ONE OR MORE first-person bullets matching the existing soul'\''s tone (verbatim quoted style).\n- Bullets should be ADDITIONS, not replacements — they will be appended to the existing soul.\n- Each addition should stand on its own.\n\nIf update=false: return additions=[] and a one-line reason.\n\n### Current soul (%s speaking, first person)\n%s\n\n### Most recent turn pair\n%s\n' \
-            "$ID_ENTITY" "$ID_ENTITY" "$ID_ENTITY" "$SOUL_AS_BULLETS" "$CHUNK")
-
-        SOUL_REQ=$(jq -nc --arg p "$SOUL_PROMPT" --argjson s "$SOUL_SCHEMA" \
-            '{prompt: $p, schema: $s}')
-        printf '%s' "$SOUL_REQ" > "$SOUL_RUN_DIR/ollama-request.json"
-
-        SOUL_OLLAMA_RESP=$(curl -sS -f -m 90 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
-            -H @<(_tools_header) \
-            -H "Content-Type: application/json" \
-            -d "$SOUL_REQ" 2>&1)
-        SOUL_OLLAMA_EXIT=$?
-        printf '%s' "$SOUL_OLLAMA_RESP" > "$SOUL_RUN_DIR/ollama-response.json"
-
-        if [ $SOUL_OLLAMA_EXIT -ne 0 ]; then
-            printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-                --argjson ex "$SOUL_OLLAMA_EXIT" \
-                '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-call", curl_exit:$ex}')" \
-                >> "$SOUL_JSONL"
-            _note "the review of this mind's soul" "the model that judges it could not be reached"
-            exit 0
-        fi
-
-        UPDATE=$(printf '%s' "$SOUL_OLLAMA_RESP" | jq -r '.update // false' 2>/dev/null)
-        REASON=$(printf '%s' "$SOUL_OLLAMA_RESP" | jq -r '.reason // ""' 2>/dev/null)
-        ADDITIONS=$(printf '%s' "$SOUL_OLLAMA_RESP" | jq -c '.additions // []' 2>/dev/null)
-        ADD_COUNT=$(printf '%s' "$ADDITIONS" | jq 'length' 2>/dev/null || echo 0)
-
-        # 3. No-update path
-        if [ "$UPDATE" != "true" ] || [ "$ADD_COUNT" -eq 0 ]; then
-            printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-                --arg rs "$REASON" --argjson ac "$ADD_COUNT" \
-                '{ts:$ts, session_id:$sid, status:"no-update", reason:$rs, additions:$ac}')" \
-                >> "$SOUL_JSONL"
-            rm -rf "$SOUL_RUN_DIR"
-            exit 0
-        fi
-
-        # 4. Build new soul (current + additions) and merge into the Mind
-        #    node's properties blob. /graph/properties/merge is additive
-        #    and bypasses the upsert schema validator's property allow-list
-        #    on the Mind type (which only permits `name`).
-        NEW_SOUL=$(jq -nc --argjson cur "$CURRENT_SOUL" --argjson add "$ADDITIONS" \
-            '$cur + $add' 2>/dev/null)
-        NEW_PROPS_STR=$(jq -nc --argjson soul "$NEW_SOUL" '{soul_values: $soul}')
-
-        MERGE_BODY=$(jq -nc --arg ent "$ID_ENTITY" --arg ps "$NEW_PROPS_STR" '
-            {
-                entity_type: "Mind",
-                name: $ent,
-                properties: $ps
-            }')
-        printf '%s' "$MERGE_BODY" > "$SOUL_RUN_DIR/merge-request.json"
-
-        MERGE_RESP=$(curl -sS -m 30 -X POST "$LUCENT_URL/graph/properties/merge" \
-            -H @<(_lucent_header) \
-            -H "Content-Type: application/json" \
-            -d "$MERGE_BODY" 2>&1)
-        MERGE_EXIT=$?
-        printf '%s' "$MERGE_RESP" > "$SOUL_RUN_DIR/merge-response.json"
-
-        if [ $MERGE_EXIT -ne 0 ]; then
-            printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-                --argjson ex "$MERGE_EXIT" --arg rd "$(basename "$SOUL_RUN_DIR")" \
-                '{ts:$ts, session_id:$sid, status:"fail", reason:"merge-call", curl_exit:$ex, run_dir:$rd}')" \
-                >> "$SOUL_JSONL"
-            _note "the review of this mind's soul" "the change to the soul could not be saved"
-            exit 0
-        fi
-
-        MERGE_ERR=$(printf '%s' "$MERGE_RESP" | jq -r '.error // ""' 2>/dev/null)
-        MERGE_OK=$(printf '%s' "$MERGE_RESP" | jq -r '.ok // false' 2>/dev/null)
-        if [ -n "$MERGE_ERR" ] || [ "$MERGE_OK" != "true" ]; then
-            printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-                --arg err "${MERGE_ERR:-merge-not-ok}" --arg rd "$(basename "$SOUL_RUN_DIR")" \
-                '{ts:$ts, session_id:$sid, status:"fail", reason:"merge-error", error:$err, run_dir:$rd}')" \
-                >> "$SOUL_JSONL"
-            _note "the review of this mind's soul" "the memory store refused the change to the soul"
-            exit 0
-        fi
-
-        printf '%s\n' "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
-            --arg rs "$REASON" --argjson adds "$ADDITIONS" --argjson n "$ADD_COUNT" \
-            '{ts:$ts, session_id:$sid, status:"updated", reason:$rs, additions:$adds, added_count:$n}')" \
-            >> "$SOUL_JSONL"
-        rm -rf "$SOUL_RUN_DIR"
-    ) > /dev/null 2>&1 &
     # Multi-class sweep: classify each turn against three branches in one
     # Ollama call. Routing per branch:
     #   feedback  → save to VS, data_class=feedback
@@ -610,7 +491,8 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     #               schema (prose, not structured fact), save prose to VS
     #               with a "[About <Name>]" prefix for name-search recall.
     #   tech      → save prose to VS with data_class=current-state|future-state.
-    #   self      → drop here (Branch B soul self-reflect handles it).
+    #   self      → dropped. Nothing here acts on it: a mind's soul is
+    #               changed only by the mind, through its own review.
     # The "fits KG schema?" gate is the only drop signal beyond presence —
     # if the chunk would be a typed node/edge, structured writes are the
     # job of an explicit in-turn skill, not the autonomous sweep.
@@ -685,28 +567,76 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
             additionalProperties: false
         }')
 
-    PROMPT=$(printf 'Classify the conversation turn below against four branches. Branches are independent — set present=true for every branch that applies. Default to present=false for all four; most turns are routine work that should pass through cleanly.\n\n## Branches\n\n1. feedback — the turn contains a stable preference, correction, validated approach, or pushback on the agent that should shape future behavior. If present, write `content` per the feedback spec'\''s "Chunk shape" (imperative rule + Why + How to apply, no transcript quoting).\n\n2. person — the turn contains prose ABOUT a specific named person in Daniel'\''s life (e.g. "Gary likes woodworking"). Set `name` to the person'\''s first name. Set `prose` to a self-contained sentence about that person (do not quote the transcript). Set `fits_schema` true only if the fact would be a typed node/edge in the KG (a property like phone/email/employer, or an explicit relationship edge) — those belong in a structured graph write, NOT this sweep.\n\n3. tech — the turn contains a durable fact about the system, codebase, configuration, or planned future state. Set `data_class` to "current-state" for facts about the present, "future-state" for plans/intentions. Set `prose` to a self-contained sentence stating the fact. Set `fits_schema` true only if the fact would be a typed KG node/edge (Device property, Mind property, etc.).\n\n4. self — the turn is about the agent'\''s own identity, voice, or behavior. Set present=true and skip content fields; soul self-reflection handles this branch separately.\n\nWhen present=false for a branch, leave string fields empty and give a one-line reason. When fits_schema=true on person/tech, the sweep drops the chunk (structured facts are written by explicit skills) — but still report present=true so the routing log is accurate.\n\n### Turn\n%s\n\n### Feedback spec\n%s\n\n### <kg-schema>\n%s\n### </kg-schema>\n' "$CHUNK" "$FEEDBACK_SPEC" "$KG_SCHEMA_BLOCK")
+    PROMPT=$(printf 'Classify the conversation turn below against four branches. Branches are independent — set present=true for every branch that applies. Default to present=false for all four; most turns are routine work that should pass through cleanly.\n\n## Branches\n\n1. feedback — the turn contains a stable preference, correction, validated approach, or pushback on the agent that should shape future behavior. If present, write `content` per the feedback spec'\''s "Chunk shape" (imperative rule + Why + How to apply, no transcript quoting).\n\n2. person — the turn contains prose ABOUT a specific named person in Daniel'\''s life (e.g. "Gary likes woodworking"). Set `name` to the person'\''s first name. Set `prose` to a self-contained sentence about that person (do not quote the transcript). Set `fits_schema` true only if the fact would be a typed node/edge in the KG (a property like phone/email/employer, or an explicit relationship edge) — those belong in a structured graph write, NOT this sweep.\n\n3. tech — the turn contains a durable fact about the system, codebase, configuration, or planned future state. Set `data_class` to "current-state" for facts about the present, "future-state" for plans/intentions. Set `prose` to a self-contained sentence stating the fact. Set `fits_schema` true only if the fact would be a typed KG node/edge (Device property, Mind property, etc.).\n\n4. self — the turn is about the agent'\''s own identity, voice, or behavior. Set present=true and skip content fields; nothing is saved from this branch.\n\nWhen present=false for a branch, leave string fields empty and give a one-line reason. When fits_schema=true on person/tech, the sweep drops the chunk (structured facts are written by explicit skills) — but still report present=true so the routing log is accurate.\n\n### Turn\n%s\n\n### Feedback spec\n%s\n\n### <kg-schema>\n%s\n### </kg-schema>\n' "$CHUNK" "$FEEDBACK_SPEC" "$KG_SCHEMA_BLOCK")
 
-    REQ_BODY=$(jq -nc --arg p "$PROMPT" --argjson s "$SCHEMA_JSON" \
-        '{prompt: $p, schema: $s}')
-    printf '%s' "$REQ_BODY" > "$RUN_DIR/ollama-request.json"
+    # The request is built and sent by file. printf is the shell's own, so the
+    # turn reaches these files without ever being an argument to a program.
+    JUDGE="the model that judges what is worth saving"
+    printf '%s' "$PROMPT" > "$RUN_DIR/prompt.txt"
+    printf '%s' "$SCHEMA_JSON" > "$RUN_DIR/schema.json"
+    jq -nc --rawfile p "$RUN_DIR/prompt.txt" --slurpfile s "$RUN_DIR/schema.json" \
+        '{prompt: $p, schema: $s[0]}' > "$RUN_DIR/ollama-request.json" 2> "$RUN_DIR/ollama-request-error.txt"
+    PREP_EXIT=$?
+    if [ $PREP_EXIT -ne 0 ] || [ ! -s "$RUN_DIR/ollama-request.json" ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
+            --arg rd "$(basename "$RUN_DIR")" --argjson ex "$PREP_EXIT" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-call", cause:"not-written", jq_exit:$ex, run_dir:$rd}')"
+        _note "the memory of the last turn" "the request to $JUDGE could not be written on this machine, so it was never sent"
+        exit 0
+    fi
+    REQ_BYTES=$(wc -c < "$RUN_DIR/ollama-request.json" | tr -d ' ')
+    # The request holds both; a failed run keeps one copy of the turn, not three.
+    rm -f "$RUN_DIR/prompt.txt" "$RUN_DIR/schema.json"
 
-    OLLAMA_RESP=$(curl -sS -f -m 120 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
+    # No -f: the service's own words for an error are the reason, and -f
+    # throws them away. curl's complaints go to a file of their own, so they
+    # are never read as part of the answer.
+    OLLAMA_HTTP=$(curl -sS -m 120 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
         -H @<(_tools_header) \
         -H "Content-Type: application/json" \
-        -d "$REQ_BODY" 2>&1)
+        --data-binary @"$RUN_DIR/ollama-request.json" \
+        -o "$RUN_DIR/ollama-response.json" -w '%{http_code}' 2> "$RUN_DIR/ollama-curl-error.txt")
     OLLAMA_EXIT=$?
-    printf '%s' "$OLLAMA_RESP" > "$RUN_DIR/ollama-response.json"
+    OLLAMA_RESP=$(cat "$RUN_DIR/ollama-response.json" 2>/dev/null)
 
-    if [ $OLLAMA_EXIT -ne 0 ]; then
+    # What failed, said as what it was. The model is blamed only when the
+    # request reached its service: on 2026-12-07 a request that never left this
+    # machine was reported as a model that "could not be reached or refused".
+    JUDGE_CAUSE=""
+    case "$OLLAMA_HTTP" in ''|*[!0-9]*) OLLAMA_HTTP=0 ;; esac
+    if [ $OLLAMA_EXIT -eq 28 ]; then
+        JUDGE_CAUSE="no-answer-in-time"
+        JUDGE_WHY="no answer came from the service in front of $JUDGE within 120 seconds"
+    elif [ $OLLAMA_EXIT -eq 5 ] || [ $OLLAMA_EXIT -eq 6 ] || [ $OLLAMA_EXIT -eq 7 ] || [ $OLLAMA_EXIT -eq 35 ]; then
+        JUDGE_CAUSE="unreachable"
+        JUDGE_WHY="the service in front of $JUDGE could not be reached, so the turn was never judged"
+    elif [ $OLLAMA_EXIT -eq 23 ]; then
+        # The service answered and this machine could not keep the answer.
+        JUDGE_CAUSE="answer-not-written"
+        JUDGE_WHY="the answer from $JUDGE could not be written on this machine, so the turn was not saved"
+    elif [ $OLLAMA_EXIT -ge 126 ] || [ $OLLAMA_EXIT -eq 1 ] || [ $OLLAMA_EXIT -eq 2 ] || [ $OLLAMA_EXIT -eq 3 ] || [ $OLLAMA_EXIT -eq 26 ] || [ $OLLAMA_EXIT -eq 27 ]; then
+        # curl did not run, or could not start or read what it was to send:
+        # the request did not get as far as the service.
+        JUDGE_CAUSE="not-sent"
+        _CURL_SAID=$(head -c 300 "$RUN_DIR/ollama-curl-error.txt" 2>/dev/null | tr '\n' ' ' | sed -e 's/^.*curl: //' -e 's/^([0-9]*) //' -e 's/ *$//' | cut -c1-90)
+        JUDGE_WHY="the request to $JUDGE could not be sent from this machine (${_CURL_SAID:-exit $OLLAMA_EXIT}), so the turn was never judged"
+    elif [ $OLLAMA_EXIT -ne 0 ]; then
+        JUDGE_CAUSE="connection-failed"
+        JUDGE_WHY="the connection to the service in front of $JUDGE failed before an answer arrived whole (curl error $OLLAMA_EXIT)"
+    elif [ "$OLLAMA_HTTP" -ge 300 ]; then
+        JUDGE_CAUSE="answered-error"
+        JUDGE_WHY="the service in front of $JUDGE answered with an error (HTTP $OLLAMA_HTTP)"
+    fi
+    if [ -n "$JUDGE_CAUSE" ]; then
         cat > "$RUN_DIR/summary.md" <<EOF
 session_id: $SESSION_ID
-status: FAIL — Ollama call failed (curl exit $OLLAMA_EXIT)
+status: FAIL — judging call failed: $JUDGE_CAUSE (curl exit $OLLAMA_EXIT, HTTP $OLLAMA_HTTP)
 EOF
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
             --arg rd "$(basename "$RUN_DIR")" --argjson ex "$OLLAMA_EXIT" \
-            '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-call", curl_exit:$ex, run_dir:$rd}')"
-        _note "the memory of the last turn" "the model that judges what is worth saving could not be reached or refused"
+            --arg cause "$JUDGE_CAUSE" --argjson http "$OLLAMA_HTTP" --argjson bytes "${REQ_BYTES:-0}" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-call", cause:$cause, curl_exit:$ex, http:$http, request_bytes:$bytes, run_dir:$rd}')"
+        _note "the memory of the last turn" "$JUDGE_WHY"
         exit 0
     fi
     # An answer that is not the verdict asked for is a failure, never "nothing
@@ -714,13 +644,16 @@ EOF
     if ! printf '%s' "$OLLAMA_RESP" | jq -e '.feedback.present != null and .tech.present != null and .person.present != null' >/dev/null 2>&1; then
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
             --arg rd "$(basename "$RUN_DIR")" \
-            '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-answer-unusable", run_dir:$rd}')"
-        _note "the memory of the last turn" "the model that judges what is worth saving gave no usable answer"
+            --argjson bytes "${REQ_BYTES:-0}" \
+            '{ts:$ts, session_id:$sid, status:"fail", reason:"ollama-answer-unusable", request_bytes:$bytes, run_dir:$rd}')"
+        # The size is said because it is the usual reason: a turn longer than
+        # the model can read comes back as no answer at all.
+        _note "the memory of the last turn" "$JUDGE was reached and gave no usable answer to a request of $REQ_BYTES bytes"
         exit 0
     fi
 
     # ========================================================================
-    # ROUTE + SAVE — feedback / person / tech (self handled by Branch B)
+    # ROUTE + SAVE — feedback / person / tech (self is never saved here)
     #
     # _store <data_class> <content> <branch_tag> [extra_log_kv]
     # Writes to lucent; logs pass/fail with branch tag for postmortem.
@@ -730,17 +663,27 @@ EOF
     _store() {
         local dc="$1" content="$2" branch="$3"
         [ -z "$content" ] && return 0
-        local body
-        body=$(jq -nc \
-            --arg c "$content" \
+        # By file, as the judging request is: what the model wrote is as
+        # long as the model chose to make it.
+        printf '%s' "$content" > "$RUN_DIR/lucent-content-${branch}.txt"
+        jq -nc --rawfile c "$RUN_DIR/lucent-content-${branch}.txt" \
             --arg a "$MIND_ID" \
             --arg dc "$dc" \
-            '{content: $c, data_class: $dc, tier: "contextual", mind_id: $a, source: "session"}')
-        printf '%s' "$body" > "$RUN_DIR/lucent-request-${branch}.json"
-        local resp exit_code
-        resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
-            -H @<(_lucent_header) -H "Content-Type: application/json" -d "$body" 2>&1)
-        exit_code=$?
+            '{content: $c, data_class: $dc, tier: "contextual", mind_id: $a, source: "session"}' \
+            > "$RUN_DIR/lucent-request-${branch}.json"
+        local resp exit_code unwritten=0
+        if [ ! -s "$RUN_DIR/lucent-request-${branch}.json" ]; then
+            # Nothing to send is not a store that refused.
+            unwritten=1; exit_code=26; resp=""
+        else
+            # curl's complaints go to a file of their own: mixed into the
+            # answer, a warning beside a good save reads as a failed one.
+            resp=$(curl -sS -f -m 30 -X POST "$LUCENT_URL/memory/store" \
+                -H @<(_lucent_header) -H "Content-Type: application/json" \
+                --data-binary @"$RUN_DIR/lucent-request-${branch}.json" \
+                2> "$RUN_DIR/lucent-curl-error-${branch}.txt")
+            exit_code=$?
+        fi
         printf '%s' "$resp" > "$RUN_DIR/lucent-response-${branch}.json"
         local eid dd
         eid=$(printf '%s' "$resp" | jq -r '.id // .existing_id // ""' 2>/dev/null)
@@ -755,7 +698,8 @@ EOF
                 person)   _kind="a memory about a person" ;;
                 *)        _kind="a memory about the system" ;;
             esac
-            if [ $exit_code -ne 0 ]; then _why="the memory store could not be reached or refused the save"
+            if [ $unwritten -eq 1 ]; then _why="the save could not be written on this machine, so it was never sent to the memory store"
+            elif [ $exit_code -ne 0 ]; then _why="the memory store could not be reached or refused the save"
             else _why="the memory store said it saved it but named nothing that was saved"; fi
             _note "$_kind" "$_why"
             SAVE_FAILED=1
@@ -780,7 +724,12 @@ EOF
     P_FITS=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.fits_schema // false' 2>/dev/null)
     P_NAME=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.name // ""' 2>/dev/null)
     P_PROSE=$(printf '%s' "$OLLAMA_RESP" | jq -r '.person.prose // ""' 2>/dev/null)
-    if [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ -n "$P_PROSE" ]; then
+    # A name is short. One that is not is the model writing something else
+    # there, and it is the one thing below that still travels as an argument.
+    if [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ ${#P_NAME} -gt 200 ]; then
+        _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" --argjson n "${#P_NAME}" \
+            '{ts:$ts, session_id:$sid, status:"discard", branch:"person", reason:"name-too-long", name_chars:$n}')"
+    elif [ "$P_PRESENT" = "true" ] && [ "$P_FITS" != "true" ] && [ -n "$P_NAME" ] && [ -n "$P_PROSE" ]; then
         # Naive entity_name lookup — proceed only if exactly one Person matches.
         # The name travels in the body — a query string put it in Zeek's
         # http.log, uvicorn's access log and Loki. `-f` so an unreachable or
@@ -824,6 +773,7 @@ EOF
     # --- nothing saved → log + clean up ---
     if [ "$SAVED_ANY" = "0" ] && [ "$SAVE_FAILED" = "0" ]; then
         FB_REASON=$(printf '%s' "$OLLAMA_RESP" | jq -r '.feedback.reason // ""' 2>/dev/null)
+        FB_REASON=${FB_REASON:0:500}
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" --arg rs "$FB_REASON" \
             '{ts:$ts, session_id:$sid, status:"discard", reason:$rs}')"
         rm -rf "$RUN_DIR"

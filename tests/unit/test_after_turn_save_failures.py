@@ -187,6 +187,183 @@ def test_a_judging_model_that_errors_is_a_failure_note_never_nothing_worth_savin
     assert '"status":"fail"' in runs and '"status":"discard"' not in runs
 
 
+def _long_transcript(tmp_path: Path, words: str) -> Path:
+    path = tmp_path / "long.jsonl"
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": words}}) + "\n" +
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "an answer"}]}}) + "\n")
+    return path
+
+
+def test_a_turn_larger_than_one_command_argument_reaches_the_judge_whole_and_is_saved(tmp_path):
+    """Linux refuses any single argument over 131,072 bytes. On 2026-12-07 the
+    first turn after a rotation carried a handover larger than that, the request
+    never left the machine, and the turn's memory was lost."""
+    words = "the opening words " + "handover " * (150_000 // 9) + " the closing words"
+    assert len(words.encode()) > 131_072
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": 7})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_long_transcript(tmp_path, words))
+        end = time.time() + 20
+        while time.time() < end and "/memory/store" not in server.seen:
+            time.sleep(0.1)
+
+    asked = json.loads(server.bodies["/ollama/structured"][0])
+    assert words in asked["prompt"]
+    stored = json.loads(server.bodies["/memory/store"][0])
+    assert stored["content"] == SAVE_TECH["tech"]["prose"]
+    assert not _notes(tmp_path)
+
+
+def test_a_memory_the_model_wrote_longer_than_one_command_argument_is_stored_whole(tmp_path):
+    """What the model writes is as long as the model chose to make it, and it
+    goes to the store the way the turn goes to the model."""
+    prose = "the hive " + "runs on one host and " * (150_000 // 21) + "nothing else"
+    assert len(prose.encode()) > 131_072
+    verdict = {**NO_SAVE, "tech": {**SAVE_TECH["tech"], "prose": prose}}
+    routes = {**WORKING, "/ollama/structured": _verdict_route(verdict),
+              "/memory/store": (200, {"id": 7})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False)
+        end = time.time() + 20
+        while time.time() < end and "/memory/store" not in server.seen:
+            time.sleep(0.1)
+
+    assert json.loads(server.bodies["/memory/store"][0])["content"] == prose
+    assert not _notes(tmp_path)
+
+
+# A handover holds earlier turns, and an earlier first message in it has the
+# same join the real one has. The last join is where the handover ends.
+HANDOVER = ("The conversation so far, carried over from the claude harness.\n\n[summary]\n"
+            + "an earlier turn, judged when it happened\n\n---\nnot the join\n\n" * 3000
+            + "\n\n---\n\n[Saturday, December 5, 2026 at 10:11 AM CST]\nan earlier first message\n")
+FIRST_MESSAGE = (HANDOVER + "\n\n---\n\n[Monday, December 7, 2026 at 10:45 AM CST]\n"
+                 "what the person said after the rotation")
+SEEDED_FIRST_MESSAGE = (
+    HANDOVER + "\n\n---\n\n<context from memory>\n- a recalled thing\n</context from memory>\n\n"
+    "[Monday, December 7, 2026 at 10:45 AM CST]\nwhat the person said after the rotation")
+NO_HANDOVER = ("<recent-memory>\n- a thing\n</recent-memory>\n\n"
+               "[Monday, December 7, 2026 at 10:45 AM CST]\nhello")
+
+
+@pytest.mark.parametrize("first", [FIRST_MESSAGE, SEEDED_FIRST_MESSAGE],
+                         ids=["dated-line-after-the-rule", "recalled-memory-between"])
+def test_the_first_turn_after_a_rotation_is_judged_without_the_handover(tmp_path, first):
+    """Daniel, 2026-12-07: "Yes, leave the handover out". Every turn in a
+    handover was judged when it happened, and the judging model answered
+    nothing at all to a turn that carried one."""
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH),
+              "/memory/store": (200, {"id": 7})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_long_transcript(tmp_path, first))
+        end = time.time() + 20
+        while time.time() < end and "/memory/store" not in server.seen:
+            time.sleep(0.1)
+
+    prompt = json.loads(server.bodies["/ollama/structured"][0])["prompt"]
+    judged = prompt[prompt.rindex("## User\n"):]
+    assert judged.startswith(
+        "## User\nwhat the person said after the rotation\n\n## Assistant\nan answer")
+
+
+def test_a_message_with_no_handover_is_judged_whole_dated_line_and_all(tmp_path):
+    """Only the join a handover leaves is cut. A message the gateway dated,
+    with recalled memory ahead of it, is judged as it always was."""
+    words = NO_HANDOVER
+    routes = {**WORKING, "/ollama/structured": _verdict_route(NO_SAVE)}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, wait_for_note=False,
+                   transcript=_long_transcript(tmp_path, words))
+        end = time.time() + 20
+        while time.time() < end and "/ollama/structured" not in server.seen:
+            time.sleep(0.1)
+
+    prompt = json.loads(server.bodies["/ollama/structured"][0])["prompt"]
+    assert "## User\n" + words + "\n\n## Assistant\nan answer" in prompt
+
+
+@pytest.mark.parametrize("first,said", [
+    (FIRST_MESSAGE, "what the person said after the rotation"),
+    (SEEDED_FIRST_MESSAGE, "what the person said after the rotation"),
+    (NO_HANDOVER, NO_HANDOVER),
+], ids=["dated-line-after-the-rule", "recalled-memory-between", "no-handover-is-whole"])
+def test_the_dsh_program_leaves_the_handover_out_of_what_the_person_said(first, said):
+    spec = importlib.util.spec_from_file_location("_ar_handover", DSH_DIR / "auto_remember.py")
+    sys.path.insert(0, str(DSH_DIR))
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(DSH_DIR))
+    entries = [{"type": "user", "message": {"content": first}},
+               {"type": "assistant", "message": {"content": [{"type": "text", "text": "an answer"}]}}]
+
+    assert mod.last_exchange(entries) == (said, "an answer")
+
+
+def _curl_that_cannot_start_the_judging_call(tmp_path: Path) -> Path:
+    """Every other call goes to the real curl. The judging call ends the way a
+    program the system refuses to start ends, which is where the process stops
+    being ours."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    real = shutil.which("curl")
+    (folder / "curl").write_text(
+        "#!/bin/bash\n"
+        'case "$*" in *"/ollama/structured"*) echo "curl: Argument list too long" >&2; exit 126;; esac\n'
+        f'exec {real} "$@"\n')
+    (folder / "curl").chmod(0o755)
+    return folder
+
+
+def test_a_request_that_never_left_the_machine_says_so_and_does_not_blame_the_model(tmp_path):
+    routes = {**WORKING, "/ollama/structured": _verdict_route(SAVE_TECH)}
+    path = f"{_curl_that_cannot_start_the_judging_call(tmp_path)}:{os.environ['PATH']}"
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server, PATH=path)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert len(notes) == 1
+    assert "could not be sent from this machine (Argument list too long)" in notes[0]["reason"]
+    assert '"cause":"not-sent"' in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+def test_a_judging_service_that_is_not_there_is_named_as_not_reached(tmp_path):
+    with _Server(dict(WORKING)) as server:
+        _run_shell(tmp_path, server, HIVE_TOOLS_URL="http://127.0.0.1:1")
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert len(notes) == 1
+    assert "could not be reached, so the turn was never judged" in notes[0]["reason"]
+    assert '"cause":"unreachable"' in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+def test_a_judging_service_that_answers_an_error_is_named_with_the_status_it_gave(tmp_path):
+    routes = {**WORKING, "/ollama/structured": (502, {"detail": "inference proxy answered 500"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert len(notes) == 1
+    assert "answered with an error (HTTP 502)" in notes[0]["reason"]
+    assert '"cause":"answered-error"' in (tmp_path / "log" / "runs.jsonl").read_text()
+
+
+def test_a_model_that_was_reached_and_answered_nothing_usable_is_the_one_blamed(tmp_path):
+    routes = {**WORKING, "/ollama/structured": (200, {"_raw": "", "_error": "non-json response"})}
+    with _Server(routes) as server:
+        _run_shell(tmp_path, server)
+
+    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
+    assert len(notes) == 1
+    assert "was reached and gave no usable answer" in notes[0]["reason"]
+
+
 def test_an_answer_that_is_not_a_verdict_is_a_failure_not_nothing_worth_saving(tmp_path):
     routes = {**WORKING, "/ollama/structured": (200, {"error": "model overloaded"})}
     with _Server(routes) as server:
@@ -326,32 +503,6 @@ def test_a_failed_save_keeps_its_evidence_and_a_good_one_does_not(tmp_path):
         _run_shell(good, server, wait_for_note=False)
     assert not _notes(good)
     assert not list((good / "log" / "runs").glob("*"))
-
-
-def test_a_soul_that_could_not_be_read_is_never_written_over_and_is_told(tmp_path):
-    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
-    routes = {**WORKING, "/graph/query": (500, {"detail": "down"}),
-              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
-              "/graph/properties/merge": (200, {"ok": True})}
-    with _Server(routes) as server:
-        _run_shell(tmp_path, server)
-
-    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
-    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
-    assert "/graph/properties/merge" not in server.seen
-
-
-def test_a_soul_that_was_read_and_found_nothing_may_still_be_added_to(tmp_path):
-    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
-    routes = {**WORKING, "/graph/query": (200, {"results": [{"entity": "Ada", "found": False,
-                                                              "count": 0, "matches": []}]}),
-              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
-              "/graph/properties/merge": (200, {"ok": True})}
-    with _Server(routes) as server:
-        _run_shell(tmp_path, server, wait_for_note=False)
-        time.sleep(1.5)
-
-    assert "/graph/properties/merge" in server.seen
 
 
 def test_the_dsh_program_notes_a_judge_error_and_a_failed_write_too(tmp_path, monkeypatch):
@@ -494,21 +645,6 @@ def test_the_install_command_puts_the_save_program_and_its_notes_beside_the_per_
 
 # --- review fixes ----------------------------------------------------------------
 
-def test_a_soul_the_store_refuses_by_name_inside_a_normal_answer_is_never_written_over(tmp_path):
-    refused = {"results": [{"entity": "Ada", "found": False, "count": 0, "matches": [],
-                            "error": "not allowed to read this entry"}]}
-    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
-    routes = {**WORKING, "/graph/query": (200, refused),
-              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
-              "/graph/properties/merge": (200, {"ok": True})}
-    with _Server(routes) as server:
-        _run_shell(tmp_path, server)
-
-    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
-    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
-    assert "/graph/properties/merge" not in server.seen
-
-
 def test_the_dsh_program_treats_a_refused_name_as_a_failure_not_as_no_such_person(
         tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("_ar2", DSH_DIR / "auto_remember.py")
@@ -595,20 +731,6 @@ def test_the_two_notes_modules_here_are_one_and_the_edge_repositorys_copy_is_the
     assert hashlib.sha256(a).hexdigest() == "3ba2d6ed759ede7b2e4150b9e67b5c20494d3513f86fbecf01898c691b93b371", (
         "the notes module changed: update PINNED in hive-edge-minds "
         "tests/test_staged_rotation_save_failures.py and its staged-hooks/shared copy")
-
-
-@pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
-def test_a_soul_entry_that_is_not_a_proper_object_is_never_written_over(tmp_path, entry):
-    soul = {"update": True, "reason": "x", "additions": ["I am new"]}
-    routes = {**WORKING, "/graph/query": (200, {"results": [entry]}),
-              "/ollama/structured": _verdict_route({**NO_SAVE, **soul}),
-              "/graph/properties/merge": (200, {"ok": True})}
-    with _Server(routes) as server:
-        _run_shell(tmp_path, server)
-
-    notes = [json.loads(p.read_text()) for p in _notes(tmp_path)]
-    assert any("soul" in n["kind"] and "could not be read" in n["reason"] for n in notes)
-    assert "/graph/properties/merge" not in server.seen
 
 
 @pytest.mark.parametrize("entry", ["a string", ["a", "list"], {}], ids=["string", "list", "empty-object"])
