@@ -2488,6 +2488,7 @@ async def test_a_turn_the_gateway_cannot_say_the_roles_for_is_not_spawned(dsh, m
 async def test_resident_unknown_tool_owner_never_moves_new_watchdog(dsh, owner, unsolicited):
     proc = _FakeProc([], ready=False)
     resident = dsh._Resident(proc, "create", {})
+    resident.tags_owner = True
     queue = asyncio.Queue()
     resident.current = queue
     resident.waiting["new"] = queue
@@ -2548,3 +2549,25 @@ def test_resident_progress_preserves_explicit_request_id(dsh, payload):
     payload["id"] = "old"
     routed = dsh._resident_dispatch(json.dumps(payload))
     assert routed is not None and routed["id"] == "old"
+
+
+async def test_a_runner_that_does_not_tag_its_tool_lines_is_still_heard_by_the_turn_in_hand(dsh):
+    """The adapter loads when a mind restarts and the runner changes when the
+    harness is rebuilt. Until both have, the runner's tool lines carry no
+    request, and a turn that lost them would be stopped as stalled while its
+    commands ran."""
+    proc = _FakeProc([], ready=False)
+    resident = dsh._Resident(proc, "create", {})
+    queue = asyncio.Queue()
+    resident.current = queue
+    resident.waiting["t1"] = queue
+    proc.stdout.feed(json.dumps({"ready": {"sessionId": "s", "mode": "create",
+                                           "reports": ["tool_done"]}}))
+    proc.stdout.feed(json.dumps({"tool": {"id": "call-a", "name": "bash", "limitMs": 60000}}))
+    proc.stdout.feed(json.dumps({"tool_done": {"id": "call-a"}}))
+    proc.stdout.eof()
+    await dsh._resident_reader(resident, {})
+
+    started, ended = queue.get_nowait(), queue.get_nowait()
+    assert started["call"]["id"] == "call-a"
+    assert (ended["kind"], ended["call_id"]) == ("tool_done", "call-a")

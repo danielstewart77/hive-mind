@@ -52,7 +52,6 @@ TABLE.add(
     "DELETE /sessions/{session_id}",
     "POST /sessions/{session_id}/suspend",
     "POST /sessions/{session_id}/resume",
-    "POST /sessions/{session_id}/reconcile-creation",
     "POST /sessions/{session_id}/message",
     # The gateway's wake (feature 2.1). The answer, the ask and the finish are
     # about a session of a mind the caller's owner owns; the handlers hold a
