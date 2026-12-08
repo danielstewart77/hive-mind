@@ -1459,6 +1459,11 @@ class _Resident:
         #: ready line: runners differ by host, and one that never writes the
         #: line must not be waited on for it.
         self.reports_done = False
+        #: Whether this process says which request a tool line belongs to,
+        #: read from the same line. The adapter loads when a mind restarts
+        #: and the runner changes when the harness is rebuilt, so the two do
+        #: not switch together: a runner that tags nothing is still heard.
+        self.tags_owner = False
         #: The turn each id is waiting on. A dict rather than a single slot
         #: because the report is matched by the id that asked for it, and a
         #: report arriving for a turn that has already given up must not be
@@ -1513,7 +1518,7 @@ def _resident_dispatch(line: str) -> dict | None:
         return {"kind": "refused", "detail": parsed["refused"]}
     delta = _delta_frame(text)
     if delta is not None:
-        return {"kind": "frame", "id": None, "frame": delta}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": delta}
     if parsed.get("unsolicited") is True and isinstance(parsed.get("message"), str):
         # Nobody is waiting for this. It is the mind speaking of its own
         # accord, which on this harness means a background child settled and
@@ -1524,13 +1529,16 @@ def _resident_dispatch(line: str) -> dict | None:
         return {"kind": "frame", "id": parsed.get("id"), "frame": message}
     call = _tool_frame(text)
     if call is not None:
-        return {"kind": "frame", "id": None, "frame": call, "call": _tool_call(text)}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": call,
+                "call": _tool_call(text), "requires_owner": True,
+                "unsolicited": parsed.get("unsolicited") is True}
     ended = _tool_done(text)
     if ended is not None:
-        return {"kind": "tool_done", "id": None, "call_id": ended}
+        return {"kind": "tool_done", "id": parsed.get("id"), "call_id": ended,
+                "requires_owner": True, "unsolicited": parsed.get("unsolicited") is True}
     progress = _progress_frame(text)
     if progress is not None:
-        return {"kind": "frame", "id": None, "frame": progress}
+        return {"kind": "frame", "id": parsed.get("id"), "frame": progress}
     return None
 
 
@@ -1596,6 +1604,7 @@ async def _resident_reader(resident: _Resident, state: dict) -> None:
             if not resident.ready.done():
                 reports = routed["ready"].get("reports")
                 resident.reports_done = isinstance(reports, list) and "tool_done" in reports
+                resident.tags_owner = isinstance(reports, list) and "tool_owner" in reports
                 resident.ready.set_result(routed["ready"])
             continue
         if kind == "report":
@@ -1616,7 +1625,34 @@ async def _resident_reader(resident: _Resident, state: dict) -> None:
         if kind == "unsolicited":
             _buffer_unsolicited(state, routed["text"])
             continue
-        queue = resident.waiting.get(routed["id"]) if routed.get("id") else resident.current
+        turn_id = routed.get("id")
+        if routed.get("requires_owner"):
+            # A resident spans turns and idle/background work. Only the outer
+            # request id owns a tool; its nested call id cannot identify a turn.
+            if routed.get("unsolicited"):
+                # Said by the runner to be nobody's: a background job's or an
+                # outlived delegate's. Not a fault, and not any turn's progress.
+                continue
+            if turn_id is None and not resident.tags_owner:
+                # A runner from before tool lines were tagged. Dropping its
+                # lines would leave every turn without progress, and a mind
+                # working through commands in silence would be stopped as
+                # stalled. It is heard as it always was, by the turn in hand.
+                queue = resident.current
+                if queue is not None:
+                    queue.put_nowait(routed)
+                continue
+            # From a runner that tags, an untagged or unknown owner is
+            # ambiguous, and is nobody's rather than the current turn's.
+            queue = resident.waiting.get(turn_id) if isinstance(turn_id, str) and turn_id else None
+            if queue is None:
+                log.warning("%s: resident tool event without a pending request owner", NAME)
+                continue
+        elif turn_id is not None:
+            queue = resident.waiting.get(turn_id) if isinstance(turn_id, str) else None
+        else:
+            # Preserve the resident's legacy untagged prose/progress/refusal path.
+            queue = resident.current
         if queue is not None:
             queue.put_nowait(routed)
     # EOF: the process is gone. Anything waiting on it is waiting for nothing.
