@@ -12,7 +12,7 @@ from comms_pg_fixture import (  # noqa: F401
 )
 
 
-@pytest.mark.parametrize("case", ["two_successful_creators", "activation_wins", "publication_cancel", "zero_row_publication"])
+@pytest.mark.parametrize("case", ["two_successful_creators", "activation_wins", "prior_deleted", "publication_cancel", "zero_row_publication"])
 def test_newer_binding_wins_and_cancelled_publication_stays_discoverable(comms_db, case):
     async def scenario():
         mgr = await make_manager(start=False)
@@ -69,15 +69,23 @@ def test_newer_binding_wins_and_cancelled_publication_stays_discoverable(comms_d
                         else:
                             connection = await asyncpg.connect(comms_db)
                             try:
-                                await connection.execute("UPDATE core.active_sessions SET session_id='newer' WHERE client_ref='test'")
+                                if case == "prior_deleted":
+                                    # The conversation the surface held is deleted while the mind
+                                    # starts the new one, and its binding goes with it. Nobody
+                                    # chose anything newer, so the new session takes the surface.
+                                    await connection.execute("DELETE FROM core.sessions WHERE id='prior'")
+                                else:
+                                    await connection.execute("UPDATE core.active_sessions SET session_id='newer' WHERE client_ref='test'")
                             finally:
                                 await connection.close()
-                            expected = "newer"
+                            expected = spawned[0] if case == "prior_deleted" else "newer"
                         release.set()
                         first = await asyncio.wait_for(task, 5)
-                        assert first["status"] == "accepted_unbound"
+                        # The one that did not get the surface is still a session the mind
+                        # started: it runs and can be spoken to by its id.
+                        assert first["status"] == "running"
                         assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == expected
-                        assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "accepted_unbound"
+                        assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "running"
         finally:
             if task is not None and not task.done():
                 task.cancel()

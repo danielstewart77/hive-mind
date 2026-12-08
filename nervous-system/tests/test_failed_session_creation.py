@@ -68,11 +68,17 @@ def creation(monkeypatch):
     monkeypatch.setattr(mgr, "_session_dict", AsyncMock(side_effect=lambda sid: rows[sid]))
     monkeypatch.setattr(bootstrap_loader, "compose_prompt_blocks", AsyncMock(return_value="soul"))
     monkeypatch.setattr(mgr, "_spawn", AsyncMock())
+    # The mind, asked to end a session whose start was not confirmed. It does
+    # not answer unless a test says it does.
+    ended = AsyncMock(return_value=False)
+    monkeypatch.setattr(mgr, "_ended_on_mind", ended)
+    monkeypatch.setattr(sessions.sessions_ops, "find_sessions",
+                        AsyncMock(side_effect=lambda **_: list(rows.values())))
 
     async def create():
         return await mgr.create_session("telegram", "123", "123", mind_id="test")
 
-    return SimpleNamespace(mgr=mgr, rows=rows, bindings=bindings, create=create)
+    return SimpleNamespace(mgr=mgr, rows=rows, bindings=bindings, create=create, ended=ended)
 
 
 @pytest.mark.parametrize("failure", [ValueError("bad bootstrap"), asyncio.CancelledError()])
@@ -101,16 +107,31 @@ def test_known_spawn_failure_deletes_only_new_row(creation, failure):
 
 @pytest.mark.parametrize("failure", [aiohttp.ServerDisconnectedError(), asyncio.TimeoutError(),
                                       asyncio.CancelledError(), RuntimeError("programming bug")])
-def test_unknown_outcome_keeps_closed_unbound_identity_without_retry(creation, failure):
+def test_a_start_the_mind_cannot_be_asked_about_keeps_its_row_unbound_and_marked_unconfirmed(creation, failure):
     creation.mgr._spawn.side_effect = failure
     expected = sessions.MindCallFailed if isinstance(failure, (aiohttp.ClientError, TimeoutError)) else type(failure)
     with pytest.raises(expected):
         asyncio.run(creation.create())
     fresh = [row for sid, row in creation.rows.items() if sid != "previous"]
     assert len(fresh) == 1
-    assert fresh[0]["status"] == ("starting" if isinstance(failure, RuntimeError) and not isinstance(failure, aiohttp.ClientError) else "creation_unknown")
+    # Never left `starting`: that is a creation still being made.
+    assert fresh[0]["status"] == "creation_unknown"
     assert creation.bindings[("telegram", "123")] == "previous"
     assert creation.mgr._spawn.await_count == 1
+
+
+@pytest.mark.parametrize("failure", [aiohttp.ServerDisconnectedError(), asyncio.TimeoutError(),
+                                      sessions.MindCallFailed("the harness failed to start")])
+def test_a_start_that_failed_after_it_was_sent_leaves_no_row_once_the_mind_has_ended_it(creation, failure):
+    """Sent, and not confirmed: the mind is told to end the session, and when
+    it answers nothing is left behind for anyone to be unable to remove."""
+    creation.mgr._spawn.side_effect = failure
+    creation.ended.return_value = True
+    with pytest.raises(sessions.MindSpawnNotStarted):
+        asyncio.run(creation.create())
+    assert list(creation.rows) == ["previous"]
+    assert creation.bindings[("telegram", "123")] == "previous"
+    assert creation.ended.await_count == 1
 
 
 def test_success_publishes_only_after_spawn(creation):

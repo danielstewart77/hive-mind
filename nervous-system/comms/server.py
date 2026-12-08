@@ -914,14 +914,21 @@ async def create_session(body: CreateSessionRequest, request: Request):
         messages = {
             "mind_unreachable": "The mind could not be reached.",
             "gateway_credential_refused": "The mind refused the gateway credential.",
-            "spawn_refused": "The mind refused to start the session.",
-            "spawn_outcome_unknown": "Session creation needs reconciliation; do not retry creation.",
+            "spawn_refused": "The mind did not start the session.",
+            "spawn_outcome_unknown": (
+                "The mind stopped answering while the session was being started, so "
+                "nobody knows whether it started. It is settled the next time the mind "
+                "can be reached, and can be deleted meanwhile."),
         }
         reason = getattr(exc, "reason", "mind_call_failed")
         if reason not in messages:
             reason = "mind_call_failed"
         payload = {"mind_id": body.mind_id, "error": reason,
                    "detail": messages.get(reason, "The mind call did not complete.")}
+        said = getattr(exc, "said", None)
+        if said:
+            # The mind's own reason: what the person can act on.
+            payload["detail"] = f"{payload['detail']} The mind said: {said}"
         if isinstance(exc, sessions.MindCreationPending):
             payload["session_id"] = exc.session_id
             payload["reconcile"] = f"/sessions/{exc.session_id}/reconcile-creation"
@@ -936,7 +943,7 @@ async def create_session(body: CreateSessionRequest, request: Request):
 @app.post("/sessions/{session_id}/reconcile-creation")
 async def reconcile_session_creation(session_id: str):
     # SessionAccess/UserAccess hold this action to the session's owner/mind.
-    # It queries the mind read-only and never spawns, kills, or changes binding.
+    # It asks the mind what it is running and never spawns or changes a binding.
     try:
         return await session_mgr.reconcile_creation(session_id)
     except sessions.SessionNotFound:
@@ -2177,7 +2184,9 @@ async def ws_attach(ws: WebSocket, session_id: str):
         await ws.close(code=4410, reason="session ended")
         return
     if session.get("status") in sessions._CREATION_PENDING:
-        await ws.close(code=4416, reason="session creation needs reconciliation")
+        # Its own code. 4416 is a refused credential, whose remedy is to
+        # re-register the mind, and that is not what is wrong here.
+        await ws.close(code=4417, reason="session start was never confirmed")
         return
     if session.get("status") == "suspended":
         await ws.close(code=4411, reason="session suspended; resume first")

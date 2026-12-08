@@ -18,8 +18,12 @@ from lucent_api.tests.conftest import an_administrator, put_credential
 SECRET = "sentinel-secret-do-not-return"
 
 
+REASON = "codex is not logged in"
+
+
 async def local_mind(mode):
-    accepted, posts, gets = {}, [], []
+    """A mind on a real local socket. ``state["dark"]`` makes it stop answering."""
+    accepted, posts, gets, state = {}, [], [], {"dark": False}
     async def spawn(request):
         body = await request.json()
         sid = body["session_id"]
@@ -31,38 +35,63 @@ async def local_mind(mode):
         if mode == "credential401":
             return aiohttp.web.Response(status=401, text=SECRET)
         if mode == "preflight503":
-            return aiohttp.web.json_response({"error": SECRET, "reason": "preflight_refused", "spawn_started": False}, status=503)
+            return aiohttp.web.json_response(
+                {"error": REASON, "debug": SECRET, "reason": "preflight_refused", "spawn_started": False},
+                status=503)
         accepted[sid] = {"id": sid, "status": "running", "model": body["model"], "harness": body.get("harness")}
-        if mode == "lost_response":
+        if mode == "gone_dark":
+            state["dark"] = True
+        if mode in ("lost_response", "gone_dark"):
             request.transport.close()
         if mode == "timeout_response":
             await asyncio.sleep(11)  # exceeds the real spawn timeout, no fake clock
         return aiohttp.web.json_response({"session_id": sid})
     async def listing(request):
+        if state["dark"]:
+            request.transport.close()
+            return aiohttp.web.Response()
         gets.append(request.path)
         return aiohttp.web.json_response(list(accepted.values()))
+    async def end(request):
+        if state["dark"]:
+            request.transport.close()
+            return aiohttp.web.Response()
+        posts.append("DELETE")
+        accepted.pop(request.match_info["sid"], None)
+        return aiohttp.web.json_response({"ok": True})
     app = aiohttp.web.Application()
     app.router.add_post("/sessions", spawn)
     app.router.add_get("/sessions", listing)
-    async def unexpected_kill(request):
-        posts.append("DELETE")
-        return aiohttp.web.json_response({"ok": True})
-    app.router.add_delete("/sessions/{sid}", unexpected_kill)
+    app.router.add_delete("/sessions/{sid}", end)
     runner = aiohttp.web.AppRunner(app)
     await runner.setup()
     site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
-    return runner, f"http://127.0.0.1:{port}", accepted, posts, gets
+    return runner, f"http://127.0.0.1:{port}", accepted, posts, gets, state
 
 
-@pytest.mark.parametrize("mode", ["dns", "lost_response", "timeout_response", "publication_rollback", "http4xx_secret",
-                                  "http500_secret", "credential401", "preflight503", "broker_secret"])
+CREATE = {"surface": "web", "surface_id": "test", "client_ref": "test", "mind_id": "asgi-mind"}
+#: What the person is told, and what the mind was sent, for each way a start fails.
+NOT_STARTED = {
+    "dns": ("mind_unreachable", 0, False),
+    "broker_secret": ("spawn_refused", 0, False),
+    "http4xx_secret": ("spawn_refused", 1, False),
+    "credential401": ("gateway_credential_refused", 1, False),
+    "preflight503": ("spawn_refused", 1, False),
+    # Sent, and not confirmed: the mind is told to end it, and answers.
+    "http500_secret": ("spawn_refused", 1, True),
+    "lost_response": ("mind_unreachable", 1, True),
+    "timeout_response": ("mind_unreachable", 1, True),
+}
+
+
+@pytest.mark.parametrize("mode", [*NOT_STARTED, "publication_rollback", "gone_dark"])
 def test_full_asgi_creation_transport_and_recovery(comms_db, monkeypatch, caplog, mode):
     async def scenario():
         from comms import server, sessions
         mgr = await make_manager(start=False)
-        runner, url, accepted, posts, gets = await local_mind(mode)
+        runner, url, accepted, posts, gets, state = await local_mind(mode)
         monkeypatch.setattr(server, "session_mgr", mgr)
         monkeypatch.setattr(mgr, "_remember_mind_name", lambda *args: None)
         monkeypatch.setattr(mgr, "_names_file_failures", lambda: [])
@@ -79,63 +108,76 @@ def test_full_asgi_creation_transport_and_recovery(comms_db, monkeypatch, caplog
             async def bind_then_fail(*args):
                 await original(*args)
                 raise WriteRejected(SECRET)
+            binding = "SELECT session_id FROM core.active_sessions WHERE client_ref='test'"
             transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
             async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test", headers={"Authorization": f"Bearer {key}"}) as client:
                 with patch("comms.bootstrap_loader.compose_prompt_blocks", AsyncMock(return_value="soul")):
                     if mode == "publication_rollback":
                         with patch.object(sessions, "_bind_created_if_unchanged", bind_then_fail):
-                            response = await client.post("/sessions", json={"surface": "web", "surface_id": "test", "client_ref": "test", "mind_id": "asgi-mind"})
+                            response = await client.post("/sessions", json=CREATE)
                     else:
-                        response = await client.post("/sessions", json={"surface": "web", "surface_id": "test", "client_ref": "test", "mind_id": "asgi-mind"})
-                assert response.status_code == 503, response.text
-                assert SECRET not in response.text
-                assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
-                rows = await fetch("SELECT id,status FROM core.sessions WHERE id <> 'prior'")
-                definitive = mode in ("dns", "http4xx_secret", "credential401", "preflight503")
-                if definitive:
-                    assert rows == []
-                    assert response.json()["error"] == ("mind_unreachable" if mode == "dns" else "gateway_credential_refused" if mode == "credential401" else "spawn_refused")
-                else:
-                    assert len(rows) == 1 and rows[0]["status"] == "creation_unknown"
-                    sid = rows[0]["id"]
-                    assert response.json()["session_id"] == sid
-                    listed = await client.get("/sessions")
-                    assert listed.status_code == 200
-                    assert any(row["id"] == sid for row in listed.json())
-                    blocked = await client.post(f"/sessions/{sid}/activate", json={"client_type": "web", "surface": "web", "client_ref": "test"})
-                    assert blocked.status_code == 409
-                    refused_delete = await client.delete(f"/sessions/{sid}")
-                    assert refused_delete.status_code == 409
-                    assert await fetchval("SELECT count(*) FROM core.sessions WHERE id=$1", sid) == 1
-                    if mode in ("lost_response", "timeout_response", "publication_rollback"):
+                        response = await client.post("/sessions", json=CREATE)
+                    assert response.status_code == 503, response.text
+                    assert SECRET not in response.text
+                    assert await fetchval(binding) == "prior"
+                    rows = await fetch("SELECT id,status FROM core.sessions WHERE id <> 'prior'")
+                    if mode in NOT_STARTED:
+                        error, sent, told_to_end = NOT_STARTED[mode]
+                        # Nothing is left behind, on the gateway or on the mind.
+                        assert rows == [] and accepted == {}
+                        assert response.json()["error"] == error
+                        assert len([p for p in posts if p != "DELETE"]) == sent
+                        assert ("DELETE" in posts) is told_to_end
+                        if mode == "preflight503":
+                            # The mind's own reason reaches the person, and nothing else of the body.
+                            assert REASON in response.json()["detail"]
+                    else:
+                        assert len(rows) == 1 and rows[0]["status"] == "creation_unknown"
+                        sid = rows[0]["id"]
+                        assert response.json()["session_id"] == sid
+                        listed = await client.get("/sessions")
+                        assert any(row["id"] == sid for row in listed.json())
+                        blocked = await client.post(f"/sessions/{sid}/activate", json={"client_type": "web", "surface": "web", "client_ref": "test"})
+                        assert blocked.status_code == 409
                         # A fresh gateway manager models a restart: only the
-                        # durable row and actual GET /sessions are required.
+                        # durable row and the mind's own list are required.
                         restarted = sessions.SessionManager()
                         monkeypatch.setattr(restarted, "mind_auth_headers", AsyncMock(return_value={"Authorization": "Bearer test-mind-only"}))
+                        monkeypatch.setattr(restarted, "_remember_mind_name", lambda *args: None)
+                        monkeypatch.setattr(restarted, "_names_file_failures", lambda: [])
+                        monkeypatch.setattr(restarted, "_refuse_unavailable_harness", AsyncMock())
                         monkeypatch.setattr(server, "session_mgr", restarted)
                         _, outsider_key = await an_administrator(admin=False)
                         denied = await client.post(f"/sessions/{sid}/reconcile-creation",
                                                    headers={"Authorization": f"Bearer {outsider_key}"})
                         assert denied.status_code == 404
                         assert gets == []
-                        reconciled = await client.post(f"/sessions/{sid}/reconcile-creation")
-                        assert reconciled.status_code == 200, reconciled.text
-                        assert reconciled.json()["outcome"] == "accepted_unbound"
-                        assert sid in accepted and sid in restarted._procs
-                        assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "accepted_unbound"
-                        assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
+                        if mode == "gone_dark":
+                            # Asked for again while the mind is still silent: the same
+                            # unconfirmed session is named, and no second one is made.
+                            again = await client.post("/sessions", json=CREATE)
+                            assert again.status_code == 503 and again.json()["session_id"] == sid
+                            assert await fetchval("SELECT count(*) FROM core.sessions WHERE id <> 'prior'") == 1
+                            assert posts == [sid]
+                            # The mind answers again, and it did start the session.
+                            state["dark"] = False
+                            reconciled = await client.post(f"/sessions/{sid}/reconcile-creation")
+                            assert reconciled.status_code == 200, reconciled.text
+                            assert reconciled.json()["outcome"] == "started"
+                            assert sid in restarted._procs
+                            assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "running"
+                            assert await fetchval(binding) == "prior"
+                            assert posts == [sid]  # asked what it runs, never told to start again
+                        else:
+                            # The mind restarted since and runs no such session.
+                            accepted.clear()
+                            reconciled = await client.post(f"/sessions/{sid}/reconcile-creation")
+                            assert reconciled.status_code == 200, reconciled.text
+                            assert reconciled.json()["outcome"] == "not_started"
+                            assert await fetchval("SELECT count(*) FROM core.sessions WHERE id=$1", sid) == 0
+                            assert await fetchval(binding) == "prior"
                         assert gets == ["/sessions"]
-                        # The safe recovery is explicit activation of the
-                        # reconciled process, not another POST to the mind.
-                        again = sessions.SessionManager()
-                        monkeypatch.setattr(again, "mind_auth_headers", AsyncMock(return_value={"Authorization": "Bearer test-mind-only"}))
-                        monkeypatch.setattr(server, "session_mgr", again)
-                        with patch.object(again, "_spawn", AsyncMock(side_effect=AssertionError("duplicate spawn"))):
-                            activated = await client.post(f"/sessions/{sid}/activate", json={"client_type": "web", "surface": "web", "client_ref": "test"})
-                            assert activated.status_code == 200, activated.text
-                assert len(posts) == (0 if mode in ("dns", "broker_secret") else 1)
                 assert SECRET not in caplog.text
-                assert "DELETE" not in posts  # no blind remote cleanup
         finally:
             mgr._procs.clear()
             mgr._mind_ids.clear()
@@ -155,7 +197,7 @@ def test_actual_mind_asgi_preflight_and_bearer_refuse_before_adapter(monkeypatch
     from minds import mind_server
     adapter = SimpleNamespace(start_session=AsyncMock(), SESSIONS={})
     monkeypatch.setattr(mind_server, "ADAPTERS", {"dsh": adapter})
-    preflight = AsyncMock(return_value=SECRET)
+    preflight = AsyncMock(return_value=REASON)
     monkeypatch.setattr(mind_server, "preflight", preflight)
 
     async def scenario():
@@ -168,7 +210,8 @@ def test_actual_mind_asgi_preflight_and_bearer_refuse_before_adapter(monkeypatch
             assert response.status_code == 503, response.text
             assert response.json()["spawn_started"] is False
             assert response.json()["reason"] == "preflight_refused"
-            assert SECRET not in response.text
+            # In the harness's own words, so whoever asked is told what to fix.
+            assert response.json()["error"] == REASON
             adapter.start_session.assert_not_awaited()
     asyncio.run(scenario())
 

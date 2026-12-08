@@ -112,6 +112,9 @@
             // shape as 4415, different fix — the broker holds a token this
             // mind no longer accepts, or none at all.
             case 4416: return {message: "mind refused the gateway's credential"};
+            // The gateway never heard whether the mind started this session.
+            // Nothing to attach to until that is settled; it can be closed.
+            case 4417: return {message: "this session's start was never confirmed — close it and open a new one"};
             // Two sources, one remedy that is not reattaching: the mind's own
             // fallback when its server has no denial-response extension, and
             // this site when the browser's sign-in has ended (signed out,

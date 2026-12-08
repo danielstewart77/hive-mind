@@ -4,63 +4,68 @@ This is a narrow gateway creation protocol, not a service admission/restart gate
 
 ## Durable states
 
-- `starting`: bootstrap succeeded and the fresh UUID is persisted, but remote
-  acceptance/publication has not completed. A gateway restart leaves this state
-  discoverable; it is not treated as an ended conversation.
-- `creation_unknown`: the POST outcome or publication outcome is uncertain.
-- `accepted_unbound`: the authenticated mind confirmed this UUID in its actual
-  `GET /sessions` adapter listing, but the gateway has not selected it on a
-  surface. It remains unbound across gateway restarts.
-- `running`: acknowledged and successfully selected on its surface.
+- `starting`: bootstrap succeeded and the fresh id is persisted; the mind has
+  not yet confirmed the start. For thirty seconds this is a creation in
+  flight, which nothing else settles.
+- `creation_unknown`: the request may have reached the mind, and the mind did
+  not answer when asked to end the session. This is the only way a creation
+  stays unsettled.
+- `running`: the mind confirmed the start. Whether a surface holds the session
+  is a separate fact (see arbitration below).
 
-All three creation states are returned by the ordinary owner-filtered
-`GET /sessions` and `GET /sessions/{id}` APIs. They are excluded from automatic
-active-session/turn processing. Starting/unknown cannot activate, attach, send,
-switch model/harness, suspend, resume or delete. Accepted-unbound must be
-explicitly activated after another read-only confirmation; attach/send remain
-blocked until then. All three states reject interrupt, effort teardown/respawn,
-and Remote Control start/stop before any remote call, RC teardown or CLI launch.
-None of these operations silently re-POSTs a pending UUID.
-A canceled state write can leave `starting` rather than `creation_unknown`; both
-have the same discoverable, non-running recovery semantics.
+The two unconfirmed states are returned by the ordinary owner-filtered
+`GET /sessions` and `GET /sessions/{id}`, and are excluded from automatic
+active-session and turn processing. Nothing can be said into one or changed on
+one: activate, attach, send, model, harness and effort switches, suspend,
+resume, interrupt and Remote Control all refuse with 409 before any remote
+call, and none re-sends the spawn. Two things can be done with one: it can be
+settled, and it can be deleted.
 
-## Safe recovery action
+## What a failed start leaves behind
 
-An authorized owner/mind uses `POST /sessions/{id}/reconcile-creation` with their
-own gateway credential. The existing SessionAccess/UserAccess owner policy
-applies. The action makes one authenticated `GET /sessions` to the recorded
-mind, bounded to five seconds. This is the actual mind server listing of its
-adapter session IDs and `status: running`, not a guessed health heuristic.
+Nothing, whenever the mind can say so.
 
-- If the UUID is present, it becomes `accepted_unbound`. No surface selection
-  changes. The owner can then explicitly use the existing activation route.
-  Activation read-confirms the identity again (including after a further
-  gateway restart) and binds the already accepted process without a spawn.
-  The no-kill/no-release recovery guarantee is for reconciliation and
-  same-surface activation; ordinary cross-surface adoption retains its
-  separately defined outgoing-terminal release semantics.
-- If the query fails, is refused, is malformed, or does not list the UUID, the
-  state remains unknown/starting. Absence does not establish no-start while a
-  delayed POST may still arrive. The action never deletes, kills or retries the
-  remote process. Another bounded read may be requested later; no retry loop or
-  unattended recovery job is installed.
+- Never connected (connection refused, a name that does not resolve), a 401, a
+  4xx, the mind's explicit preflight refusal (`{reason: preflight_refused,
+  spawn_started: false}`), or no credential to present: the session did not
+  start. The fresh row is deleted.
+- Sent and not confirmed (a timeout, a dropped connection, a 5xx from a
+  harness that failed part-way): the mind is asked to end that session id,
+  which is the right request whether it started or not. Once it answers, the
+  row is deleted. Only when it does not answer does the row become
+  `creation_unknown`.
+- Anything else raised under the spawn (a mind being renamed, the database
+  failing) keeps its own meaning and is settled the same way first; the row is
+  never left `starting` behind it.
 
-Creation HTTP 503 responses carry stable safe reason codes, and uncertain
-outcomes include the generated `session_id` and reconciliation path. Bodies and
-broker exception strings are never reflected into these responses. No upstream
-body is logged by the spawn failure handler. Cleanup/state-write diagnostics
-record identity and exception type only, not driver/provider diagnostic text.
+The person is told what happened under a stable reason code, with the mind's
+own stated reason when it gave one: the `error` string of its JSON answer, cut
+to 300 characters. That is what a mind writes for a person ("codex is not
+logged in"). Nothing else of an upstream body is shown or logged.
 
-## Refusal boundary
+## Settling an unconfirmed session
 
-A connector/DNS failure, HTTP 401, or explicit 4xx refusal is treated as no-start
-and deletes only the fresh UUID. The expected mind's preflight HTTP 503 contract
-is `{reason: preflight_refused, spawn_started: false}` and is also definite
-no-start: it is produced before adapter start. Arbitrary 5xx, timeout and reset
-are not definite refusal. Older minds without the structured preflight contract
-are conservatively retained for reconciliation. Definite-cleanup errors are
-bounded to five seconds, separately logged, and do not replace the original
-spawn exception; cancellation is never converted into a transport failure.
+`POST /sessions/{id}/reconcile-creation`, under the existing owner policy. One
+authenticated `GET /sessions` to the mind, bounded to five seconds:
+
+- the mind lists the id: it started. The row becomes `running`, bound to no
+  surface, and is picked up like any conversation nothing is holding.
+- the mind answers and does not list it: it did not start, or did not survive
+  the mind restarting. The row is deleted. The spawn call gave up after ten
+  seconds, so nothing is still on its way.
+- the mind does not answer: unknown, and nothing changes.
+
+Creating a session settles first. Before a new row is written, any unconfirmed
+row from the same surface address for the same mind is reconciled; if it is
+still unknown, the create answers 503 naming that session and makes no new
+row. So while a mind is unreachable there is at most one unconfirmed session
+per address, however often a wake, a bot or the scheduler retries.
+
+Deleting one is the ordinary delete: the mind is told to end the session, and
+the row goes whether or not the mind answers. That is the owner's call to
+make; refusing it left rows nothing could remove.
+
+The browser terminal closes an attach to an unconfirmed session with 4417.
 
 ## Surface arbitration and publication rollback
 
@@ -71,19 +76,19 @@ insert transaction, and publication compares that expected ID atomically:
 for an initially absent key. This is not a lock on a nonexistent row.
 
 A newer creator/activation selection wins. A slow accepted creator whose CAS
-loses stays `accepted_unbound`; it does not overwrite the newer selection.
-No predecessor is restored or resurrected, so failed creation does not require
-binding compensation. Same-ID ABA is not detected without a binding generation.
+loses does not overwrite the newer selection; it is `running` and unbound, a
+session the mind started that answers to its id. A predecessor deleted while
+the mind was starting took its binding with it, which is nobody choosing
+something newer: the new session takes the surface. No predecessor is restored
+or resurrected, so failed creation does not require binding compensation.
+Same-ID ABA is not detected without a binding generation.
 
 Binding and conditional status update share one PostgreSQL transaction. A
 zero-row status update is not success. Database publication failure/cancellation
-rolls both writes back and retains a discoverable identity for read-only
-reconciliation. Unexpected programming errors still propagate; the surviving
-`starting` identity remains discoverable rather than falsely `closed`.
+rolls both writes back and leaves the row unconfirmed, to be settled as above:
+the mind lists the session, so it becomes `running`.
 
-The ordinary delete endpoint refuses unacknowledged creation states, preventing
-an in-flight POST from outliving deletion of its only identity. Privileged
-out-of-band SQL deletion is not fenced by this gateway protocol. Mind removal is
+Mind removal is
 held by the existing session-to-mind RESTRICT foreign key. This change does not
 provide distributed spawn admission or protect against arbitrary direct
 privileged database mutations.

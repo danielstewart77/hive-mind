@@ -23,7 +23,7 @@ def test_pending_destructive_routes_have_no_side_effects(comms_db, monkeypatch, 
     async def scenario():
         from comms import server
         initial = await make_manager(start=False)
-        runner, url, accepted, traffic, gets = await local_mind("publication_rollback")
+        runner, url, accepted, traffic, gets, _ = await local_mind("publication_rollback")
         mgr = initial
         monkeypatch.setattr(server, "session_mgr", initial)
         monkeypatch.setattr(initial, "_remember_mind_name", lambda *args: None)
@@ -50,9 +50,7 @@ def test_pending_destructive_routes_have_no_side_effects(comms_db, monkeypatch, 
                 sid = created.json()["session_id"]
                 assert sid in accepted and sid in initial._procs
                 assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "creation_unknown"
-                if status == "accepted_unbound":
-                    await initial.reconcile_creation(sid)
-                elif status == "starting":
+                if status == "starting":
                     # Same accepted UUID represents the pre-publication phase.
                     await core.update_session(sid, status="starting")
                 if controller == "fresh_manager":
@@ -82,7 +80,7 @@ def test_pending_destructive_routes_have_no_side_effects(comms_db, monkeypatch, 
                             response = await client.request(method, f"/sessions/{sid}/{suffix}", headers=headers)
                             assert response.status_code == expected, response.text
                             if expected == 409:
-                                assert response.json()["detail"] == "Session creation needs reconciliation before use"
+                                assert response.json()["detail"].startswith("This session's start was never confirmed")
                     with pytest.raises(HTTPException) as effort:
                         await mgr.set_effort(sid, "default")
                     assert effort.value.status_code == 409
@@ -96,6 +94,14 @@ def test_pending_destructive_routes_have_no_side_effects(comms_db, monkeypatch, 
                 assert mgr._rc_procs[sid] is existing_rc
                 assert mgr._interrupts_asked == {} and mgr._interrupts_settling == {}
                 assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == status
+                assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
+                # And it can be removed. Its owner deletes it like any other
+                # session: the mind is told to end it, and the row goes.
+                mgr._rc_procs.pop(sid, None)
+                removed = await client.delete(f"/sessions/{sid}", headers=owner_headers)
+                assert removed.status_code == 200, removed.text
+                assert await fetchval("SELECT count(*) FROM core.sessions WHERE id=$1", sid) == 0
+                assert traffic == [sid, "DELETE"] and sid not in accepted
                 assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
         finally:
             mgr._procs.clear()
