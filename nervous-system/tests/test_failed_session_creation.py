@@ -73,7 +73,8 @@ def creation(monkeypatch):
     ended = AsyncMock(return_value=False)
     monkeypatch.setattr(mgr, "_ended_on_mind", ended)
     monkeypatch.setattr(sessions.sessions_ops, "find_sessions",
-                        AsyncMock(side_effect=lambda **_: list(rows.values())))
+                        AsyncMock(side_effect=lambda **asked: [
+                            row for row in rows.values() if row.get("status") == asked.get("status")]))
 
     async def create():
         return await mgr.create_session("telegram", "123", "123", mind_id="test")
@@ -93,8 +94,10 @@ def test_bootstrap_failure_writes_nothing(creation, monkeypatch, failure):
 
 @pytest.mark.parametrize("failure", [
     aiohttp.ClientConnectorError(SimpleNamespace(host="invalid", port=1, ssl=False), OSError("DNS")),
-    sessions.MindSpawnNotStarted("refused"),
-    sessions.MindRefusedCredential("credential refused"),
+    sessions.MindSpawnFailed("refused", kind="refused"),
+    sessions.MindSpawnFailed("credential refused", kind="credential"),
+    # Raised before anything was sent.
+    sessions.MindCallFailed("no credential could be read"),
 ])
 def test_known_spawn_failure_deletes_only_new_row(creation, failure):
     creation.mgr._spawn.side_effect = failure
@@ -106,7 +109,7 @@ def test_known_spawn_failure_deletes_only_new_row(creation, failure):
 
 
 @pytest.mark.parametrize("failure", [aiohttp.ServerDisconnectedError(), asyncio.TimeoutError(),
-                                      asyncio.CancelledError(), RuntimeError("programming bug")])
+                                      asyncio.CancelledError()])
 def test_a_start_the_mind_cannot_be_asked_about_keeps_its_row_unbound_and_marked_unconfirmed(creation, failure):
     creation.mgr._spawn.side_effect = failure
     expected = sessions.MindCallFailed if isinstance(failure, (aiohttp.ClientError, TimeoutError)) else type(failure)
@@ -116,22 +119,40 @@ def test_a_start_the_mind_cannot_be_asked_about_keeps_its_row_unbound_and_marked
     assert len(fresh) == 1
     # Never left `starting`: that is a creation still being made.
     assert fresh[0]["status"] == "creation_unknown"
+    # And the mind is not told to end it: it may still be starting it, and
+    # ending a session it has not registered yet ends nothing.
+    assert creation.ended.await_count == 0
     assert creation.bindings[("telegram", "123")] == "previous"
     assert creation.mgr._spawn.await_count == 1
 
 
-@pytest.mark.parametrize("failure", [aiohttp.ServerDisconnectedError(), asyncio.TimeoutError(),
-                                      sessions.MindCallFailed("the harness failed to start")])
-def test_a_start_that_failed_after_it_was_sent_leaves_no_row_once_the_mind_has_ended_it(creation, failure):
-    """Sent, and not confirmed: the mind is told to end the session, and when
-    it answers nothing is left behind for anyone to be unable to remove."""
-    creation.mgr._spawn.side_effect = failure
+def test_a_start_the_mind_said_failed_leaves_no_row_once_the_mind_has_ended_it(creation):
+    """The mind answered that starting failed: whatever it left half up is
+    ended, and nothing is left behind for anyone to be unable to remove."""
+    creation.mgr._spawn.side_effect = sessions.MindSpawnFailed(
+        "spawn failed", kind="failed", said="the harness exited at once")
     creation.ended.return_value = True
-    with pytest.raises(sessions.MindSpawnNotStarted):
+    with pytest.raises(sessions.MindSpawnNotStarted) as caught:
         asyncio.run(creation.create())
+    assert caught.value.said == "the harness exited at once"
     assert list(creation.rows) == ["previous"]
     assert creation.bindings[("telegram", "123")] == "previous"
     assert creation.ended.await_count == 1
+
+
+def test_a_start_the_mind_said_failed_keeps_its_row_when_the_mind_cannot_be_told_to_end_it(creation):
+    creation.mgr._spawn.side_effect = sessions.MindSpawnFailed("spawn failed", kind="failed")
+    with pytest.raises(sessions.MindCreationPending):
+        asyncio.run(creation.create())
+    fresh = [row for sid, row in creation.rows.items() if sid != "previous"]
+    assert [row["status"] for row in fresh] == ["creation_unknown"]
+
+
+def test_a_failure_that_is_not_the_minds_keeps_its_own_meaning_and_leaves_no_row(creation):
+    creation.mgr._spawn.side_effect = RuntimeError("programming bug")
+    with pytest.raises(RuntimeError, match="programming bug"):
+        asyncio.run(creation.create())
+    assert list(creation.rows) == ["previous"]
 
 
 def test_success_publishes_only_after_spawn(creation):
@@ -146,12 +167,12 @@ def test_success_publishes_only_after_spawn(creation):
 
 
 def test_cleanup_error_is_logged_without_replacing_spawn_failure(creation, monkeypatch, caplog):
-    failure = sessions.MindSpawnNotStarted("explicit refusal")
+    failure = sessions.MindSpawnFailed("explicit refusal", kind="refused")
     creation.mgr._spawn.side_effect = failure
     monkeypatch.setattr(sessions.core, "delete_session", AsyncMock(side_effect=RuntimeError("cleanup broke")))
     with pytest.raises(sessions.MindSpawnNotStarted) as caught:
         asyncio.run(creation.create())
-    assert caught.value is failure
+    assert caught.value.__cause__ is failure
     assert "Failed creation cleanup" in caplog.text
     assert creation.bindings[("telegram", "123")] == "previous"
     assert all(row["status"] == "starting" for sid, row in creation.rows.items() if sid != "previous")
@@ -178,9 +199,7 @@ def test_failed_creation_does_not_undo_concurrent_rebind(creation):
     assert creation.bindings[("telegram", "123")] == "concurrent"
 
 
-@pytest.mark.parametrize("status, expected", [(401, sessions.MindRefusedCredential),
-                                              (409, sessions.MindSpawnNotStarted),
-                                              (500, sessions.MindCallFailed)])
+@pytest.mark.parametrize("status, expected", [(401, "credential"), (409, "refused"), (500, "failed")])
 def test_real_spawn_maps_explicit_refusal(monkeypatch, status, expected):
     from comms import mind_maintenance
     monkeypatch.setattr(mind_maintenance, "check", AsyncMock())
@@ -206,8 +225,12 @@ def test_real_spawn_maps_explicit_refusal(monkeypatch, status, expected):
         def post(self, *args, **kwargs): return response
 
     monkeypatch.setattr(aiohttp, "ClientSession", HTTP)
-    with pytest.raises(expected):
+    with pytest.raises(sessions.MindSpawnFailed) as caught:
         asyncio.run(mgr._spawn("new", "model", resume_sid="conversation", mind_id="test"))
+    assert caught.value.kind == expected
+    # Not a MindCallFailed: a turn, a rotation or a switch that respawns a
+    # conversation catches those and carries on, and must not swallow this.
+    assert not isinstance(caught.value, sessions.MindCallFailed)
     assert "new" not in mgr._procs
 
 

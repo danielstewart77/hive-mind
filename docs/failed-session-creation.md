@@ -7,9 +7,9 @@ This is a narrow gateway creation protocol, not a service admission/restart gate
 - `starting`: bootstrap succeeded and the fresh id is persisted; the mind has
   not yet confirmed the start. For thirty seconds this is a creation in
   flight, which nothing else settles.
-- `creation_unknown`: the request may have reached the mind, and the mind did
-  not answer when asked to end the session. This is the only way a creation
-  stays unsettled.
+- `creation_unknown`: the request may have reached the mind and nothing came
+  back, or the mind said starting failed and could not then be told to end
+  what it left.
 - `running`: the mind confirmed the start. Whether a surface holds the session
   is a separate fact (see arbitration below).
 
@@ -23,25 +23,33 @@ settled, and it can be deleted.
 
 ## What a failed start leaves behind
 
-Nothing, whenever the mind can say so.
-
-- Never connected (connection refused, a name that does not resolve), a 401, a
-  4xx, the mind's explicit preflight refusal (`{reason: preflight_refused,
-  spawn_started: false}`), or no credential to present: the session did not
-  start. The fresh row is deleted.
-- Sent and not confirmed (a timeout, a dropped connection, a 5xx from a
-  harness that failed part-way): the mind is asked to end that session id,
-  which is the right request whether it started or not. Once it answers, the
-  row is deleted. Only when it does not answer does the row become
-  `creation_unknown`.
-- Anything else raised under the spawn (a mind being renamed, the database
-  failing) keeps its own meaning and is settled the same way first; the row is
-  never left `starting` behind it.
+- Never sent, or refused before anything started: a connection refused or a
+  name that does not resolve, no credential to present, a mind being renamed,
+  a 401, a 4xx, or the mind's explicit preflight refusal (`{reason:
+  preflight_refused, spawn_started: false}`). The session did not start, and
+  the fresh row is deleted.
+- The mind answered that starting failed (any other status, such as a harness
+  that died part-way): its handler has finished, so it is asked to end that
+  session id, and the row is deleted once it says the session is gone (a 2xx
+  or a 404). If it cannot be told, the row becomes `creation_unknown`.
+- Sent, and nothing came back (a timeout, a dropped connection): the row
+  becomes `creation_unknown` and the mind is not told to end anything. The
+  mind's handler does not stop because the gateway stopped listening; it runs
+  on and registers the session when the harness is up, and a mind asked to
+  end a session it has not registered yet ends nothing. Deleting the row here
+  would leave a running process nothing can find.
 
 The person is told what happened under a stable reason code, with the mind's
 own stated reason when it gave one: the `error` string of its JSON answer, cut
 to 300 characters. That is what a mind writes for a person ("codex is not
 logged in"). Nothing else of an upstream body is shown or logged.
+
+Inside the gateway the spawn call reports a mind's refusal or failure as
+`MindSpawnFailed`, a plain `RuntimeError` and deliberately not a
+`MindCallFailed`. A turn, a rotation and a switch all respawn a conversation
+and catch `MindCallFailed` to carry on with what was there; a spawn the mind
+refused has to fail those loudly, as it always did. Creating a session is the
+one caller that reads its `kind`.
 
 ## Settling an unconfirmed session
 
@@ -50,20 +58,25 @@ authenticated `GET /sessions` to the mind, bounded to five seconds:
 
 - the mind lists the id: it started. The row becomes `running`, bound to no
   surface, and is picked up like any conversation nothing is holding.
-- the mind answers and does not list it: it did not start, or did not survive
-  the mind restarting. The row is deleted. The spawn call gave up after ten
-  seconds, so nothing is still on its way.
+- the mind answers and does not list it, two minutes or more after the row was
+  written: it did not start, or did not survive the mind restarting. The mind
+  is told to end it all the same, and the row is deleted.
+- the mind answers and does not list it sooner than that: it may still be
+  starting it. Unknown, and nothing changes.
 - the mind does not answer: unknown, and nothing changes.
 
 Creating a session settles first. Before a new row is written, any unconfirmed
 row from the same surface address for the same mind is reconciled; if it is
 still unknown, the create answers 503 naming that session and makes no new
-row. So while a mind is unreachable there is at most one unconfirmed session
-per address, however often a wake, a bot or the scheduler retries.
+row. So there is at most one unconfirmed session per address, however often a
+wake, a bot or the scheduler retries, and a mind that is merely slow is not
+sent a second start on top of the first. A session belongs to its mind's
+owner, so the rows this settles are the caller's own.
 
 Deleting one is the ordinary delete: the mind is told to end the session, and
 the row goes whether or not the mind answers. That is the owner's call to
-make; refusing it left rows nothing could remove.
+make; refusing it left rows nothing could remove. A session deleted while the
+mind is still starting it is ended on the mind when the start completes.
 
 The browser terminal closes an attach to an unconfirmed session with 4417.
 

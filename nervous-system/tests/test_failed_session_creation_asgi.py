@@ -75,18 +75,18 @@ CREATE = {"surface": "web", "surface_id": "test", "client_ref": "test", "mind_id
 #: What the person is told, and what the mind was sent, for each way a start fails.
 NOT_STARTED = {
     "dns": ("mind_unreachable", 0, False),
-    "broker_secret": ("spawn_refused", 0, False),
+    "broker_secret": ("mind_call_failed", 0, False),
     "http4xx_secret": ("spawn_refused", 1, False),
     "credential401": ("gateway_credential_refused", 1, False),
     "preflight503": ("spawn_refused", 1, False),
-    # Sent, and not confirmed: the mind is told to end it, and answers.
+    # The mind answered that starting failed: it is told to end what it left.
     "http500_secret": ("spawn_refused", 1, True),
-    "lost_response": ("mind_unreachable", 1, True),
-    "timeout_response": ("mind_unreachable", 1, True),
 }
+#: Sent, and nothing came back: the mind may have started it, or still be.
+UNCONFIRMED = ("lost_response", "timeout_response", "publication_rollback", "gone_dark")
 
 
-@pytest.mark.parametrize("mode", [*NOT_STARTED, "publication_rollback", "gone_dark"])
+@pytest.mark.parametrize("mode", [*NOT_STARTED, *UNCONFIRMED])
 def test_full_asgi_creation_transport_and_recovery(comms_db, monkeypatch, caplog, mode):
     async def scenario():
         from comms import server, sessions
@@ -168,15 +168,28 @@ def test_full_asgi_creation_transport_and_recovery(comms_db, monkeypatch, caplog
                             assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "running"
                             assert await fetchval(binding) == "prior"
                             assert posts == [sid]  # asked what it runs, never told to start again
-                        else:
-                            # The mind restarted since and runs no such session.
+                        elif mode == "publication_rollback":
+                            # The mind restarted since and runs no such session. So soon
+                            # after the start it might only not be running it yet.
                             accepted.clear()
+                            early = await client.post(f"/sessions/{sid}/reconcile-creation")
+                            assert early.json()["outcome"] == "unknown"
+                            assert await fetchval("SELECT count(*) FROM core.sessions WHERE id=$1", sid) == 1
+                            # Once a start could no longer be on its way, it did not start.
+                            monkeypatch.setattr(sessions, "_CREATION_SETTLES_AFTER_S", 0.0)
                             reconciled = await client.post(f"/sessions/{sid}/reconcile-creation")
                             assert reconciled.status_code == 200, reconciled.text
                             assert reconciled.json()["outcome"] == "not_started"
                             assert await fetchval("SELECT count(*) FROM core.sessions WHERE id=$1", sid) == 0
                             assert await fetchval(binding) == "prior"
-                        assert gets == ["/sessions"]
+                        else:
+                            # Nothing came back, and the mind did start it. It was never
+                            # told to end it, and says so when asked what it runs.
+                            assert posts == [sid] and sid in accepted
+                            reconciled = await client.post(f"/sessions/{sid}/reconcile-creation")
+                            assert reconciled.json()["outcome"] == "started"
+                            assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", sid) == "running"
+                            assert await fetchval(binding) == "prior"
                 assert SECRET not in caplog.text
         finally:
             mgr._procs.clear()

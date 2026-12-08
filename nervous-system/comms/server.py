@@ -916,9 +916,10 @@ async def create_session(body: CreateSessionRequest, request: Request):
             "gateway_credential_refused": "The mind refused the gateway credential.",
             "spawn_refused": "The mind did not start the session.",
             "spawn_outcome_unknown": (
-                "The mind stopped answering while the session was being started, so "
-                "nobody knows whether it started. It is settled the next time the mind "
-                "can be reached, and can be deleted meanwhile."),
+                "The mind did not answer while the session was being started, so nobody "
+                "knows yet whether it started. It is settled by what the mind says it is "
+                "running, within two minutes if the mind can be reached, and can be "
+                "deleted meanwhile."),
         }
         reason = getattr(exc, "reason", "mind_call_failed")
         if reason not in messages:

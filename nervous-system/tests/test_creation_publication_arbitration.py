@@ -12,7 +12,7 @@ from comms_pg_fixture import (  # noqa: F401
 )
 
 
-@pytest.mark.parametrize("case", ["two_successful_creators", "activation_wins", "prior_deleted", "publication_cancel", "zero_row_publication"])
+@pytest.mark.parametrize("case", ["two_successful_creators", "activation_wins", "prior_deleted", "deleted_while_starting", "publication_cancel", "zero_row_publication"])
 def test_newer_binding_wins_and_cancelled_publication_stays_discoverable(comms_db, case):
     async def scenario():
         mgr = await make_manager(start=False)
@@ -60,6 +60,22 @@ def test_newer_binding_wins_and_cancelled_publication_stays_discoverable(comms_d
                         with pytest.raises(asyncio.CancelledError):
                             await task
                         assert await fetchval("SELECT status FROM core.sessions WHERE id=$1", spawned[0]) == "creation_unknown"
+                        assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
+                    elif case == "deleted_while_starting":
+                        # The owner deletes the session while the mind is starting it.
+                        # The mind has started it by the time that is noticed, so it is
+                        # told to end it, and the answer names no session that is gone.
+                        connection = await asyncpg.connect(comms_db)
+                        try:
+                            await connection.execute("DELETE FROM core.sessions WHERE id=$1", spawned[0])
+                        finally:
+                            await connection.close()
+                        with patch.object(mgr, "_kill_process", AsyncMock()) as told_to_end:
+                            release.set()
+                            with pytest.raises(sessions.MindSpawnNotStarted) as caught:
+                                await asyncio.wait_for(task, 5)
+                        assert not isinstance(caught.value, sessions.MindCreationPending)
+                        told_to_end.assert_awaited_once_with(spawned[0])
                         assert await fetchval("SELECT session_id FROM core.active_sessions WHERE client_ref='test'") == "prior"
                     else:
                         if case == "two_successful_creators":
