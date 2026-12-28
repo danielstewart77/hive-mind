@@ -42,7 +42,7 @@ window.addEventListener("DOMContentLoaded", async function () {
     let renameMindId = requested, renameTimer = null, renameWasPending = false;
     const renameSection = document.getElementById("mind-rename");
     const renameStatus = document.getElementById("mind-rename-status");
-    let renameLive = false;
+    let renameLive = false, renameBoxPainted = false;
     const renameSubmit = document.getElementById("mind-rename-submit");
     const renameRecover = document.getElementById("mind-rename-recover");
     function paintRename(result) {
@@ -56,6 +56,16 @@ window.addEventListener("DOMContentLoaded", async function () {
         renameLive = pending;
         if (result.status !== "none") renameSection.hidden = false;
         renameStatus.textContent = result.detail || "";
+        // The not-found box must not go on saying the Mind is being renamed
+        // once the rename ends (finding D of story 1046): only a success
+        // reloads the page, so on failed or cancelled the box is repainted
+        // with what happened. It is only repainted while the rename flow
+        // itself put it there — `mind-error` also carries unrelated errors.
+        const notFoundBox = document.getElementById("mind-error");
+        if (renameBoxPainted && !notFoundBox.hidden && !pending) {
+            notFoundBox.textContent = "The rename of this Mind has ended: " + (result.detail || result.status)
+                + ". Reload the page to see the Mind under its current name.";
+        }
         renameSubmit.disabled = pending;
         document.getElementById("mind-rename-name").disabled = pending;
         const waitingIdle = result.status === "waiting_idle";
@@ -995,9 +1005,10 @@ window.addEventListener("DOMContentLoaded", async function () {
                 document.getElementById("mind-content").hidden = true;
                 const box = document.getElementById("mind-error");
                 box.hidden = false;
+                renameBoxPainted = true;
                 box.textContent = "This Mind is being renamed, so the console does not list it under either of its names yet. "
                     + "Its rename: " + (renameStatus.textContent || "under way")
-                    + ". This page reloads when the rename ends.";
+                    + ". The status above keeps updating; this page reloads when the rename succeeds.";
                 return;
             }
             throw new Error("Mind not found");
