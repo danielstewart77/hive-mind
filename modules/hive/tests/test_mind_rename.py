@@ -308,7 +308,11 @@ def test_the_undo_says_a_file_reached_through_a_link_may_carry_the_new_folder_na
     the new folder's name and must be put right by hand."""
     import mind_rename
     admin, ident, root, transport, state, _ = rename_setup
-    state['gate_status'] = 'not_ready'
+    # The rename must actually fail and roll back for the undo record to exist:
+    # the runtime identity comes back wrong, so the rename undoes itself
+    # (finding B of story 1046 — a gate that stops before ready never reaches
+    # the rollback).
+    state['reject_runtime'] = True
 
     def respond(request):
         answer = transport.handler(request)
