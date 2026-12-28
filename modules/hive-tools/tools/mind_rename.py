@@ -212,16 +212,37 @@ def _keep_start_files(source, directory, operation):
     operation['start_files'] = {'present': present, 'absent': absent, 'seen': seen}
 
 
+def _the_link(source, path):
+    """The link that leads out of the mind's folder, named as its own path under
+    it: the first path under the folder, walking down from the folder, that
+    resolves outside it — which is the link itself (finding 3 of story 1046, so
+    a folder reached through one link is said once as the link and never as
+    every file under it). A path that is not under the folder at all is said by
+    its own path."""
+    try:
+        relative = path.relative_to(source)
+    except ValueError:
+        return str(path)
+    resolved = source.resolve()
+    for depth in range(1, len(relative.parts) + 1):
+        ancestor = source.joinpath(*relative.parts[:depth])
+        try:
+            ancestor.resolve().relative_to(resolved)
+        except (ValueError, OSError):
+            return str(Path(*relative.parts[:depth]))
+    return str(relative)
+
+
 def _inside(source, path, operation):
     """Whether this file is the mind's own: a link that leads out of the mind's
-    folder reaches something shared, which the undo does not change. Said in
-    the record, once, when it is met."""
+    folder reaches something shared, which the undo does not change. The link
+    itself is said in the record, once, when it is met."""
     try:
         path.resolve().relative_to(source.resolve())
         return True
     except ValueError:
         pass
-    named = str(path.relative_to(source)) if path.is_relative_to(source) else str(path)
+    named = _the_link(source, path)
     left = operation.setdefault('left_alone', [])
     if named not in left:
         left.append(named)

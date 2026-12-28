@@ -42,12 +42,18 @@ window.addEventListener("DOMContentLoaded", async function () {
     let renameMindId = requested, renameTimer = null, renameWasPending = false;
     const renameSection = document.getElementById("mind-rename");
     const renameStatus = document.getElementById("mind-rename-status");
+    let renameLive = false;
     const renameSubmit = document.getElementById("mind-rename-submit");
     const renameRecover = document.getElementById("mind-rename-recover");
     function paintRename(result) {
         window.clearTimeout(renameTimer);
         const pending = !["none", "success", "failed", "cancelled"].includes(result.status);
         if (pending) renameWasPending = true;
+        // The Mind is nowhere in the registry while it is being moved, so the
+        // listing below does not hold it under either name. Knowing a rename is
+        // under way is what keeps this page from saying the Mind was not found
+        // (finding 5 of story 1046): its own status is on the page instead.
+        renameLive = pending;
         if (result.status !== "none") renameSection.hidden = false;
         renameStatus.textContent = result.detail || "";
         renameSubmit.disabled = pending;
@@ -979,7 +985,23 @@ window.addEventListener("DOMContentLoaded", async function () {
         const minds = (await h.requestJson("/api/settings/minds")).minds || [];
         const mind = minds.find(function (item) { return item.id === requested || item.name === requested || (item.id || "").startsWith(requested); });
         if (mind && mind.id !== renameMindId) { renameMindId = mind.id; await pollRename(); }
-        if (!mind) throw new Error("Mind not found" + (renameStatus.textContent ? ". Its rename: " + renameStatus.textContent : ""));
+        if (!mind) {
+            // Mid-rename the Mind is in neither list: it has left the registry
+            // under its old name and has not been listed under its new one yet.
+            // "Mind not found" would be a lie here (finding 5 of story 1046), so
+            // the page says what is true and leaves the status polling above to
+            // carry on and reload when the rename ends.
+            if (renameLive) {
+                document.getElementById("mind-content").hidden = true;
+                const box = document.getElementById("mind-error");
+                box.hidden = false;
+                box.textContent = "This Mind is being renamed, so the console does not list it under either of its names yet. "
+                    + "Its rename: " + (renameStatus.textContent || "under way")
+                    + ". This page reloads when the rename ends.";
+                return;
+            }
+            throw new Error("Mind not found");
+        }
         const cfg = mind.local_config && mind.local_config.config || {};
         const proxySection = document.getElementById("mind-proxy-key");
         proxySection.dataset.mindName = mind.name;

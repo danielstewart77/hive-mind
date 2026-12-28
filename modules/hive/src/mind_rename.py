@@ -79,6 +79,15 @@ def latest(mind_id):
     return max(records, key=lambda row: row['created_at']) if records else None
 
 
+def owner_of_record(row):
+    """The owner a rename record names, read the one way the gate reads a
+    registry owner (finding 6 of story 1046): trimmed and lowercased by
+    `auth.normalize_username`, so a record carrying another case still meets the
+    same person the gate lets through. None when the record names no owner."""
+    import auth
+    return auth.normalize_username(str(row.get('owner') or '')) or None
+
+
 async def lookup(key, user):
     """The newest rename of the mind the page's address names (its id or its
     name). A mind that is in the registry is found there and answers by its id
@@ -89,10 +98,15 @@ async def lookup(key, user):
     row = await core.get_mind_by_id_or_name(key)
     if row:
         return latest(row['mind_id'])
+    import auth
     records = [json.loads(path.read_text()) for path in RENAME_DIR.glob('*.json')]
     allowed = bool(user.get('is_admin')) if user else False
+    # The record's owner is read the way the gate reads the registry's owner, so
+    # a record carrying another case cannot let the gate through and then answer
+    # "none" here (finding 6 of story 1046).
+    person = auth.normalize_username(str(user.get('username') if user else ''))
     records = [r for r in records if key in (r['mind_id'], r.get('old'), r.get('new'))
-               and (allowed or (user and r.get('owner') == user.get('username')))]
+               and (allowed or (person and owner_of_record(r) == person))]
     return max(records, key=lambda r: r['created_at']) if records else None
 
 
@@ -105,7 +119,7 @@ def owner_of_pending(key):
     for path in RENAME_DIR.glob('*.json'):
         row = json.loads(path.read_text())
         if row['status'] not in FINAL and key in (row['mind_id'], row.get('old'), row.get('new')):
-            return str(row.get('owner') or '').strip().lower() or None
+            return owner_of_record(row)
     return None
 
 
@@ -374,7 +388,12 @@ def _reason(tools):
     if tools.get('leftover'):
         parts.append(str(tools['leftover']))
     if tools.get('left_alone'):
-        parts.append('Left as they were, because they lead outside the mind\'s own folder: '
+        # Finding 2 of story 1046: these are reached through a link out of the
+        # mind's folder, so the undo does not change them and they may still
+        # carry the new folder's name. Saying they were left as they were is the
+        # opposite of what happened to a file shared between minds.
+        parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
+                     'change them; they may carry the new folder\'s name and must be put right by hand: '
                      + ', '.join(str(p) for p in tools['left_alone']) + '.')
     if tools.get('problems'):
         parts.append('Undoing it: ' + '; '.join(str(p) for p in tools['problems']))
@@ -514,6 +533,11 @@ async def advance(operation_id, key):
                     raise ValueError('The renamed runtime disagrees with the registry')
                 await _broker(operation, 'release', key)
                 await asyncio.to_thread(finish_key_folder, operation)
+                # The site may have stopped after the confirm landed: a copy
+                # the tools could not remove is said here too, never silent
+                # (finding 1 of story 1046; the same call the confirm path
+                # makes and `_recover` makes).
+                _note_start_copies(operation, tools)
                 operation.update(status='success', detail=_renamed_detail(operation))
                 save(operation)
                 return public(operation)

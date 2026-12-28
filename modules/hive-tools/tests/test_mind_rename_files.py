@@ -336,6 +336,25 @@ def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_sa
     assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
 
 
+def test_a_folder_reached_through_one_link_is_said_as_the_link_not_as_every_file_under_it(project):
+    """Finding 3 of story 1046: a start folder that is itself a link out of the
+    mind's folder reaches a shared folder. The record names the link once, never
+    each file under it."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    shared = project / 'shared-claude'
+    shared.mkdir()
+    for name in ('one.md', 'two.md', 'three.md'):
+        (shared / name).write_text('/usr/src/app/minds/renamed/.claude\n')
+    (mind / '.claude').symlink_to(shared)
+
+    record = {'old': 'original', 'new': 'renamed', 'left_alone': []}
+    mind_rename._still_names(mind, 'renamed', record)
+
+    assert record['left_alone'] == ['.claude'], record['left_alone']
+    assert not any('/' in name for name in record['left_alone']), record['left_alone']
+
+
 def _compact(value):
     """A record as the harnesses write one: no spaces."""
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
