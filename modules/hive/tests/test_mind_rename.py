@@ -389,12 +389,16 @@ def test_a_rename_is_never_shown_under_a_name_that_another_mind_now_holds(rename
     testing.run(core.rename_mind(ident, 'original', 'renamed'))
     other_id = str(uuid.uuid4())
     testing.run(core.upsert_mind(mind_id=other_id, name='original', gateway_url='http://x:8420',
-                                 model='m', harness='dsh', registered_at=1, last_seen=1, owner='other-user'))
+                                 model='m', harness='dsh', registered_at=1, last_seen=1, owner='daniel'))
 
-    # The stranger asks by the old name. The registry now holds a mind under it
-    # that is not theirs, so the gate refuses and the lookup answers none.
-    assert stranger.get(f'/api/minds/original/rename').json()['status'] == 'none'
-    assert stranger.get(f'/api/minds/{other_id}/rename').json()['status'] == 'none'
+    # The case this test decides (finding C of story 1046): the mind now named
+    # "original" belongs to daniel, not to the stranger, so neither address is
+    # the stranger's to ask about. The gate refuses both with "No such mind."
+    # and no rename record is read or leaked under a name another mind holds.
+    for address in ('original', other_id):
+        refused = stranger.get(f'/api/minds/{address}/rename')
+        assert refused.status_code == 404, (address, refused.text)
+        assert refused.json()['detail'] == 'No such mind.'
     # The owner's own id still reaches the record.
     assert admin.get(f'/api/minds/{ident}/rename').json()['operation_id'] == response.json()['operation_id']
 
