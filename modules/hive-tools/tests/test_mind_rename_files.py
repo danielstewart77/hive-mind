@@ -583,3 +583,52 @@ def test_putting_right_a_mind_whose_second_conversation_cannot_be_carried_says_w
     assert 'zzz' in message
     assert 'runtime.yaml' in message and 'dsh conversation aaa' in message
     assert 'dsh conversation zzz' not in message.split('Already changed before this')[1]
+
+
+def test_a_dsh_conversation_that_cannot_be_moved_says_which_conversation_and_why(project, monkeypatch):
+    """Story 1060: when moving a dsh conversation's folder fails during a carry, the failure names
+    the conversation and the reason, not only the operating system's words."""
+    import zstandard
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1,
+                        'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    real_rename = os.rename
+
+    def stuck(source, target, *a, **kw):
+        if Path(source).name == 'abc':
+            raise PermissionError(13, 'Permission denied')
+        return real_rename(source, target, *a, **kw)
+    monkeypatch.setattr(os, 'rename', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.carry_dsh(folder, 'original', 'renamed')
+    message = str(failure.value)
+    assert 'abc' in message
+    assert 'Permission denied' in message
+
+
+def test_a_claude_conversation_folder_that_cannot_be_moved_says_which_and_why(project, monkeypatch):
+    """Story 1060: when moving a Claude conversation's project folder fails during a carry, the
+    failure names the conversation folder and the reason, not only the operating system's words."""
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original'
+    project_folder = folder / '.claude' / 'projects' / rename_names._claude_slug(cwd)
+    project_folder.mkdir(parents=True)
+    record = _compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n'
+    (project_folder / 's1.jsonl').write_text(record)
+    real_rename = os.rename
+
+    def stuck(source, target, *a, **kw):
+        if Path(source).parent.name == 'projects':
+            raise PermissionError(13, 'Permission denied')
+        return real_rename(source, target, *a, **kw)
+    monkeypatch.setattr(os, 'rename', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.carry_claude(folder, 'original', 'renamed')
+    message = str(failure.value)
+    assert rename_names._claude_slug(cwd) in message
+    assert 'Permission denied' in message

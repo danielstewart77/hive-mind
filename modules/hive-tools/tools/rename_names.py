@@ -584,8 +584,12 @@ def carry_dsh(folder: Path, old: str, new: str, dry_run: bool = False) -> list[s
             except (ValueError, OSError, zstandard.ZstdError) as exc:
                 raise ValueError(f'the conversation {session.name} could not be rewritten: {exc}') from exc
             if target != session:
-                make_folder(target.parent, 0o700, root)   # dsh makes its own project folders 0700
-                os.rename(session, target)
+                try:
+                    make_folder(target.parent, 0o700, root)   # dsh makes its own project folders 0700
+                    os.rename(session, target)
+                except OSError as exc:
+                    raise ValueError(f'the conversation {session.name} could not be moved to {target} under the '
+                                     f'new name: {exc}') from exc
         if not dry_run:
             try:
                 project.rmdir()
@@ -652,7 +656,11 @@ def carry_claude(folder: Path, old: str, new: str, dry_run: bool = False) -> lis
             if moves:
                 done.append(f'Claude project folder {project.name}')
                 if not dry_run:
-                    os.rename(project, target)
+                    try:
+                        os.rename(project, target)
+                    except OSError as exc:
+                        raise ValueError(f'the Claude conversations in {project.name} could not be moved to '
+                                         f'{target} under the new name: {exc}') from exc
     history = folder / '.claude' / 'history.jsonl'
     if history.is_file():
         try:
