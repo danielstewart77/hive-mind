@@ -265,12 +265,21 @@ def test_a_rename_the_site_resumes_after_the_confirm_lands_still_says_a_copy_it_
     admin, ident, root, transport, state, _ = rename_setup
     confirms = []
 
+    leftover = 'The copies of the start files could not be removed from /x/start-files: Permission denied'
+
     def respond(request):
         answer = transport.handler(request)
         if request.url.path.endswith('/confirm'):
             confirms.append(request.url.path)
-            return httpx.Response(200, json={'stage': 'committed',
-                                             'leftover': 'The copies of the start files could not be removed from /x/start-files: Permission denied'})
+            return answer
+        # The leftover rides on the committed stage read — the tools' status
+        # read, which is what this resumed path actually asks for. A leftover
+        # on a confirm reply would never be read here, because this path never
+        # sends the confirm (finding A of story 1046).
+        data = answer.json()
+        if isinstance(data, dict) and data.get('stage') == 'committed':
+            data['leftover'] = leftover
+            return httpx.Response(200, json=data)
         return answer
     monkeypatch.setattr(mind_rename, 'TRANSPORT', httpx.MockTransport(respond))
     monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
