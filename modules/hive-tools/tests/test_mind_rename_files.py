@@ -632,3 +632,42 @@ def test_a_claude_conversation_folder_that_cannot_be_moved_says_which_and_why(pr
     message = str(failure.value)
     assert rename_names._claude_slug(cwd) in message
     assert 'Permission denied' in message
+
+
+def test_putting_right_a_mind_whose_codex_database_is_locked_says_one_plain_sentence_and_changes_nothing(project, monkeypatch):
+    """Story 1061: when the read-first check meets a codex database already locked against
+    reading, the failure is one plain sentence naming the database, and nothing is written."""
+    import sqlite3
+    import subprocess
+    import time
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN EXCLUSIVE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before = db.read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+        message = str(failure.value)
+        assert str(db) in message
+        assert 'could not be read' in message
+        assert message.startswith(f'the codex database {db} could not be read')
+    finally:
+        blocker.terminate()
+    assert db.read_bytes() == before     # nothing changed
+    assert not (project / 'minds' / 'renamed').exists()
