@@ -81,10 +81,13 @@ SCHEMA_JSON=$(jq -nc --argjson classes "$CLASS_NAMES_JSON" '
 PROMPT=$(printf 'Classify the following content against the data class specs below. Pick the single best-fit class. If no class fits, return action="discard" and pick whichever class is closest as data_class.\n\n### Content\n%s\n\n### Specs%s' "$CHUNK" "$SPEC_TEXT")
 
 REQ_BODY=$(jq -nc --arg p "$PROMPT" --argjson s "$SCHEMA_JSON" \
-    '{prompt: $p, schema: $s}')
+    '{prompt: $p, schema: $s, memory_work: true}')
 printf '%s' "$REQ_BODY" > "$RUN_DIR/ollama-request.json"
 
-OLLAMA_RESP=$(curl -sS -m 90 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
+# memory_work puts the classification ahead of everything else waiting for the
+# model server; the wait is the tools service's fifteen minutes plus one, so
+# its own answer arrives before curl gives up (feature 1119).
+OLLAMA_RESP=$(curl -sS -m "${REMEMBER_JUDGE_WAIT_SECONDS:-960}" -X POST "$HIVE_TOOLS_URL/ollama/structured" \
     -H "Authorization: Bearer $HIVE_TOOLS_TOKEN" \
     -H "Content-Type: application/json" \
     -d "$REQ_BODY" 2>&1)

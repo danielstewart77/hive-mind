@@ -133,6 +133,38 @@ def test_a_structured_call_goes_to_the_model_the_caller_named(
     assert [b["model"] for b in proxy.bodies()] == ["caller-model"]
 
 
+@pytest.mark.parametrize("route,extra", [
+    ("/ollama/structured", {"schema": {"type": "object"}}),
+    ("/ollama/chat", {}),
+])
+def test_only_memory_work_is_sent_ahead_of_other_waiting_requests(
+    client: TestClient, auth_headers: dict[str, str], proxy: _Proxy, route: str,
+    extra: dict[str, Any],
+) -> None:
+    """vLLM's priority scheduling serves a lower priority sooner and gives
+    every request that names none the default 0 (feature 1119)."""
+    memory = client.post(route, headers=auth_headers,
+                         json={"prompt": "save this turn", "memory_work": True, **extra})
+    other = client.post(route, headers=auth_headers, json={"prompt": "anything else", **extra})
+
+    assert memory.status_code == 200, memory.text
+    assert other.status_code == 200, other.text
+    memory_body, other_body = proxy.bodies()
+    assert memory_body["priority"] < 0
+    assert other_body.get("priority", 0) == 0
+
+
+def test_a_call_waits_fifteen_minutes_for_the_proxys_answer(
+    client: TestClient, auth_headers: dict[str, str], proxy: _Proxy
+) -> None:
+    resp = client.post("/ollama/structured", headers=auth_headers,
+                       json={"prompt": "p", "schema": {"type": "object"}, "memory_work": True})
+
+    assert resp.status_code == 200, resp.text
+    (sent,) = proxy.sent
+    assert sent.extensions["timeout"]["read"] == 15 * 60
+
+
 @pytest.mark.parametrize("content", ["not json at all", None, "[1, 2]"])
 def test_a_structured_answer_that_is_not_an_object_comes_back_marked_as_an_error(
     client: TestClient, auth_headers: dict[str, str], proxy: _Proxy, content: Any
