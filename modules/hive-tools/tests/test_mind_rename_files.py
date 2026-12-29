@@ -901,3 +901,44 @@ def test_a_thread_history_item_write_that_meets_a_lock_taken_after_the_check_say
         blocker.terminate()
     assert str(history_db) in message
     assert message.startswith(f'the codex database {history_db} could not be locked')
+
+
+def test_the_carry_after_the_stop_refuses_a_locked_database_before_rewriting_any_record(project, monkeypatch):
+    """Story 1046 re-review, nit 2: the carry that runs after the stop takes the write lock on every
+    codex database before it rewrites anything — the dry run takes no lock, as its own test says. A
+    database another process holds is refused with the same plain sentence naming it, and no record
+    file is rewritten: without the check the carry would rewrite a record first and meet the lock
+    only at the write that follows."""
+    import sqlite3
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    state_db = code / 'state_5.sqlite'
+    cwd = '/usr/src/app/minds/original'
+    rollout = code / 'sessions' / '2026-12-29' / 'rollout-t1.jsonl'
+    rollout.parent.mkdir(parents=True)
+    rollout.write_bytes(_compact({'type': 'session_meta', 'payload': {'id': 't1', 'cwd': cwd}}).encode('utf-8') + b'\n')
+    connection = sqlite3.connect(str(state_db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute('insert into threads values (?, ?, ?)',
+                       ('t1', cwd, '/usr/src/app/minds/original/.codex/sessions/2026-12-29/rollout-t1.jsonl'))
+    connection.commit()
+    connection.close()
+    blocker = _hold_write_lock(state_db)
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before_record = rollout.read_bytes()
+    before_db = state_db.read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert message.startswith(f'the codex database {state_db} could not be locked')
+    assert rollout.read_bytes() == before_record     # the check refuses before any record is rewritten
+    assert state_db.read_bytes() == before_db        # and the database is untouched
