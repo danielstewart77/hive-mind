@@ -1144,7 +1144,12 @@ class SessionManager:
         """
         lines = []
         for wake in claimed:
-            what = "died" if wake["outcome"] == "died" else "ended its turn"
+            # Plain words for the watcher: a stop somebody asked for is
+            # told as one, never as a turn that merely ended or a mind
+            # that died (story 1068).
+            what = {"died": "died",
+                    "stopped": "was stopped on request"}.get(
+                wake["outcome"], "ended its turn")
             capability = await self._watch_capability(
                 wake["watched_session_id"], wake["sender_session_id"])
             lines.append(
@@ -3153,8 +3158,9 @@ class SessionManager:
         reason = result.get("stop_reason") or result.get("outcome")
         return not (
             result.get("is_error") or result.get("error_code")
-            # Cut short by a request to stop: a turn that did not finish, so
-            # its watcher is told it died, as it was for a cut stream.
+            # Cut short by a request to stop: a turn that did not finish,
+            # recorded as its own `stopped` outcome and told to the watcher
+            # as a stop asked for (story 1068); a cut stream is still a death.
             or result.get("stopped_on_request")
             or result.get("subtype") == "error"
             or reason in ("error", "failed", "cancelled", ROTATION_NEEDED))
@@ -3261,11 +3267,18 @@ class SessionManager:
                         session_id, brief_from, f"b{uuid.uuid4().hex}", "died")
                     self._wake([brief_from])
                 return
-            ended = (not turn.get("raised")
-                     and self._turn_succeeded(turn.get("result")))
+            result = turn.get("result")
+            # A turn cut short by a request to stop says so in its own
+            # result, on every harness: the stop is recorded as `stopped`,
+            # and its watcher is told in plain words it was stopped on
+            # request (story 1068), never folded into "ended" or "died".
+            stopped = bool(result) and bool(result.get("stopped_on_request"))
+            ended = (not stopped and not turn.get("raised")
+                     and self._turn_succeeded(result))
             is_wake = wake_ids is not None or await watches.turn_is_wake(session_id)
             owed = await self._record_stop(
-                session_id, f"t{user_turn}", "ended" if ended else "died",
+                session_id, f"t{user_turn}",
+                "stopped" if stopped else ("ended" if ended else "died"),
                 wake=is_wake, turn_id=user_turn,
                 # Named even when the turn died: a reply it stored before
                 # failing is part of this stop, and left unnamed the slow
