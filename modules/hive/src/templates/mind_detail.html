@@ -42,9 +42,19 @@ window.addEventListener("DOMContentLoaded", async function () {
     let renameMindId = requested, renameTimer = null, renameWasPending = false;
     const renameSection = document.getElementById("mind-rename");
     const renameStatus = document.getElementById("mind-rename-status");
-    let renameLive = false, renameBoxPainted = false;
+    let renameLive = false, renameBoxPainted = false, renameStopped = false;
     const renameSubmit = document.getElementById("mind-rename-submit");
     const renameRecover = document.getElementById("mind-rename-recover");
+    // The not-found box may only claim the status keeps updating while polling actually
+    // runs: on recovery_required polling stops until Retry recovery is pressed (finding 3),
+    // so there the box says the rename waits for that button instead.
+    const renameBoxStopped = "This Mind's rename has stopped and will not move again until you press "
+        + "Retry recovery. The status above updates when you do; this page reloads when the rename succeeds.";
+    function renameBoxLiveText() {
+        return "This Mind is being renamed, so the console does not list it under either of its names yet. "
+            + "Its rename: " + (renameStatus.textContent || "under way")
+            + ". The status above keeps updating; this page reloads when the rename succeeds.";
+    }
     function paintRename(result) {
         window.clearTimeout(renameTimer);
         const pending = !["none", "success", "failed", "cancelled"].includes(result.status);
@@ -54,17 +64,28 @@ window.addEventListener("DOMContentLoaded", async function () {
         // under way is what keeps this page from saying the Mind was not found
         // (finding 5 of story 1046): its own status is on the page instead.
         renameLive = pending;
+        renameStopped = result.status === "recovery_required";
         if (result.status !== "none") renameSection.hidden = false;
         renameStatus.textContent = result.detail || "";
         // The not-found box must not go on saying the Mind is being renamed
         // once the rename ends (finding D of story 1046): only a success
         // reloads the page, so on failed or cancelled the box is repainted
-        // with what happened. It is only repainted while the rename flow
+        // with what happened. It must not go on saying the status keeps
+        // updating either when recovery_required has stopped the polling
+        // (finding 3 of the re-review): there the box says the rename waits
+        // for Retry recovery, and goes back to the live text if a retry
+        // resumes the rename. It is only repainted while the rename flow
         // itself put it there — `mind-error` also carries unrelated errors.
         const notFoundBox = document.getElementById("mind-error");
-        if (renameBoxPainted && !notFoundBox.hidden && !pending) {
-            notFoundBox.textContent = "The rename of this Mind has ended: " + (result.detail || result.status)
-                + ". Reload the page to see the Mind under its current name.";
+        if (renameBoxPainted && !notFoundBox.hidden) {
+            if (result.status === "recovery_required") {
+                notFoundBox.textContent = renameBoxStopped;
+            } else if (!pending) {
+                notFoundBox.textContent = "The rename of this Mind has ended: " + (result.detail || result.status)
+                    + ". Reload the page to see the Mind under its current name.";
+            } else if (notFoundBox.textContent === renameBoxStopped) {
+                notFoundBox.textContent = renameBoxLiveText();
+            }
         }
         renameSubmit.disabled = pending;
         document.getElementById("mind-rename-name").disabled = pending;
@@ -1006,9 +1027,7 @@ window.addEventListener("DOMContentLoaded", async function () {
                 const box = document.getElementById("mind-error");
                 box.hidden = false;
                 renameBoxPainted = true;
-                box.textContent = "This Mind is being renamed, so the console does not list it under either of its names yet. "
-                    + "Its rename: " + (renameStatus.textContent || "under way")
-                    + ". The status above keeps updating; this page reloads when the rename succeeds.";
+                box.textContent = renameStopped ? renameBoxStopped : renameBoxLiveText();
                 return;
             }
             throw new Error("Mind not found");
