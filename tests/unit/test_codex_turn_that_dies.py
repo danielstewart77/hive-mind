@@ -48,4 +48,5 @@ async def test_a_codex_turn_whose_process_dies_before_finishing_ends_on_a_fault_
     result = events[-1]
     assert result["type"] == "result"
     assert result["is_error"] is True
+    assert result["stop_reason"] == "error"
     assert result["error"]
