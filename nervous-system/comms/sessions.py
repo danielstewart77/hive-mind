@@ -3037,11 +3037,13 @@ class SessionManager:
                 # dropped stream read as a stop somebody asked for.
                 self._interrupts_asked.pop(session_id, None)
                 outcome: dict = {}
-                # Story 1067: once a pass has ended needing a replacement the
-                # turn is a rotation seen from the outside, and every pass
-                # from here on is told it is one, because a stop asked at any
-                # moment of the rotation stops the turn.
-                rotation_pass = False
+                # Story 1067: a rotation is one turn seen from the outside,
+                # and a stop asked at any moment of it stops the turn. A pass
+                # dispatched as a re-send is a rotation's re-send from its
+                # first moment — a gateway restarted between the overflow and
+                # the re-send resumes the debt as exactly this pass — and
+                # every pass the rotation continues with is told it is one.
+                rotation_pass = bool(resend)
                 try:
                     from comms import mind_maintenance
                     row = await self._get_row(session_id)

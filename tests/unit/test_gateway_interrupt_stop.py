@@ -133,6 +133,11 @@ async def _turn(manager, session_id: str) -> list[dict]:
     return [event async for event in manager.send_message(session_id, "go")]
 
 
+async def _resumed_turn(manager, session_id: str, content: str) -> list[dict]:
+    """The re-send a gateway restart resumes, as resume_pending_resends drives it."""
+    return [event async for event in manager.send_message(session_id, content, resend=True)]
+
+
 async def _interrupted_turn(manager, mind, session_id: str) -> list[dict]:
     """A turn in flight, then the interrupt, as the surfaces' stop command makes it."""
     turn = asyncio.ensure_future(_turn(manager, session_id))
@@ -521,5 +526,35 @@ async def test_a_stop_asked_in_the_replacement_gap_stops_the_turn_before_the_re_
     assert mind.calls == 1
     # Nothing is owed a re-send: a gateway restarted here must not send the
     # message the operator stopped.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
+
+
+async def test_a_stop_asked_of_a_re_send_a_restart_resumed_stops_the_turn_even_when_its_answer_races_in(
+        gateway, mind):
+    session = await _session(gateway)
+    # A gateway restarted between the overflow and the re-send finds the
+    # debt owed and resumes it as this turn's first pass (story 1067): the
+    # re-send is still a rotation's re-send, so a stop asked at any moment
+    # of it stops the turn — even when the re-send's answer races in behind
+    # it, the way it did in the pass this restart never saw.
+    await sessions_module._update_session(
+        session["id"], resend_content="the message", resend_dispatched_at=None)
+    answer = {"type": "result", "is_error": False, "result": "the whole answer"}
+    mind.final_event = answer
+
+    turn = asyncio.ensure_future(_resumed_turn(gateway, session["id"], "the message"))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The re-send is streaming, before its answer: the stop is asked of it.
+    await gateway.interrupt_session(session["id"])
+    # The interrupt released the re-send's stream, so the turn ends on its
+    # own either way: on the stopped ending with the fix, on the raced-in
+    # answer without it.
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1].get("stopped_on_request") is True and events[-1].get("is_error") is False
+    # The answer the mind raced in with is not the ending the surface is shown.
+    assert answer not in events
+    # Nothing is owed a re-send: the restarted gateway sent it and the
+    # operator stopped it; a second restart must not send it again.
     row = await gateway._get_row(session["id"])
     assert row["resend_content"] is None
