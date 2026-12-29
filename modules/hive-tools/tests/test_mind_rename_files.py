@@ -755,3 +755,41 @@ def test_the_check_before_the_stop_does_not_refuse_a_write_locked_codex_database
         blocker.terminate()
     assert 'codex thread t1' in carried      # the database was read, as a check reads
     assert db.read_bytes() == before         # and nothing was written
+
+
+def test_a_write_that_meets_a_lock_taken_after_the_check_says_the_same_plain_sentence(project, monkeypatch):
+    """Story 1046 re-review, nit 2: the lock is taken and given back during the check, and the
+    writes come later. A process that takes the write lock in that gap meets the write, which
+    refuses with the same plain sentence naming the database, not the raw database error."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    # The check found the database free; the lock was taken in the gap, before the write.
+    monkeypatch.setattr(rename_names, '_take_write_lock', lambda connection, path: None)
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert str(db) in message
+    assert message.startswith(f'the codex database {db} could not be locked')

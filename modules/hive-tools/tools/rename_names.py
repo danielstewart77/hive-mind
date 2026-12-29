@@ -814,7 +814,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 continue
             ids = [t for t, f in thread_file.items() if f == log]
             try:
-                history.execute('BEGIN IMMEDIATE')
+                _begin_write(history, history_path)
                 for thread_id in ids:
                     for row, a, b in history.execute(
                             'select rowid, rollout_byte_offset, rollout_end_byte_offset from thread_turns where thread_id=?',
@@ -840,7 +840,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
             roots = _read(state, state_path, 'select rowid, path from project_roots')
             skipped = _read(state, state_path, 'select rowid, rollout_path from rollout_migration_skipped_rollouts')
             if not dry_run:
-                state.execute('BEGIN IMMEDIATE')
+                _begin_write(state, state_path)
             try:
                 for thread_id, cwd, rollout in rows:
                     a, b = change(cwd or ''), change(rollout or '')
@@ -872,7 +872,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 if changes:
                     done.append(f'codex thread history ({len(changes)} items of {table})')
                     if not dry_run:
-                        history.execute('BEGIN IMMEDIATE')
+                        _begin_write(history, history_path)
                         history.executemany(f'update {table} set item_json=? where rowid=?', changes)
                         history.execute('COMMIT')
     finally:
