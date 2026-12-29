@@ -3052,10 +3052,6 @@ class SessionManager:
                             if event.get("type") == "result":
                                 turn["result"] = event
                             yield event
-                        # A request to stop belongs to the pass it was asked
-                        # of. A replacement pass (rotation, overflow re-send,
-                        # next goal round) is a different turn and starts clean.
-                        self._interrupts_asked.pop(session_id, None)
                         if outcome.get("started"):
                             turn["user_turn_id"] = outcome.get("user_turn_id")
                             turn["answer_turn_id"] = outcome.get("answer_turn_id")
@@ -3063,6 +3059,39 @@ class SessionManager:
                             turn["content"] = content
                             turn["resend"] = resend
                         follow = outcome.get("next")
+                        # A request to stop belongs to the pass it was asked
+                        # of — unless the pass ended needing a replacement
+                        # (story 1067). A rotation is one turn seen from the
+                        # outside: a stop asked at any moment of it, during a
+                        # pass's stream or while the conversation is being
+                        # replaced beneath the lock, stops the turn where it
+                        # stands, and the re-send never begins. Checked here
+                        # and not only inside a stream, because the replacement
+                        # runs between the two: a stop asked while the
+                        # conversation is being replaced is asked of no stream,
+                        # and the pass-boundary clearing below would otherwise
+                        # lose it exactly as it was asked. The request is
+                        # consumed, never left for the next pass to read.
+                        if follow and await self._take_interrupt_request(session_id):
+                            stopped = self._stopped_on_request_event(session_id)
+                            # Nothing is owed a re-send after this: the turn
+                            # ends as stopped on request. Cleared whether or
+                            # not this pass was itself the re-send, because
+                            # the overflow that led here wrote the debt,
+                            # undispatched, before the stop was asked, and a
+                            # gateway that restarts here must not send a
+                            # message the operator stopped.
+                            await self._clear_resend(session_id)
+                            await self._publish_session_event(session_id, stopped)
+                            turn["result"] = stopped
+                            yield stopped
+                            break
+                        # A request to stop belongs to the pass it was asked
+                        # of. A replacement pass (rotation, overflow re-send,
+                        # next goal round) is a different turn and starts
+                        # clean, so a request left standing after a pass that
+                        # ends without one is cleared here.
+                        self._interrupts_asked.pop(session_id, None)
                         if not follow:
                             break
                         turn.pop("result", None)
