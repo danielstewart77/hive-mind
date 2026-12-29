@@ -753,6 +753,17 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
             for thread_id, next_offset, _ in _read(history, history_path, 'select * from thread_history_projection_state'):
                 if thread_id in thread_file and next_offset is not None:
                     offsets_by_file.setdefault(thread_file[thread_id], set()).add(next_offset)
+        # A WAL database lets reads through another process's write lock, and every codex
+        # database is WAL, so a read that succeeded does not say the database is free to
+        # carry. Take the write lock the way a live codex does, before anything is written;
+        # a database another process holds is refused as a plain sentence naming it.
+        for connection, path in ((state, state_path), (history, history_path)):
+            if connection is not None:
+                try:
+                    connection.execute('BEGIN IMMEDIATE')
+                    connection.execute('ROLLBACK')
+                except sqlite3.Error as exc:
+                    raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
         records = [p for sub in ('sessions', 'archived_sessions') if (code / sub).is_dir()
                    for p in sorted((code / sub).rglob('*.jsonl'))]
         for log in records:

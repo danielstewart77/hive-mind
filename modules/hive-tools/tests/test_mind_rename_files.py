@@ -675,3 +675,48 @@ def test_putting_right_a_mind_whose_codex_database_is_locked_says_one_plain_sent
         blocker.terminate()
     assert db.read_bytes() == before     # nothing changed
     assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_putting_right_a_mind_whose_codex_database_is_write_locked_says_one_plain_sentence_and_changes_nothing(project, monkeypatch):
+    """Story 1061: a WAL database lets reads through another process's write lock, so the
+    read-first check takes the write lock itself. The refusal is one plain sentence naming the
+    database, it comes before anything is written, and runtime.yaml is untouched."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    # The suite's docker guard makes the real _running raise, which is not the behaviour under
+    # test here. None is _running's own word for "this machine cannot say", and confirm_stopped
+    # already says the operator stopped the mind.
+    monkeypatch.setattr(rename_names, '_running', lambda compose_path, name: None)
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before_runtime = (folder / 'runtime.yaml').read_bytes()
+    before_compose = (folder / 'container' / 'compose.yaml').read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+        message = str(failure.value)
+        assert str(db) in message
+        assert message.startswith(f'the codex database {db} could not be locked')
+    finally:
+        blocker.terminate()
+    assert (folder / 'runtime.yaml').read_bytes() == before_runtime   # nothing changed
+    assert (folder / 'container' / 'compose.yaml').read_bytes() == before_compose
+    assert not (project / 'minds' / 'renamed').exists()
