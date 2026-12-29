@@ -335,12 +335,14 @@ async def test_a_second_stop_that_finds_nothing_running_does_not_undo_the_first(
     assert events[-1]["stopped_on_request"] is True
 
 
-async def test_a_stop_asked_of_a_pass_that_ends_for_a_replacement_does_not_colour_the_next_pass(
+async def test_a_stop_asked_while_a_rotation_is_running_stops_the_turn_and_the_re_send_never_begins(
         gateway, mind, monkeypatch):
     session = await _session(gateway)
-    # Pass one ends on an overflow, which sends the turn again on a fresh
-    # conversation. The replacement itself reaches the mind and is not what is
-    # under test, so it is answered here.
+    # Pass one ends on an overflow, which would send the turn again on a
+    # fresh conversation. A rotation is one turn seen from the outside
+    # (story 1067), so a stop asked at any moment of it stops the turn. The
+    # replacement itself reaches the mind and is not what is under test, so
+    # it is answered here.
     mind.first_pass_result = {
         "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
 
@@ -352,7 +354,8 @@ async def test_a_stop_asked_of_a_pass_that_ends_for_a_replacement_does_not_colou
     turn = asyncio.ensure_future(_turn(gateway, session["id"]))
     await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
     await gateway.interrupt_session(session["id"])
-    # The second pass opens, then its stream drops with nobody asking.
+    # Were the stop lost, the second pass would open; give it room to, so
+    # the turn ends on its own either way.
     for _ in range(100):
         if mind.calls > 1:
             break
@@ -360,4 +363,51 @@ async def test_a_stop_asked_of_a_pass_that_ends_for_a_replacement_does_not_colou
     mind.released.setdefault(session["id"], asyncio.Event()).set()
 
     events = await asyncio.wait_for(turn, 5)
-    assert not any(e.get("stopped_on_request") for e in events)
+    assert events[-1]["type"] == "result"
+    assert events[-1]["stopped_on_request"] is True and events[-1]["is_error"] is False
+    assert events.count(PARTIAL) == 1
+
+
+async def test_a_stop_asked_while_the_conversation_is_being_replaced_stops_the_turn_and_clears_the_re_send_it_owed(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes before the stop was asked,
+        # undispatched, the way the real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": False}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked while the conversation is being replaced: no stream
+    # is running to hear it, and the pass boundary must not lose it.
+    await gateway.interrupt_session(session["id"])
+    release.set()
+    # Were the stop lost, the second pass would open; give it room to, so
+    # the turn ends on its own either way.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1]["type"] == "result"
+    assert events[-1]["stopped_on_request"] is True and events[-1]["is_error"] is False
+    # Nothing is owed a re-send: a gateway restarted here must not send the
+    # message the operator stopped.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
