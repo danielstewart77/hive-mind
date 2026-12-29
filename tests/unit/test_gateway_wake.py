@@ -46,6 +46,7 @@ class FakeMind:
         self.cut: set[str] = set()
         self.app = web.Application()
         self.app.router.add_post("/sessions/{sid}/message", self._message)
+        self.app.router.add_post("/sessions/{sid}/interrupt", self._interrupt)
         #: what the gateway handed this mind for its surface to deliver.
         self.handed: list[dict] = []
         self.app.router.add_post("/sessions/{sid}/proactive", self._proactive)
@@ -54,6 +55,14 @@ class FakeMind:
     async def _proactive(self, request: web.Request) -> web.Response:
         self.handed.append({"sid": request.match_info["sid"], **await request.json()})
         return web.json_response({"queued": True})
+
+    async def _interrupt(self, request: web.Request) -> web.Response:
+        # The stop reaped the turn's process: a held turn goes on to its
+        # scripted end, as a mind really killed by an interrupt does.
+        gate = self.hold.get(request.match_info["sid"])
+        if gate is not None:
+            gate.set()
+        return web.json_response({"ok": True, "message": "interrupted"})
 
     async def _message(self, request: web.Request) -> web.StreamResponse:
         sid = request.match_info["sid"]
@@ -172,6 +181,37 @@ async def test_a_turn_that_dies_wakes_the_sender_and_says_it_died(gateway, mind)
 
     woken = _wakes_to(mind, sender)
     assert len(woken) == 1 and "died" in woken[0]
+
+
+async def test_a_mind_waiting_on_a_turn_stopped_on_request_is_told_it_was_stopped_on_request(
+        gateway, mind):
+    """Story 1068: a mind waiting on a stopped turn, on any harness, is told
+    in plain words that it was stopped on request — never that the turn
+    ended or that the mind died."""
+    worker = await _session(gateway, OTHER)
+    sender = await _session(gateway)
+    await _watch(gateway, worker, sender, "build the thing")
+    mind.hold[worker["id"]] = asyncio.Event()
+    mind.script[worker["id"]] = [
+        {"type": "assistant",
+         "message": {"content": [{"type": "text", "text": "Half an answ"}]}},
+        {"type": "result", "stop_reason": "stopped", "is_error": False},
+    ]
+
+    turn = asyncio.ensure_future(_turn(gateway, worker["id"]))
+    await asyncio.wait_for(
+        mind.entered.setdefault(worker["id"], asyncio.Event()).wait(), 5)
+    await gateway.interrupt_session(worker["id"])
+    events = await asyncio.wait_for(turn, 5)
+    await _settle(gateway)
+
+    assert any(event.get("type") == "result"
+               and event.get("stopped_on_request") for event in events)
+    woken = _wakes_to(mind, sender)
+    assert len(woken) == 1
+    assert "was stopped on request" in woken[0]
+    answer = await gateway.latest_answer(worker["id"])
+    assert answer["outcome"] == "stopped" and answer["answer"] is None
 
 
 async def test_a_brief_accepted_but_never_started_wakes_its_sender_that_it_died(
