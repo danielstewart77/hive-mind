@@ -720,3 +720,38 @@ def test_putting_right_a_mind_whose_codex_database_is_write_locked_says_one_plai
     assert (folder / 'runtime.yaml').read_bytes() == before_runtime   # nothing changed
     assert (folder / 'container' / 'compose.yaml').read_bytes() == before_compose
     assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_the_check_before_the_stop_does_not_refuse_a_write_locked_codex_database(project, monkeypatch):
+    """Story 1046 re-review, nit 1: the check a rename runs before it stops the mind is a pure
+    read. A codex database another process holds the write lock on is read, not refused: the
+    stop frees the lock, and the lock check belongs to the step that runs after it."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before = db.read_bytes()
+    try:
+        carried = rename_names.check(folder, 'original', 'renamed')
+    finally:
+        blocker.terminate()
+    assert 'codex thread t1' in carried      # the database was read, as a check reads
+    assert db.read_bytes() == before         # and nothing was written

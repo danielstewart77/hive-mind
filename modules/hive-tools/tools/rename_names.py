@@ -708,6 +708,42 @@ def _keep_database_owner(path: Path, like: os.stat_result) -> None:
             os.chown(part, like.st_uid, like.st_gid)
 
 
+def _begin_write(connection: sqlite3.Connection, path: Path) -> None:
+    """The write lock taken for a write. A database another process holds is refused as one
+    plain sentence naming it, the sentence the lock check raises (story 1061)."""
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
+
+
+def _take_write_lock(connection: sqlite3.Connection, path: Path) -> None:
+    """The write lock taken the way a live codex takes it, and given back at once, to say
+    whether the database is free to carry: a database another process holds is refused as
+    the same plain sentence naming it (story 1061)."""
+    try:
+        _begin_write(connection, path)
+        connection.execute('ROLLBACK')
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
+
+
+def _probe_locks(folder: Path) -> None:
+    """Every codex database that is there, locked and unlocked again: what a dry run no
+    longer does, done once the mind is stopped and before put_right writes anything. A
+    database another process holds is refused as one plain sentence naming it (story 1061)."""
+    for rel in CARRIED_DATABASES:
+        path = folder / rel
+        if path.is_file():
+            like = path.stat()
+            connection = _connect(path)
+            try:
+                _take_write_lock(connection, path)
+            finally:
+                connection.close()
+                _keep_database_owner(path, like)
+
+
 def _rollout_file(folder: Path, value: str):
     """Where on this machine a rollout path as the mind's container wrote it is: the part
     under the mind's own `.codex`, whichever name the folder had when it was written."""
@@ -755,15 +791,15 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                     offsets_by_file.setdefault(thread_file[thread_id], set()).add(next_offset)
         # A WAL database lets reads through another process's write lock, and every codex
         # database is WAL, so a read that succeeded does not say the database is free to
-        # carry. Take the write lock the way a live codex does, before anything is written;
-        # a database another process holds is refused as a plain sentence naming it.
-        for connection, path in ((state, state_path), (history, history_path)):
-            if connection is not None:
-                try:
-                    connection.execute('BEGIN IMMEDIATE')
-                    connection.execute('ROLLBACK')
-                except sqlite3.Error as exc:
-                    raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
+        # carry. The carry, which runs once the mind is stopped, takes the write lock the
+        # way a live codex does, before anything is written; a database another process
+        # holds is refused as a plain sentence naming it. A dry run takes no lock: the
+        # check that runs before the mind is stopped reads only, and a live codex holds
+        # the lock until the stop frees it.
+        if not dry_run:
+            for connection, path in ((state, state_path), (history, history_path)):
+                if connection is not None:
+                    _take_write_lock(connection, path)
         records = [p for sub in ('sessions', 'archived_sessions') if (code / sub).is_dir()
                    for p in sorted((code / sub).rglob('*.jsonl'))]
         for log in records:
@@ -934,6 +970,9 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
             raise ValueError(f'{path.relative_to(folder)} is owned by {path.stat().st_uid} and this account '
                              f'cannot write it: run this as root (the files it writes keep their owners)')
     planned = check(folder, old, new)
+    # The check read the databases and, being a dry run, took no lock; this whole run is once
+    # the mind is stopped, so the write lock is taken here, before anything is written.
+    _probe_locks(folder)
     if compose_path.is_file():
         raw = compose_path.read_bytes()
         swapped = swap_bytes(raw, old, new)         # as text, so its comments stay
