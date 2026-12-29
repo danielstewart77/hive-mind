@@ -575,7 +575,7 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
     printf '%s' "$PROMPT" > "$RUN_DIR/prompt.txt"
     printf '%s' "$SCHEMA_JSON" > "$RUN_DIR/schema.json"
     jq -nc --rawfile p "$RUN_DIR/prompt.txt" --slurpfile s "$RUN_DIR/schema.json" \
-        '{prompt: $p, schema: $s[0]}' > "$RUN_DIR/ollama-request.json" 2> "$RUN_DIR/ollama-request-error.txt"
+        '{prompt: $p, schema: $s[0], memory_work: true}' > "$RUN_DIR/ollama-request.json" 2> "$RUN_DIR/ollama-request-error.txt"
     PREP_EXIT=$?
     if [ $PREP_EXIT -ne 0 ] || [ ! -s "$RUN_DIR/ollama-request.json" ]; then
         _log "$(jq -nc --arg ts "$ISO_NOW" --arg sid "$SESSION_ID" \
@@ -590,8 +590,11 @@ print(dsh_transcript.log_origin(json.load(sys.stdin)['transcript_path']))
 
     # No -f: the service's own words for an error are the reason, and -f
     # throws them away. curl's complaints go to a file of their own, so they
-    # are never read as part of the answer.
-    OLLAMA_HTTP=$(curl -sS -m 120 -X POST "$HIVE_TOOLS_URL/ollama/structured" \
+    # are never read as part of the answer. `memory_work` puts the call ahead
+    # of every other request waiting for the model server, and the wait is the
+    # tools service's fifteen minutes plus a minute, so the service's own
+    # answer, even its timeout, arrives before curl gives up (feature 1119).
+    OLLAMA_HTTP=$(curl -sS -m "${AUTO_REMEMBER_JUDGE_WAIT_SECONDS:-960}" -X POST "$HIVE_TOOLS_URL/ollama/structured" \
         -H @<(_tools_header) \
         -H "Content-Type: application/json" \
         --data-binary @"$RUN_DIR/ollama-request.json" \

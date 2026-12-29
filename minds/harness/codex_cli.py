@@ -70,6 +70,9 @@ RUNTIME_ENV: dict[str, Any] = mind_key.runtime_env(RUNTIME.get("env", {}) or {})
 
 NS_URL = os.environ.get("HIVE_MIND_SERVER_URL", "http://server:8420")
 
+#: How long codex waits on a silent stream from a local model, in ms.
+LOCAL_STREAM_IDLE_TIMEOUT_MS = 30 * 60 * 1000
+
 # CODEX_HOME is codex's canonical knob and the container already exports it;
 # runtime.yaml is the fallback for a bare invocation. Only a codex mind's
 # `runtime_config_dir` is codex's: one mind server runs every harness, and on
@@ -190,6 +193,12 @@ def _provider_args() -> list[str]:
         f'model_providers.{provider_key}.base_url="{base_url}"',
         "-c",
         f'model_providers.{provider_key}.env_key="OPENAI_API_KEY"',
+        # The local model server is one card shared by every mind. A turn can
+        # wait behind the longest running request, or be paused and resumed by
+        # the server, with nothing on the stream; codex's five-minute default
+        # would end that turn for a wait that is not a failure (feature 1119).
+        "-c",
+        f"model_providers.{provider_key}.stream_idle_timeout_ms={LOCAL_STREAM_IDLE_TIMEOUT_MS}",
     ]
 
 

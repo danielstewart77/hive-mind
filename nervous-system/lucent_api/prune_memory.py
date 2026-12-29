@@ -199,13 +199,22 @@ def _parse_iso(ts: str) -> float | None:
         return None
 
 
+#: vLLM's scheduling priority for memory work: lower is served sooner, and
+#: every request that is not memory work carries the default 0.
+MEMORY_WORK_PRIORITY = -10
+#: How long one verdict is waited for (feature 1119).
+CLASSIFY_TIMEOUT_SECONDS = 15 * 60
+
+
 async def _classify(prompt: str, schema: dict) -> dict | None:
     """One structured verdict through the proxy's chat route, or None.
 
     The proxy, its key and the model are `INFERENCE_PROXY_URL`,
     `INFERENCE_PROXY_KEY` and `LUCENT_CLASSIFIER_MODEL`; with any unset the
     call is not made and the entry falls through to decay, as a failed call
-    does. In a thread: the call is `requests` with a two-minute timeout and
+    does. The call is memory work: it asks the model server to serve it ahead
+    of every other waiting request, and waits up to fifteen minutes, since the
+    server is one card shared by every mind. In a thread: the call is `requests` and
     the pruner is awaited on the scheduler's event loop, which also serves
     `/health` and every memory route.
     """
@@ -221,9 +230,10 @@ async def _classify(prompt: str, schema: dict) -> dict | None:
             json={"model": model,
                   "messages": [{"role": "user", "content": prompt}],
                   "response_format": {"type": "json_schema", "json_schema": {
-                      "name": "verdict", "strict": True, "schema": schema}}},
+                      "name": "verdict", "strict": True, "schema": schema}},
+                  "priority": MEMORY_WORK_PRIORITY},
             headers={"Authorization": f"Bearer {key}"},
-            timeout=120,
+            timeout=CLASSIFY_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]

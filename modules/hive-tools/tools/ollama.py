@@ -39,7 +39,17 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/ollama", tags=["ollama"])
 
 DEFAULT_MODEL_VAR = "HIVE_TOOLS_DEFAULT_MODEL"
-TIMEOUT_SECONDS = 90
+#: How long one call waits for the proxy's answer. Fifteen minutes, because
+#: the local model server serves one card shared by every mind: a call can
+#: wait behind the longest running request (12.5 minutes seen) and be paused
+#: and resumed by the server, and neither is a failure (feature 1119).
+TIMEOUT_SECONDS = 15 * 60
+#: Reaching the proxy at all is quick or it is not there.
+CONNECT_SECONDS = 15
+#: The scheduling priority a memory call asks the model server for. The local
+#: server runs vLLM's priority scheduling, where lower is served sooner and
+#: every other request carries the default 0; other upstreams drop the field.
+MEMORY_WORK_PRIORITY = -10
 
 
 class StructuredRequest(BaseModel):
@@ -47,6 +57,9 @@ class StructuredRequest(BaseModel):
     json_schema: dict[str, Any] = Field(alias="schema")
     model: str | None = None
     system: str | None = None
+    #: The caller is saving, classifying or summarising memory: the call goes
+    #: ahead of every other request waiting for the model server.
+    memory_work: bool = False
 
     model_config = {"populate_by_name": True}
 
@@ -55,6 +68,7 @@ class ChatRequest(BaseModel):
     prompt: str
     model: str | None = None
     system: str | None = None
+    memory_work: bool = False
 
 
 def _unset(*names: str) -> HTTPException:
@@ -123,7 +137,7 @@ def _refused(resp: httpx.Response) -> HTTPException:
 async def _send(method: str, path: str, key: str, *, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
     root = _proxy()
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=CONNECT_SECONDS)) as client:
             resp = await client.request(
                 method, f"{root}{path}", json=json_body,
                 headers={"Authorization": f"Bearer {key}"},
@@ -142,7 +156,8 @@ async def _send(method: str, path: str, key: str, *, json_body: dict[str, Any] |
 
 
 async def _complete(
-    key: str, *, model: str, prompt: str, system: str | None, schema: dict[str, Any] | None
+    key: str, *, model: str, prompt: str, system: str | None, schema: dict[str, Any] | None,
+    memory_work: bool = False,
 ) -> str:
     """One chat completion through the proxy; the answer's text, or "" when it has none."""
     messages: list[dict[str, str]] = []
@@ -150,6 +165,8 @@ async def _complete(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
     body: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+    if memory_work:
+        body["priority"] = MEMORY_WORK_PRIORITY
     if schema is not None:
         # Not strict: the schema is the caller's, and a strict upstream
         # rejects one that does not close every object.
@@ -180,7 +197,8 @@ async def structured(
     del caller
     _proxy()  # an unset proxy is named before an unset default model
     raw = await _complete(
-        _calling_key(request), model=_model(body.model), prompt=body.prompt, system=body.system, schema=body.json_schema
+        _calling_key(request), model=_model(body.model), prompt=body.prompt, system=body.system, schema=body.json_schema,
+        memory_work=body.memory_work,
     )
     try:
         parsed = json.loads(raw)
@@ -201,7 +219,8 @@ async def chat(
     """Plain-text generation. Returns `{"response": "<text>"}`."""
     del caller
     _proxy()  # an unset proxy is named before an unset default model
-    text = await _complete(_calling_key(request), model=_model(body.model), prompt=body.prompt, system=body.system, schema=None)
+    text = await _complete(_calling_key(request), model=_model(body.model), prompt=body.prompt, system=body.system, schema=None,
+                             memory_work=body.memory_work)
     return {"response": text}
 
 

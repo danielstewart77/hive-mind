@@ -224,6 +224,15 @@ def chunks(verdict: dict, person_resolves) -> list[tuple[str, str, str]]:
     return out
 
 
+#: How long the verdict is waited for. The local model server is one card
+#: shared by every mind: the call can wait behind the longest running request
+#: and be paused and resumed by the server, and neither is a failure.
+CLASSIFY_TIMEOUT_SECONDS = 15 * 60
+#: vLLM's scheduling priority for memory work: lower is served sooner, and
+#: every request that is not memory work carries the default 0.
+MEMORY_WORK_PRIORITY = -10
+
+
 def classify(proxy_url: str, key: str, model: str, prompt: str) -> dict:
     """The classifier's verdict, from the proxy's chat route under SCHEMA."""
     reply = hive.request("POST", f"{proxy_url}/v1/chat/completions", key, {
@@ -231,7 +240,8 @@ def classify(proxy_url: str, key: str, model: str, prompt: str) -> dict:
         "messages": [{"role": "user", "content": prompt}],
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "turn_classification", "strict": True, "schema": SCHEMA}},
-    }, timeout=120)
+        "priority": MEMORY_WORK_PRIORITY,
+    }, timeout=CLASSIFY_TIMEOUT_SECONDS)
     content = ((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     verdict = json.loads(content)
     if not isinstance(verdict, dict):
