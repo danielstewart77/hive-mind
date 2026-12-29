@@ -3037,6 +3037,11 @@ class SessionManager:
                 # dropped stream read as a stop somebody asked for.
                 self._interrupts_asked.pop(session_id, None)
                 outcome: dict = {}
+                # Story 1067: once a pass has ended needing a replacement the
+                # turn is a rotation seen from the outside, and every pass
+                # from here on is told it is one, because a stop asked at any
+                # moment of the rotation stops the turn.
+                rotation_pass = False
                 try:
                     from comms import mind_maintenance
                     row = await self._get_row(session_id)
@@ -3047,7 +3052,7 @@ class SessionManager:
                         async for event in self._send_locked(
                             session_id, content, images, goal_rounds=goal_rounds,
                             resend=resend, outcome=outcome, brief_from=brief_from,
-                            wake_ids=_wake_ids,
+                            wake_ids=_wake_ids, rotation_pass=rotation_pass,
                         ):
                             if event.get("type") == "result":
                                 turn["result"] = event
@@ -3094,6 +3099,10 @@ class SessionManager:
                         self._interrupts_asked.pop(session_id, None)
                         if not follow:
                             break
+                        # From here on every pass is the rotation's re-send,
+                        # and the turn is one the operator's stop can end at
+                        # any moment (story 1067).
+                        rotation_pass = True
                         turn.pop("result", None)
                         content = follow["content"]
                         images = follow.get("images")
@@ -3280,11 +3289,15 @@ class SessionManager:
         outcome: dict,
         brief_from: str | None = None,
         wake_ids: list[int] | None = None,
+        rotation_pass: bool = False,
     ):
         """One turn of `send_message`, under its lock.
 
         A turn ending in a replacement leaves what to send next in
-        ``outcome["next"]``.
+        ``outcome["next"]``. ``rotation_pass`` says this pass runs inside a
+        rotation whose replacement has already been owed once: a stop asked
+        at any moment of that rotation stops the turn (story 1067), so the
+        result below reads it differently from a first pass's.
         """
         replaced: dict | None = None
         session = await self._get_row(session_id)
@@ -3655,9 +3668,19 @@ class SessionManager:
                                 # result says it was cut short, it was cut short
                                 # by the stop somebody asked for; a result that
                                 # says anything else (an error, an answer) is
-                                # reported as it came, never relabelled.
+                                # reported as it came, never relabelled — unless
+                                # the stop was asked during a rotation's re-send
+                                # (story 1067). There a rotation is one turn seen
+                                # from the outside and a stop asked at any moment
+                                # of it stops the turn, so an answer that raced
+                                # in behind the stop is not an ending the
+                                # operator let happen. The reply the mind wrote
+                                # is still recorded below; it is the ending that
+                                # says what happened.
                                 if self._result_says_cut_short(event):
                                     event = {**event, "stopped_on_request": True}
+                                elif rotation_pass:
+                                    event = self._stopped_on_request_event(session_id)
                             await self._publish_session_event(session_id, event)
                             if observer_only:
                                 continue
@@ -4975,8 +4998,22 @@ class SessionManager:
             raise LookupError(f"Session not found: {session_id}")
         _refuse_pending_creation(session)
 
+        # Keyed by the name the turn took its lock under, which is the one it
+        # will look the flag up by. Only a turn actually in flight is stopped
+        # by it; an idle session's next turn is not made to read as a stop
+        # nobody asked it to have.
+        asked = bool(self._locks.get(session_id) and self._locks[session_id].locked())
         proc_info = self._procs.get(session_id)
         if not proc_info:
+            # Story 1067: no process is registered, but a turn holds the
+            # lock — the gap of a replacement, the old process killed before
+            # the new one spawns. A stop asked there is a stop of that turn:
+            # it is recorded so the pass boundary reads it and the re-send
+            # never begins. The answer stays an honest nothing_running,
+            # because there is no process for a mind to have stopped, and
+            # with no turn in flight nothing is recorded, as before.
+            if asked:
+                self._interrupts_asked[session_id] = self._interrupts_asked.get(session_id, 0) + 1
             return {
                 "ok": True,
                 "session_id": session_id,
@@ -4991,11 +5028,6 @@ class SessionManager:
         import aiohttp
         # Recorded before the mind is asked: the mind's end of the stream may
         # close before this call returns, and the turn reads the flag then.
-        # Only a turn actually in flight is stopped by it; an idle session's
-        # next turn is not made to read as a stop nobody asked it to have.
-        # Keyed by the name the turn took its lock under, which is the one it
-        # will look the flag up by.
-        asked = bool(self._locks.get(session_id) and self._locks[session_id].locked())
         settled = asyncio.Event()
         if asked:
             self._interrupts_asked[session_id] = self._interrupts_asked.get(session_id, 0) + 1

@@ -411,3 +411,115 @@ async def test_a_stop_asked_while_the_conversation_is_being_replaced_stops_the_t
     # message the operator stopped.
     row = await gateway._get_row(session["id"])
     assert row["resend_content"] is None
+
+
+async def test_a_stop_asked_while_the_re_send_streams_stops_the_turn_even_when_its_answer_races_in(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # Pass one ends on an overflow, which would send the turn again on a
+    # fresh conversation. The stop below is asked after the pass boundary has
+    # been checked and passed, while the re-send is already streaming, and the
+    # re-send's answer arrives behind it: a rotation is one turn seen from the
+    # outside (story 1067), so the turn ends stopped on request, not on the
+    # answer — and nothing is left owed a re-send.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    answer = {"type": "result", "is_error": False, "result": "the whole answer"}
+    mind.final_event = answer
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Pass one runs to its overflow, so the replacement is owed and the
+    # re-send is next.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    # Were the stop lost, the re-send would stream to its answer; wait for the
+    # re-send to open before the stop is asked, so the stop lands after the
+    # pass boundary and while the re-send is running.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls == 2
+    # The stop is asked while the re-send is streaming, before its answer:
+    # the mind kills the re-send and answers interrupted, and the answer
+    # written for it still races in behind the stop.
+    await gateway.interrupt_session(session["id"])
+    # The interrupt released the re-send's stream, so the turn ends on its
+    # own either way: on the stopped ending with the fix, on the raced-in
+    # answer without it.
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1].get("stopped_on_request") is True and events[-1].get("is_error") is False
+    # The answer the mind raced in with is not the ending the surface is shown.
+    assert answer not in events
+    # Nothing is owed a re-send: a gateway restarted here must not send the
+    # message the operator stopped.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
+
+
+async def test_a_stop_asked_in_the_replacement_gap_stops_the_turn_before_the_re_send_begins(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # The replacement kills the old process before it spawns the new one, so
+    # for the width of the gap no process is registered and a stop finds
+    # nothing running — but the turn holds the lock, and the stop is of that
+    # turn (story 1067): it must be recorded, and the pass boundary must read
+    # it, so the re-send never begins.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes before the stop was asked,
+        # undispatched, the way the real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        # The gap: the old process is gone, the new one not yet spawned.
+        gateway._procs.pop(session["id"], None)
+        settling.set()
+        await release.wait()
+        # The new process the replacement spawned, as the real one is.
+        gateway._procs[session["id"]] = {
+            "_mind_url": str(mind.server.make_url("")).rstrip("/")}
+        return {"next": {"content": content, "images": images, "resend": False}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked in the gap: the honest answer is nothing_running,
+    # because there is no process for a mind to have stopped.
+    answer = await gateway.interrupt_session(session["id"])
+    assert answer["message"] == "nothing_running"
+    release.set()
+    # Were the stop lost, the re-send would open and wait on its stream;
+    # give it room to, so the turn ends on its own either way. With the fix
+    # the turn has already ended at the boundary, so this returns at once.
+    for _ in range(100):
+        if mind.calls > 1 or turn.done():
+            break
+        await asyncio.sleep(0.05)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1].get("stopped_on_request") is True and events[-1].get("is_error") is False
+    # The re-send never began: the boundary read the stop the gap had almost
+    # lost.
+    assert mind.calls == 1
+    # Nothing is owed a re-send: a gateway restarted here must not send the
+    # message the operator stopped.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
