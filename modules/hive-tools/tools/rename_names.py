@@ -584,8 +584,12 @@ def carry_dsh(folder: Path, old: str, new: str, dry_run: bool = False) -> list[s
             except (ValueError, OSError, zstandard.ZstdError) as exc:
                 raise ValueError(f'the conversation {session.name} could not be rewritten: {exc}') from exc
             if target != session:
-                make_folder(target.parent, 0o700, root)   # dsh makes its own project folders 0700
-                os.rename(session, target)
+                try:
+                    make_folder(target.parent, 0o700, root)   # dsh makes its own project folders 0700
+                    os.rename(session, target)
+                except OSError as exc:
+                    raise ValueError(f'the conversation {session.name} could not be moved to {target} under the '
+                                     f'new name: {exc}') from exc
         if not dry_run:
             try:
                 project.rmdir()
@@ -652,7 +656,11 @@ def carry_claude(folder: Path, old: str, new: str, dry_run: bool = False) -> lis
             if moves:
                 done.append(f'Claude project folder {project.name}')
                 if not dry_run:
-                    os.rename(project, target)
+                    try:
+                        os.rename(project, target)
+                    except OSError as exc:
+                        raise ValueError(f'the Claude conversations in {project.name} could not be moved to '
+                                         f'{target} under the new name: {exc}') from exc
     history = folder / '.claude' / 'history.jsonl'
     if history.is_file():
         try:
@@ -665,10 +673,28 @@ def carry_claude(folder: Path, old: str, new: str, dry_run: bool = False) -> lis
 
 # ---- codex
 
+#: How long a database read waits for a lock before it refuses, in milliseconds.
+_DB_BUSY_TIMEOUT_MS = 30000
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(str(path), timeout=30, isolation_level=None)
-    connection.execute('PRAGMA busy_timeout=30000')
+    """The database opened for a carry. A database this cannot even open is said as a plain
+    sentence naming it, never left as a raw database error (story 1061)."""
+    try:
+        connection = sqlite3.connect(str(path), timeout=_DB_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+        connection.execute(f'PRAGMA busy_timeout={_DB_BUSY_TIMEOUT_MS}')
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be opened: {exc}') from exc
     return connection
+
+
+def _read(connection: sqlite3.Connection, path: Path, sql: str, args=()) -> list:
+    """One read of a codex database. A database that cannot be read is said as a plain sentence
+    naming it, never left as a raw database error (story 1061)."""
+    try:
+        return connection.execute(sql, args).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be read: {exc}') from exc
 
 
 def _keep_database_owner(path: Path, like: os.stat_result) -> None:
@@ -680,6 +706,42 @@ def _keep_database_owner(path: Path, like: os.stat_result) -> None:
         part = Path(str(path) + suffix)
         if part.exists():
             os.chown(part, like.st_uid, like.st_gid)
+
+
+def _begin_write(connection: sqlite3.Connection, path: Path) -> None:
+    """The write lock taken for a write. A database another process holds is refused as one
+    plain sentence naming it, the sentence the lock check raises (story 1061)."""
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
+
+
+def _take_write_lock(connection: sqlite3.Connection, path: Path) -> None:
+    """The write lock taken the way a live codex takes it, and given back at once, to say
+    whether the database is free to carry: a database another process holds is refused as
+    the same plain sentence naming it (story 1061)."""
+    try:
+        _begin_write(connection, path)
+        connection.execute('ROLLBACK')
+    except sqlite3.Error as exc:
+        raise ValueError(f'the codex database {path} could not be locked: {exc}') from exc
+
+
+def _probe_locks(folder: Path) -> None:
+    """Every codex database that is there, locked and unlocked again: what a dry run no
+    longer does, done once the mind is stopped and before put_right writes anything. A
+    database another process holds is refused as one plain sentence naming it (story 1061)."""
+    for rel in CARRIED_DATABASES:
+        path = folder / rel
+        if path.is_file():
+            like = path.stat()
+            connection = _connect(path)
+            try:
+                _take_write_lock(connection, path)
+            finally:
+                connection.close()
+                _keep_database_owner(path, like)
 
 
 def _rollout_file(folder: Path, value: str):
@@ -715,18 +777,29 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
     try:
         thread_file = {}
         if state is not None:
-            for thread_id, rollout in state.execute('select id, rollout_path from threads'):
+            for thread_id, rollout in _read(state, state_path, 'select id, rollout_path from threads'):
                 found = _rollout_file(folder, rollout) if isinstance(rollout, str) else None
                 if found is not None:
                     thread_file[thread_id] = found
         offsets_by_file = {}
         if history is not None:
-            for thread_id, a, b in history.execute('select thread_id, rollout_byte_offset, rollout_end_byte_offset from thread_turns'):
+            for thread_id, a, b in _read(history, history_path, 'select thread_id, rollout_byte_offset, rollout_end_byte_offset from thread_turns'):
                 if thread_id in thread_file:
                     offsets_by_file.setdefault(thread_file[thread_id], set()).update(x for x in (a, b) if x is not None)
-            for thread_id, next_offset, _ in history.execute('select * from thread_history_projection_state'):
+            for thread_id, next_offset, _ in _read(history, history_path, 'select * from thread_history_projection_state'):
                 if thread_id in thread_file and next_offset is not None:
                     offsets_by_file.setdefault(thread_file[thread_id], set()).add(next_offset)
+        # A WAL database lets reads through another process's write lock, and every codex
+        # database is WAL, so a read that succeeded does not say the database is free to
+        # carry. The carry, which runs once the mind is stopped, takes the write lock the
+        # way a live codex does, before anything is written; a database another process
+        # holds is refused as a plain sentence naming it. A dry run takes no lock: the
+        # check that runs before the mind is stopped reads only, and a live codex holds
+        # the lock until the stop frees it.
+        if not dry_run:
+            for connection, path in ((state, state_path), (history, history_path)):
+                if connection is not None:
+                    _take_write_lock(connection, path)
         records = [p for sub in ('sessions', 'archived_sessions') if (code / sub).is_dir()
                    for p in sorted((code / sub).rglob('*.jsonl'))]
         for log in records:
@@ -741,7 +814,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 continue
             ids = [t for t, f in thread_file.items() if f == log]
             try:
-                history.execute('BEGIN IMMEDIATE')
+                _begin_write(history, history_path)
                 for thread_id in ids:
                     for row, a, b in history.execute(
                             'select rowid, rollout_byte_offset, rollout_end_byte_offset from thread_turns where thread_id=?',
@@ -749,11 +822,11 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                         history.execute('update thread_turns set rollout_byte_offset=?, rollout_end_byte_offset=? where rowid=?',
                                         (shifts.to_new(a) if a is not None else None,
                                          shifts.to_new(b) if b is not None else None, row))
-                    held = history.execute('select next_rollout_byte_offset from thread_history_projection_state '
-                                           'where thread_id=?', (thread_id,)).fetchone()
-                    if held and held[0] is not None:
+                    held = _read(history, history_path, 'select next_rollout_byte_offset from thread_history_projection_state '
+                                                         'where thread_id=?', (thread_id,))
+                    if held and held[0][0] is not None:
                         history.execute('update thread_history_projection_state set next_rollout_byte_offset=? '
-                                        'where thread_id=?', (shifts.to_new(held[0]), thread_id))
+                                        'where thread_id=?', (shifts.to_new(held[0][0]), thread_id))
                 history.execute('COMMIT')
             except Exception:
                 try:
@@ -763,11 +836,11 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 rewrite_records(log, new, old, fix_codex)   # this one file back as it was
                 raise
         if state is not None:
-            rows = state.execute('select id, cwd, rollout_path from threads').fetchall()
-            roots = state.execute('select rowid, path from project_roots').fetchall()
-            skipped = state.execute('select rowid, rollout_path from rollout_migration_skipped_rollouts').fetchall()
+            rows = _read(state, state_path, 'select id, cwd, rollout_path from threads')
+            roots = _read(state, state_path, 'select rowid, path from project_roots')
+            skipped = _read(state, state_path, 'select rowid, rollout_path from rollout_migration_skipped_rollouts')
             if not dry_run:
-                state.execute('BEGIN IMMEDIATE')
+                _begin_write(state, state_path)
             try:
                 for thread_id, cwd, rollout in rows:
                     a, b = change(cwd or ''), change(rollout or '')
@@ -787,7 +860,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 raise
         if history is not None:
             for table in ('thread_items', 'thread_realtime_items'):
-                rows = history.execute(f'select rowid, item_json from {table} where item_json like ?', (f'%/minds/{old}%',)).fetchall()
+                rows = _read(history, history_path, f'select rowid, item_json from {table} where item_json like ?', (f'%/minds/{old}%',))
                 changes = []
                 for row, text in rows:
                     try:
@@ -799,7 +872,7 @@ def carry_codex(folder: Path, old: str, new: str, dry_run: bool = False) -> list
                 if changes:
                     done.append(f'codex thread history ({len(changes)} items of {table})')
                     if not dry_run:
-                        history.execute('BEGIN IMMEDIATE')
+                        _begin_write(history, history_path)
                         history.executemany(f'update {table} set item_json=? where rowid=?', changes)
                         history.execute('COMMIT')
     finally:
@@ -897,6 +970,9 @@ def put_right(folder: Path, old: str, new: str, confirm_stopped: bool = False) -
             raise ValueError(f'{path.relative_to(folder)} is owned by {path.stat().st_uid} and this account '
                              f'cannot write it: run this as root (the files it writes keep their owners)')
     planned = check(folder, old, new)
+    # The check read the databases and, being a dry run, took no lock; this whole run is once
+    # the mind is stopped, so the write lock is taken here, before anything is written.
+    _probe_locks(folder)
     if compose_path.is_file():
         raw = compose_path.read_bytes()
         swapped = swap_bytes(raw, old, new)         # as text, so its comments stay

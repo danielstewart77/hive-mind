@@ -336,6 +336,25 @@ def test_a_rename_that_fails_leaves_a_file_outside_the_minds_folder_alone_and_sa
     assert 'hooks.json' in ' '.join(mind_rename.load(project, 'op-b')['left_alone'])
 
 
+def test_a_folder_reached_through_one_link_is_said_as_the_link_not_as_every_file_under_it(project):
+    """Finding 3 of story 1046: a start folder that is itself a link out of the
+    mind's folder reaches a shared folder. The record names the link once, never
+    each file under it."""
+    from tools import mind_rename
+    mind = project / 'minds' / 'original'
+    shared = project / 'shared-claude'
+    shared.mkdir()
+    for name in ('one.md', 'two.md', 'three.md'):
+        (shared / name).write_text('/usr/src/app/minds/renamed/.claude\n')
+    (mind / '.claude').symlink_to(shared)
+
+    record = {'old': 'original', 'new': 'renamed', 'left_alone': []}
+    mind_rename._still_names(mind, 'renamed', record)
+
+    assert record['left_alone'] == ['.claude'], record['left_alone']
+    assert not any('/' in name for name in record['left_alone']), record['left_alone']
+
+
 def _compact(value):
     """A record as the harnesses write one: no spaces."""
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
@@ -564,3 +583,362 @@ def test_putting_right_a_mind_whose_second_conversation_cannot_be_carried_says_w
     assert 'zzz' in message
     assert 'runtime.yaml' in message and 'dsh conversation aaa' in message
     assert 'dsh conversation zzz' not in message.split('Already changed before this')[1]
+
+
+def test_a_dsh_conversation_that_cannot_be_moved_says_which_conversation_and_why(project, monkeypatch):
+    """Story 1060: when moving a dsh conversation's folder fails during a carry, the failure names
+    the conversation and the reason, not only the operating system's words."""
+    import zstandard
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    session = folder / '.dsh' / 'sessions' / '--usr-src-app-minds-original-data--' / 'abc'
+    session.mkdir(parents=True)
+    header = (_compact({'type': 'session', 'version': 0, 'id': 'abc', 'createdAt': 1,
+                        'cwd': '/usr/src/app/minds/original/data', 'delegationDepth': 0}) + '\n').encode()
+    (session / 'session.jsonl.zstd').write_bytes(zstandard.ZstdCompressor(level=19).compress(header))
+    real_rename = os.rename
+
+    def stuck(source, target, *a, **kw):
+        if Path(source).name == 'abc':
+            raise PermissionError(13, 'Permission denied')
+        return real_rename(source, target, *a, **kw)
+    monkeypatch.setattr(os, 'rename', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.carry_dsh(folder, 'original', 'renamed')
+    message = str(failure.value)
+    assert 'abc' in message
+    assert 'Permission denied' in message
+
+
+def test_a_claude_conversation_folder_that_cannot_be_moved_says_which_and_why(project, monkeypatch):
+    """Story 1060: when moving a Claude conversation's project folder fails during a carry, the
+    failure names the conversation folder and the reason, not only the operating system's words."""
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    cwd = '/usr/src/app/minds/original'
+    project_folder = folder / '.claude' / 'projects' / rename_names._claude_slug(cwd)
+    project_folder.mkdir(parents=True)
+    record = _compact({'type': 'user', 'cwd': cwd, 'sessionId': 's1'}) + '\n'
+    (project_folder / 's1.jsonl').write_text(record)
+    real_rename = os.rename
+
+    def stuck(source, target, *a, **kw):
+        if Path(source).parent.name == 'projects':
+            raise PermissionError(13, 'Permission denied')
+        return real_rename(source, target, *a, **kw)
+    monkeypatch.setattr(os, 'rename', stuck)
+    with pytest.raises(ValueError) as failure:
+        rename_names.carry_claude(folder, 'original', 'renamed')
+    message = str(failure.value)
+    assert rename_names._claude_slug(cwd) in message
+    assert 'Permission denied' in message
+
+
+def test_putting_right_a_mind_whose_codex_database_is_locked_says_one_plain_sentence_and_changes_nothing(project, monkeypatch):
+    """Story 1061: when the read-first check meets a codex database already locked against
+    reading, the failure is one plain sentence naming the database, and nothing is written."""
+    import sqlite3
+    import subprocess
+    import time
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    # The suite's docker guard makes the real _running raise, which is not the behaviour under
+    # test here. None is _running's own word for "this machine cannot say", and confirm_stopped
+    # already says the operator stopped the mind.
+    monkeypatch.setattr(rename_names, '_running', lambda compose_path, name: None)
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN EXCLUSIVE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before = db.read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+        message = str(failure.value)
+        assert str(db) in message
+        assert 'could not be read' in message
+        assert message.startswith(f'the codex database {db} could not be read')
+    finally:
+        blocker.terminate()
+    assert db.read_bytes() == before     # nothing changed
+    assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_putting_right_a_mind_whose_codex_database_is_write_locked_says_one_plain_sentence_and_changes_nothing(project, monkeypatch):
+    """Story 1061: a WAL database lets reads through another process's write lock, so the
+    read-first check takes the write lock itself. The refusal is one plain sentence naming the
+    database, it comes before anything is written, and runtime.yaml is untouched."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    # The suite's docker guard makes the real _running raise, which is not the behaviour under
+    # test here. None is _running's own word for "this machine cannot say", and confirm_stopped
+    # already says the operator stopped the mind.
+    monkeypatch.setattr(rename_names, '_running', lambda compose_path, name: None)
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before_runtime = (folder / 'runtime.yaml').read_bytes()
+    before_compose = (folder / 'container' / 'compose.yaml').read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.put_right(folder, 'original', 'renamed', confirm_stopped=True)
+        message = str(failure.value)
+        assert str(db) in message
+        assert message.startswith(f'the codex database {db} could not be locked')
+    finally:
+        blocker.terminate()
+    assert (folder / 'runtime.yaml').read_bytes() == before_runtime   # nothing changed
+    assert (folder / 'container' / 'compose.yaml').read_bytes() == before_compose
+    assert not (project / 'minds' / 'renamed').exists()
+
+
+def test_the_check_before_the_stop_does_not_refuse_a_write_locked_codex_database(project, monkeypatch):
+    """Story 1046 re-review, nit 1: the check a rename runs before it stops the mind is a pure
+    read. A codex database another process holds the write lock on is read, not refused: the
+    stop frees the lock, and the lock check belongs to the step that runs after it."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before = db.read_bytes()
+    try:
+        carried = rename_names.check(folder, 'original', 'renamed')
+    finally:
+        blocker.terminate()
+    assert 'codex thread t1' in carried      # the database was read, as a check reads
+    assert db.read_bytes() == before         # and nothing was written
+
+
+def test_a_write_that_meets_a_lock_taken_after_the_check_says_the_same_plain_sentence(project, monkeypatch):
+    """Story 1046 re-review, nit 2: the lock is taken and given back during the check, and the
+    writes come later. A process that takes the write lock in that gap meets the write, which
+    refuses with the same plain sentence naming the database, not the raw database error."""
+    import sqlite3
+    import subprocess
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    db = code / 'state_5.sqlite'
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute("insert into threads values ('t1', '/usr/src/app/minds/original', NULL)")
+    connection.commit()
+    connection.close()
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    # The check found the database free; the lock was taken in the gap, before the write.
+    monkeypatch.setattr(rename_names, '_take_write_lock', lambda connection, path: None)
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert str(db) in message
+    assert message.startswith(f'the codex database {db} could not be locked')
+
+
+def _hold_write_lock(db):
+    """Another process holding the write lock on a database, as a live codex does, until the
+    holder is terminated. The blocker says "locked" once it holds, so the test knows the lock is
+    there before it drives the code."""
+    blocker = subprocess.Popen(['python3', '-c',
+                                'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1],isolation_level=None); '
+                                'c.execute("BEGIN IMMEDIATE"); print("locked",flush=True); time.sleep(30)', str(db)],
+                               stdout=subprocess.PIPE)
+    assert blocker.stdout.readline().strip() == b'locked'
+    return blocker
+
+
+def test_a_thread_offset_write_that_meets_a_lock_taken_after_the_check_says_the_same_plain_sentence(project, monkeypatch):
+    """Story 1046 re-review, nit 1: the carry writes the byte offsets of a carried record into the
+    thread history database. A write that meets a lock taken in the gap after the check refuses with
+    the same plain sentence naming the database, not the raw database error. The stub stands in for
+    the earlier check finding the database free, as the nit 2 test's does; the write under test is
+    the carry's own."""
+    import sqlite3
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    state_db, history_db = code / 'state_5.sqlite', code / 'thread_history_1.sqlite'
+    cwd = '/usr/src/app/minds/original'
+    rollout = code / 'sessions' / '2026-12-29' / 'rollout-t1.jsonl'
+    rollout.parent.mkdir(parents=True)
+    lines = (_compact({'type': 'session_meta', 'payload': {'id': 't1', 'cwd': cwd}}),
+             _compact({'type': 'turn_context', 'payload': {'cwd': cwd, 'summary': 'ran in ' + cwd}}),
+             '{"type":"event"}')
+    raws = [line + '\n' for line in lines]
+    rollout.write_bytes(''.join(raws).encode('utf-8'))
+    starts, position = [], 0
+    for raw in raws:
+        starts.append(position)
+        position += len(raw.encode('utf-8'))
+    connection = sqlite3.connect(str(state_db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute('insert into threads values (?, ?, ?)',
+                       ('t1', cwd, '/usr/src/app/minds/original/.codex/sessions/2026-12-29/rollout-t1.jsonl'))
+    connection.commit()
+    connection.close()
+    connection = sqlite3.connect(str(history_db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table thread_turns (thread_id text, rollout_byte_offset integer, rollout_end_byte_offset integer);
+        create table thread_history_projection_state (thread_id text, next_rollout_byte_offset integer, updated_at text);
+        create table thread_items (rowid integer primary key, item_json text);
+        create table thread_realtime_items (rowid integer primary key, item_json text);
+    ''')
+    connection.execute('insert into thread_turns values (?, ?, ?)', ('t1', starts[0], starts[1]))
+    connection.execute('insert into thread_history_projection_state values (?, ?, ?)', ('t1', starts[2], None))
+    connection.commit()
+    connection.close()
+    blocker = _hold_write_lock(history_db)
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    # The check found the database free; the lock was taken in the gap, before the write.
+    monkeypatch.setattr(rename_names, '_take_write_lock', lambda connection, path: None)
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert str(history_db) in message
+    assert message.startswith(f'the codex database {history_db} could not be locked')
+
+
+def test_a_thread_history_item_write_that_meets_a_lock_taken_after_the_check_says_the_same_plain_sentence(project, monkeypatch):
+    """Story 1046 re-review, nit 1: the carry rewrites the place fields of the items of the thread
+    history. A write that meets a lock taken in the gap after the check refuses with the same plain
+    sentence naming the database, not the raw database error."""
+    import sqlite3
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    history_db = folder / '.codex' / 'thread_history_1.sqlite'
+    connection = sqlite3.connect(str(history_db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table thread_turns (thread_id text, rollout_byte_offset integer, rollout_end_byte_offset integer);
+        create table thread_history_projection_state (thread_id text, next_rollout_byte_offset integer, updated_at text);
+        create table thread_items (rowid integer primary key, item_json text);
+        create table thread_realtime_items (rowid integer primary key, item_json text);
+    ''')
+    connection.execute('insert into thread_items (item_json) values (?)',
+                       (_compact({'type': 'function_call', 'name': 'shell',
+                                  'cwd': '/usr/src/app/minds/original/data',
+                                  'arguments': '{"command":"ls"}'}),))
+    connection.commit()
+    connection.close()
+    blocker = _hold_write_lock(history_db)
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    # The check found the database free; the lock was taken in the gap, before the write.
+    monkeypatch.setattr(rename_names, '_take_write_lock', lambda connection, path: None)
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert str(history_db) in message
+    assert message.startswith(f'the codex database {history_db} could not be locked')
+
+
+def test_the_carry_after_the_stop_refuses_a_locked_database_before_rewriting_any_record(project, monkeypatch):
+    """Story 1046 re-review, nit 2: the carry that runs after the stop takes the write lock on every
+    codex database before it rewrites anything — the dry run takes no lock, as its own test says. A
+    database another process holds is refused with the same plain sentence naming it, and no record
+    file is rewritten: without the check the carry would rewrite a record first and meet the lock
+    only at the write that follows."""
+    import sqlite3
+    from tools import rename_names
+    folder = project / 'minds' / 'original'
+    code = folder / '.codex'
+    state_db = code / 'state_5.sqlite'
+    cwd = '/usr/src/app/minds/original'
+    rollout = code / 'sessions' / '2026-12-29' / 'rollout-t1.jsonl'
+    rollout.parent.mkdir(parents=True)
+    rollout.write_bytes(_compact({'type': 'session_meta', 'payload': {'id': 't1', 'cwd': cwd}}).encode('utf-8') + b'\n')
+    connection = sqlite3.connect(str(state_db))
+    assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+    connection.executescript('''
+        create table threads (id text, cwd text, rollout_path text);
+        create table project_roots (rowid integer primary key, path text);
+        create table rollout_migration_skipped_rollouts (rowid integer primary key, rollout_path text);
+    ''')
+    connection.execute('insert into threads values (?, ?, ?)',
+                       ('t1', cwd, '/usr/src/app/minds/original/.codex/sessions/2026-12-29/rollout-t1.jsonl'))
+    connection.commit()
+    connection.close()
+    blocker = _hold_write_lock(state_db)
+    monkeypatch.setattr(rename_names, '_DB_BUSY_TIMEOUT_MS', 200)
+    before_record = rollout.read_bytes()
+    before_db = state_db.read_bytes()
+    try:
+        with pytest.raises(ValueError) as failure:
+            rename_names.carry_all(folder, 'original', 'renamed')
+        message = str(failure.value)
+    finally:
+        blocker.terminate()
+    assert message.startswith(f'the codex database {state_db} could not be locked')
+    assert rollout.read_bytes() == before_record     # the check refuses before any record is rewritten
+    assert state_db.read_bytes() == before_db        # and the database is untouched
