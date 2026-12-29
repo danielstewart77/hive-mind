@@ -944,11 +944,18 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # is in the conversation all the same.
     await _run_rotation_check(state, sid, current_thread_id, env,
                               _error_code(last_error) if last_error else "TURN_INCOMPLETE")
-    result: dict[str, Any] = {"type": "result", "session_id": current_thread_id,
-                              "is_error": False}
-    if last_error and _error_code(last_error) == CONTEXT_WINDOW_EXCEEDED:
-        result.update(is_error=True, stop_reason="error",
-                      error_code=CONTEXT_WINDOW_EXCEEDED, error=last_error)
+    # The process ended before the turn completed or failed: it died on its
+    # own mid-turn, or the stream was cut without codex saying why. That is a
+    # fault, not a finished answer. Say so with the reason, so the chat shows
+    # a fault and never presents the half answer as whole (story 1071). The
+    # thread is dropped above, so the next message starts fresh.
+    error_msg = last_error or "The Codex process ended before the turn finished."
+    result: dict[str, Any] = {
+        "type": "result", "session_id": current_thread_id,
+        "stop_reason": "error", "is_error": True,
+        "error_code": _error_code(error_msg),
+        "error": error_msg,
+    }
     yield result
 
 
