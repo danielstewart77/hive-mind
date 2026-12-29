@@ -642,6 +642,10 @@ def test_putting_right_a_mind_whose_codex_database_is_locked_says_one_plain_sent
     import time
     from tools import rename_names
     folder = project / 'minds' / 'original'
+    # The suite's docker guard makes the real _running raise, which is not the behaviour under
+    # test here. None is _running's own word for "this machine cannot say", and confirm_stopped
+    # already says the operator stopped the mind.
+    monkeypatch.setattr(rename_names, '_running', lambda compose_path, name: None)
     code = folder / '.codex'
     db = code / 'state_5.sqlite'
     connection = sqlite3.connect(str(db))
