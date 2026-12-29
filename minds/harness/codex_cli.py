@@ -162,8 +162,16 @@ def _provider_args() -> list[str]:
     base_url = str(
         RUNTIME_ENV.get("OLLAMA_BASE_URL")
         or RUNTIME_ENV.get("OPENAI_BASE_URL")
-        or "http://localhost:11434/v1"
+        or ""
     ).rstrip("/")
+    if not base_url:
+        # No built-in address: the one that used to stand here was a model
+        # server's own port, which let a mind with a missing setting go round
+        # the inference proxy without anyone being told.
+        raise RuntimeError(
+            f"{NAME} is set to a local model but its runtime.yaml names no "
+            "inference proxy address (OLLAMA_BASE_URL or OPENAI_BASE_URL under "
+            "env), so there is nowhere to send the turn")
 
     provider_key = f"{NAME}_ollama"
     # Ollama is reached through the inference proxy, never as a bare daemon —
@@ -715,7 +723,12 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
 
     state.pop("killed", None)
     thread_id = state.get("thread_id")
-    cmd = _exec_argv(state["model"], thread_id, state.get("effort"))
+    try:
+        cmd = _exec_argv(state["model"], thread_id, state.get("effort"))
+    except RuntimeError as exc:
+        log.warning("%s session %s: turn not started: %s", NAME, sid, exc)
+        yield {"type": "result", "is_error": True, "errors": [str(exc)]}
+        return
     if thread_id:
         stdin_content = transcript.with_opening_turn(state, content)
     else:
