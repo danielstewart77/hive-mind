@@ -3385,21 +3385,33 @@ class SessionManager:
             stopped = bool(result) and bool(result.get("stopped_on_request"))
             ended = (not stopped and not turn.get("raised")
                      and self._turn_succeeded(result))
-            is_wake = wake_ids is not None or await watches.turn_is_wake(session_id)
-            owed = await self._record_stop(
-                session_id, f"t{user_turn}",
-                "stopped" if stopped else ("ended" if ended else "died"),
-                wake=is_wake, turn_id=user_turn,
-                # Named even when the turn died: a reply it stored before
-                # failing is part of this stop, and left unnamed the slow
-                # check would find it and announce it as a stop of its own.
-                answer_turn_id=turn.get("answer_turn_id"))
-            if is_wake:
-                await watches.end_wake_turn(session_id)
-            self._wake(owed)
-            # A sender that was busy goes idle here: what was held for it
-            # arrives now, as one message.
-            self._wake_when_idle(session_id)
+            # The stop record and the ending's clear are kept apart: a
+            # database error on the stop record is reported here and costs
+            # neither the wake nor the clear. In the shape where the consumer
+            # walked away, the ending's clear is the only clear of the thread
+            # the turn left unfinished, and a clear a failing stop record
+            # skipped leaves the row keeping the dropped thread for a respawn
+            # to resume (PR 501 Minor 4 of the re-review).
+            try:
+                is_wake = (wake_ids is not None
+                           or await watches.turn_is_wake(session_id))
+                owed = await self._record_stop(
+                    session_id, f"t{user_turn}",
+                    "stopped" if stopped else ("ended" if ended else "died"),
+                    wake=is_wake, turn_id=user_turn,
+                    # Named even when the turn died: a reply it stored before
+                    # failing is part of this stop, and left unnamed the slow
+                    # check would find it and announce it as a stop of its own.
+                    answer_turn_id=turn.get("answer_turn_id"))
+                if is_wake:
+                    await watches.end_wake_turn(session_id)
+                self._wake(owed)
+                # A sender that was busy goes idle here: what was held for it
+                # arrives now, as one message.
+                self._wake_when_idle(session_id)
+            except Exception:
+                log.exception("could not record how a turn of %s ended",
+                              session_id)
             # A turn that ends without reading a result left its thread
             # unfinished exactly as a stop or a death does. The durable copy
             # is cleared here — in the shielded ending, which runs even when
@@ -3410,11 +3422,16 @@ class SessionManager:
             # resumes (PR 501 Minor 3). It runs last, past the turn the mind
             # never took and the turn that never began — a turn of neither
             # left a thread of its own unfinished — and past the stop record
-            # and the wake, so a clear that fails cannot cost either (PR 501
-            # edges).
+            # and the wake, so a clear that fails cannot cost either; and it
+            # runs whatever the stop record did, a stop record that fails
+            # cannot cost the clear (PR 501 edges; Minor 4 of the re-review).
             thread = self._turn_harness_thread.pop(session_id, None)
             if thread and not turn.get("result") and not turn.get("unaccepted"):
-                await self._clear_dropped_thread(session_id, thread)
+                try:
+                    await self._clear_dropped_thread(session_id, thread)
+                except Exception:
+                    log.exception("could not clear the thread a turn of %s "
+                                  "left unfinished", session_id)
         except Exception:
             log.exception("could not record how a turn of %s ended", session_id)
 

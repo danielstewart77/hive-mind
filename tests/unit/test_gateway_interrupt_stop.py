@@ -342,6 +342,43 @@ async def test_a_stale_clear_does_not_wipe_a_row_that_moved_to_a_newer_thread(
     assert row["harness_sid"] == "thread-newer"
 
 
+async def test_a_turn_whose_stop_record_fails_still_clears_the_thread_it_left_unfinished(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 4, the re-review: the ending's clear and the stop record
+    # shared one try — a database error on the stop record skipped the
+    # clear, and in the shape where the consumer walked away the clear is
+    # the only clear: the row keeps the dropped thread, the adapter's report
+    # is the only thing left to clear it, and a respawn then resumes the
+    # dropped thread. The clear runs whatever the stop record did; the
+    # failure is reported, not silent.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-dropped"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    async def failing_record_stop(*args, **kwargs):
+        raise RuntimeError("the database refused the write")
+
+    monkeypatch.setattr(gateway, "_record_stop", failing_record_stop)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-dropped"
+    # The consumer goes away: the ending runs, the stop record fails, and
+    # the clear still runs — it is the only clear of the dropped thread.
+    await agen.aclose()
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
 async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):
     session = await _session(gateway)
     # PR 501 Minor 3, the other half: the mind is down, the turn never took,
