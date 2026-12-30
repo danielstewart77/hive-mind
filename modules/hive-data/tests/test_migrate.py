@@ -19,7 +19,7 @@ import pytest
 import hive_data
 from hive_data import core, migrate, schema, watches
 from hive_data.errors import (MigrationFailed, MigrationRefused,
-                              StopOutcomeNarrow, ValueRefused)
+                              SchemaMismatch, StopOutcomeNarrow, ValueRefused)
 from hive_data.schema import COLUMNS, bare, schema_of
 
 from tests._scratch import claimed_database
@@ -396,11 +396,18 @@ async def test_a_database_that_already_holds_steps_18_and_19_gets_the_key_steps_
 
         out = await migrate.apply(dsn)
 
-        assert out["applied"] == [20, 21, 22, 23, 24, 25, 26, 27, 28]
-        assert [names[v] for v in out["applied"]] == [
-            "one_record_of_keys", "approval_decided_by", "sign_in_keys_end",
-            "gateway_in_the_record", "board_per_person", "design_per_person", "approval_announcement",
-            "connected_accounts", "stop_outcome"]
+        # The key steps run in order after 18 and 19. Step 0028 between
+        # them is pull request 501's 0028_stop_outcome.sql, on master and
+        # merged into this branch: 27, then 28, then the two access steps
+        # closing the list. Nothing else may sit between the key steps
+        # and the access steps, in any order.
+        applied = out["applied"]
+        assert applied[:8] == [20, 21, 22, 23, 24, 25, 26, 27]
+        assert applied[8:-2] == [28]
+        assert applied[-2:] == [29, 30]
+        assert [names[v] for v in applied[-2:]] == [
+            "access_grants", "group_roles"]
+        assert names[28] == "stop_outcome"
         report = await migrate.check(dsn)
         assert report["ok"] and report["pending"] == []
 
@@ -443,7 +450,12 @@ async def test_minds_not_yet_moved_to_one_key_are_still_accepted_by_the_memory_s
             await connection.close()
 
         out = await migrate.apply(dsn)
-        assert out["applied"] == [20, 21, 22, 23, 24, 25, 26, 27, 28]
+        # As above: the key steps after 19, then pull request 501's
+        # 0028_stop_outcome.sql, on master and merged into this branch,
+        # then the access steps closing the list.
+        assert out["applied"][:8] == [20, 21, 22, 23, 24, 25, 26, 27]
+        assert out["applied"][8:-2] == [28]
+        assert out["applied"][-2:] == [29, 30]
 
         monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
         await hive_data.connect()
@@ -638,6 +650,49 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
                     "outcome, stopped_at) VALUES ('s-28', 't-29', 'exploded', 1)")
         finally:
             await connection.close()
+
+
+async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
+    """PR 503 Minor 1 (Bob, edges): on a real hive stopped before step 28
+    the refusal at startup is the missing-tables one — steps 29 and 30
+    follow 28, so no migration path makes the access tables without step
+    28, and the missing-tables check runs before the outcome checks and
+    wins, so the step 28 refusal never fires there — and that refusal named
+    the five absent tables and said nothing of the repair. The refusal must
+    say the repair beside the naming, in the step 28 message's own words:
+    check, then apply, from the hive-comms container (PR 503 nit, Nagatha).
+    And an absent table is not proof of an unapplied step — a table dropped
+    after its step was recorded is absent the same — so the sentence names
+    both causes rather than claiming the first of them always. Driven on a
+    real step-27 database, applied by the migrator itself as a real pre-28
+    hive carries it; the test fails on the refusal that names the tables
+    without the command, or that claims every absent table is an unapplied
+    step, and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn, chosen=[s for s in every if s.version <= 27])
+        connection = await asyncpg.connect(dsn)
+        try:
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The five access tables are named, and the repair is said beside them
+    # in the step 28 message's own words.
+    for table in ("board.mind_groups", "board.mind_group_members",
+                  "board.group_access", "board.mind_access",
+                  "board.group_roles"):
+        assert table in said, f"the refusal does not name {table}: {said}"
+    assert "python -m hive_data.migrate check, then apply, from the " \
+           "hive-comms container" in said, (
+        f"the refusal names the absent tables and does not say the repair "
+        f"in the step 28 message's words: {said}")
+    # The sentence does not claim every absent table is an unapplied step:
+    # a table dropped after its step was recorded is absent the same, and
+    # the refusal names that cause beside the first.
+    assert "dropped after its step" in said, (
+        f"the refusal claims every absent table is an unapplied step: {said}")
 
 
 async def test_verify_runs_to_completion_on_a_fully_migrated_database():

@@ -8,6 +8,7 @@ Enforcement lives in route_access.AccessMiddleware.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import time
 
@@ -145,12 +146,187 @@ def _holding(*slugs: str):
     return recognise
 
 
+#: The words the board's door gives when it refuses a mind, so the mind is
+#: told what it lacks or what failed. A refusal is never silent (Daniel,
+#: 29 November 2026): the same words go to the console's log and, through
+#: the logger, to the hive errors page.
+BOARD_LOOKUP_FAILED = (
+    "the hive could not look up this mind's board roles and its access, so "
+    "the board is refused; the failure is logged and shown on the hive "
+    "errors page")
+BOARD_CREDENTIAL_LOOKUP_FAILED = (
+    "the hive could not read the one record of keys, so no key could be "
+    "recognised and the board is refused; the failure is logged and shown "
+    "on the hive errors page")
+BOARD_TAKEN_AWAY = (
+    "read the board was taken away from this mind, so the whole board is "
+    "refused to it, reading and writing alike")
+BOARD_NO_READ_ACCESS = (
+    "this mind lacks access to read the board")
+
+
+#: The board's door runs once per bearer a route names — up to three on a
+#: read — and all of them present the one key of the one request. The key,
+#: the mind's roles and its access are the same for all three, so the
+#: lookup is read once and memoised here, in a context variable the
+#: request's task owns. A server that runs each request in a task of its
+#: own — which uvicorn does — lets the memo die with the task: the next
+#: request is a new task whose memo starts empty. The middleware also
+#: clears it at the end of every request (``reset_door_memo``), in the
+#: finally that runs on every exit path, so a server that serves several
+#: requests in one task — an in-process client — cannot carry one request's
+#: memo into the next either: a taken-away decision is still refused on the
+#: very next attempt (requirement 7). Nothing is cached between requests.
+_DOOR_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "hive_board_door_memo", default=None)
+
+
+def _door_memo() -> dict:
+    memo = _DOOR_MEMO.get()
+    if memo is None:
+        memo = {}
+        _DOOR_MEMO.set(memo)
+    return memo
+
+
+def reset_door_memo() -> None:
+    """Clear the board door's per-request memo.
+
+    The access middleware calls this at the end of every request, in the
+    finally that runs on every exit path, beside its own per-request
+    variables: without it a server that serves several requests in one
+    task would carry one request's lookup into the next, and an access
+    given or taken away between them would be answered from the stale
+    record."""
+    _DOOR_MEMO.set(None)
+
+
+async def _board_lookup(value: str):
+    """The mind, its role slugs and its access to read the board, read once
+    per request for one presented key.
+
+    Answers `(mind, held, answer)`, or None for a key that is not a live
+    mind's. A read that fails is logged, refused loudly and memoised as the
+    refusal, so the bearer that runs next is told the same without reading
+    again or logging the same failure twice.
+    """
+    import hashlib
+    import logging
+
+    from hive_data import access_grants, core, roles
+    from route_access import BearerRefused
+
+    memo = _door_memo()
+    if value in memo:
+        cached = memo[value]
+        if isinstance(cached, BearerRefused):
+            raise cached
+        return cached
+    try:
+        row = await core.credential_for_token(
+            hashlib.sha256(value.encode("utf-8")).hexdigest())
+    except Exception as exc:  # noqa: BLE001 - said, never silent
+        logging.getLogger("hive-control-plane").error(
+            "board credential lookup failed: %s", exc, exc_info=True)
+        refused = BearerRefused(BOARD_CREDENTIAL_LOOKUP_FAILED, status=503)
+        memo[value] = refused
+        raise refused from exc
+    if row is None or str(row["role"] or "") != "mind":
+        memo[value] = None
+        return None
+    holder = str(row["holder"])
+    try:
+        mind = await core.get_mind_by_id_or_name(holder)
+        if not mind:
+            memo[value] = None
+            return None
+        held = {r["slug"] for r in await roles.roles_of(mind["mind_id"])}
+        answer = await access_grants.access_of(
+            mind["mind_id"], access_grants.READ_THE_BOARD)
+    except Exception as exc:  # noqa: BLE001 - said, never silent, never "no access"
+        logging.getLogger("hive-control-plane").error(
+            "board access lookup failed for mind %s: %s", holder, exc,
+            exc_info=True)
+        refused = BearerRefused(BOARD_LOOKUP_FAILED, status=503)
+        memo[value] = refused
+        raise refused from exc
+    result = (mind, held, answer)
+    memo[value] = result
+    return result
+
+
+async def _board_door(presented: str, slugs: tuple[str, ...], *,
+                      reads: bool) -> str | None:
+    """The board's door for one presented key, shared by its three bearers.
+
+    The lookup — the key, the mind's roles and its access — is read once
+    per request (``_board_lookup``); the decision is applied here per
+    bearer. A taken-away decision is checked before roles and groups and
+    beats both, so a mind from which read the board was taken away is
+    refused the whole board, writing included, even where a role or a group
+    gives it. A role opens the door as it always did; a mind with the
+    access and no role opens the reads when `reads` is set, and nothing
+    else.
+
+    A failure to read is refused loudly by the lookup — the mind is told
+    the lookup failed and never let in by default, the failure is written
+    to the console's log and to the hive errors page, and it is never
+    turned into "no access". A key that is not a live mind's — answered
+    from a record the hive did read — keeps the table's one fixed answer,
+    which every surface gives word for word.
+    """
+    from route_access import BearerRefused
+
+    value = str(presented or "").strip()
+    if not value:
+        return None
+    looked = await _board_lookup(value)
+    if looked is None:
+        return None
+    mind, held, answer = looked
+    if answer["taken_away"]:
+        raise BearerRefused(BOARD_TAKEN_AWAY, status=403)
+    if held & set(slugs):
+        return str(mind["name"])
+    if reads:
+        # The read bearer, and the mind is not taken away: it has the access
+        # or it does not, and the answer says which in plain words.
+        if answer["has"]:
+            return str(mind["name"])
+        raise BearerRefused(BOARD_NO_READ_ACCESS, status=403)
+    return None
+
+
+def _board_role(*slugs: str):
+    """A board bearer for the roles named: the taken-away and failed-lookup
+    checks in front of the role, the writes and the reads both behind it."""
+    async def recognise(presented: str) -> str | None:
+        return await _board_door(presented, slugs, reads=False)
+    return recognise
+
+
+def _board_read():
+    """The board's read bearer: a mind given read the board, directly or
+    through a group, whatever its roles. Roles are not read here for their
+    own sake — the board bearers above admit role-holders — but the
+    taken-away and failed-lookup checks run here too, because a read is
+    refused whole when either of those is the answer."""
+    async def recognise(presented: str) -> str | None:
+        return await _board_door(presented, (), reads=True)
+    return recognise
+
+
 CANVAS = "canvas"
 KEY_MIGRATION = "key_migration"
 DESIGN = "design"
 BOARD = "board"
 BOARD_PLANNER = "board_planner"
+BOARD_READ = "board_read"
 ROLES = "roles"
+#: The operator's own key on the access routes (feature 2.52): a mind
+#: holding the operator role decides access for any mind on the hive, the
+#: same bearer shape the roles page's operator takes.
+ACCESS = "access"
 
 async def owner_of_mind_or_pending_rename(key: str) -> str | None:
     """The owner of a mind by its registry entry; when the registry has nothing
@@ -188,13 +364,30 @@ TABLE = RouteTable(
         ),
 
         # A mind's own key, recognised from the one record, plus its role.
+        # The board bearers run the taken-away and failed-lookup checks in
+        # front of the role (feature 2.52): a mind from which read the board
+        # was taken away is refused the whole board, and a failed lookup
+        # refuses every mind, role or not.
         BOARD: BearerToken(
-            lambda: "", recognise=_holding(BOARD_PUSH_ROLE),
+            lambda: "", recognise=_board_role(BOARD_PUSH_ROLE),
         ),
         BOARD_PLANNER: BearerToken(
-            lambda: "", recognise=_holding(BOARD_PLANNER_ROLE, BOARD_PUSH_ROLE),
+            lambda: "", recognise=_board_role(BOARD_PLANNER_ROLE,
+                                              BOARD_PUSH_ROLE),
+        ),
+        # The board's reads for a mind that has no board role: one given
+        # read the board, directly or through a group, reads its owner's
+        # board and nothing of it may be written (feature 2.52).
+        BOARD_READ: BearerToken(
+            lambda: "", recognise=_board_read(),
         ),
         ROLES: BearerToken(
+            lambda: "", recognise=_holding(OPERATOR_ROLE),
+        ),
+        # The operator's own key on the access routes: the same recognition
+        # the roles bearer takes — a mind holding the operator role — and
+        # nothing else on the hive decides access with a mind's key.
+        ACCESS: BearerToken(
             lambda: "", recognise=_holding(OPERATOR_ROLE),
         ),
         # An administrator's own key, for the operator's command line.
@@ -389,7 +582,7 @@ TABLE.add(
 )
 
 # The board, reached by any signed-in person in a browser, on their own board,
-# and by a Mind with one of the two board bearers, on its owner's board
+# and by a Mind with one of the board bearers, on its owner's board
 # (feature 979). The handler names whose board it is; no route here reads
 # another person's, and only an administrator opens another person's item or
 # its files by id.
@@ -406,38 +599,88 @@ TABLE.add(
 # takes the row and everything under it; `?only_if_empty=true` makes it
 # refuse a row with anything under it, which the board tool sends unless
 # the caller asked for the cascade.
+#
+# The reads also carry the third bearer (feature 2.52): a mind given read
+# the board, directly or through a group, lists the board, reads items,
+# their relations, descendants, numbers and attached files, on its owner's
+# board and nothing else. Every write stays behind the two board bearers:
+# a mind whose only reach is the access is refused it, and a mind from
+# which the access was taken away is refused the whole board, writing
+# included, even where a role gives it.
 TABLE.add(
-    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER, BOARD_READ)),
     "GET /api/kanban/data",
 )
 TABLE.add(
-    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER, BOARD_READ)),
     "GET /api/kanban/numbers",
+    # The page's own read of the board with its numbers is a board read:
+    # the same rows and the same order numbers the two reads above already
+    # carry, in one read, so a mind given read the board reads it too.
+    "GET /api/kanban/board",
     "GET /api/kanban/relations/{record_id}",
     "GET /api/kanban/{kind}/{record_id}/descendants",
+    # An item's files: the list and the download are reads.
+    "GET /api/kanban/items/{record_id}/attachments",
+    "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
+)
+TABLE.add(
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
     "POST /api/kanban/epics",
     "POST /api/kanban/features",
     "POST /api/kanban/stories",
     "POST /api/kanban/tasks",
     "PATCH /api/kanban/{kind}/{record_id}",
-    # An item's files.
-    "GET /api/kanban/items/{record_id}/attachments",
     "POST /api/kanban/items/{record_id}/attachments",
-    "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
 )
 TABLE.add(
     Rule(USER, bearer=BOARD),
     "DELETE /api/kanban/{kind}/{record_id}",
 )
-# The pages, and the page's own read of the board with its numbers. Each
-# opens the signed-in person's own board.
+# The pages. Each opens the signed-in person's own board; the page's own
+# read of the board is among the reads above, not here.
 TABLE.add(
     Rule(USER),
     "GET /kanban",
     "GET /kanban/board",
     "GET /kanban/backlog",
     "GET /kanban/item/{record_id}",
-    "GET /api/kanban/board",
+)
+
+# Access (feature 2.52): a mind's own access decisions, and the groups of
+# minds. The mind's routes are reached by any signed-in person and by the
+# operator's bearer, and the handler decides whose mind it is — the owner,
+# an administrator, or the operator — because they resolve the mind from
+# the hive database and must work for one in the middle of a rename and for
+# one created but not yet started. The group routes are administrators' and
+# the operator's alone, reading included: a person who is not an
+# administrator never sees another person's minds listed in a group. The
+# one exception is taking a mind out of a group, which its owner may always
+# do for their own mind, so that route is reached by any signed-in person
+# and the handler decides.
+TABLE.add(
+    Rule(ADMIN),
+    # The groups page itself: administrators only, reading included.
+    "GET /access",
+)
+TABLE.add(
+    Rule(USER, bearer=ACCESS),
+    "GET /api/minds/{mind_id}/access",
+    "PUT /api/minds/{mind_id}/access/{access}",
+    "DELETE /api/minds/{mind_id}/access/{access}",
+    "DELETE /api/access/groups/{group_id}/members/{mind_id}",
+)
+TABLE.add(
+    Rule(ADMIN, bearer=ACCESS),
+    "GET /api/access/groups",
+    "POST /api/access/groups",
+    "PUT /api/access/groups/{group_id}",
+    "DELETE /api/access/groups/{group_id}",
+    "POST /api/access/groups/{group_id}/members",
+    "POST /api/access/groups/{group_id}/access",
+    "DELETE /api/access/groups/{group_id}/access/{access}",
+    "POST /api/access/groups/{group_id}/roles",
+    "DELETE /api/access/groups/{group_id}/roles/{role_id}",
 )
 
 # Moving existing minds onto one key, and retiring the old keys: the

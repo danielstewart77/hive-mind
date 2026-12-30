@@ -157,7 +157,28 @@ class BearerToken:
     # of keys rather than compared with a value set in the environment: given
     # the presented value, the name of whoever it belongs to when it is
     # recognised for this bearer, otherwise None. When set, `token` is unused.
+    # A recogniser may raise `BearerRefused` to refuse with a reason of its
+    # own instead of the table's one fixed answer.
     recognise: Callable[[str], Awaitable[str | None]] | None = None
+
+
+class BearerRefused(Exception):
+    """A bearer's recogniser refusing the presented value, with a reason.
+
+    A recogniser that answers None is refused the table's one fixed answer,
+    401 "Authentication required", which every surface gives word for word
+    and a caller cannot tell a wrong key from a missing reach. A recogniser
+    that raises this says why: the answer names what the caller lacks or
+    what failed, so the caller is told and can act on it — a mind told it
+    lacks the access, told its access was taken away, or told the lookup
+    failed. Only the table whose recognisers raise gets the words; one whose
+    recognisers answer None keeps the fixed answer unchanged.
+    """
+
+    def __init__(self, message: str, *, status: int = 403) -> None:
+        self.message = str(message)
+        self.status = int(status)
+        super().__init__(self.message)
 
 
 @dataclass
@@ -439,9 +460,20 @@ async def _close_socket(scope, receive, send, code: int) -> None:
 
 
 class AccessMiddleware:
-    def __init__(self, app, table: RouteTable):
+    def __init__(self, app, table: RouteTable, *,
+                 resets: Iterable[Callable[[], None]] = ()):
         self.app = app
         self.table = table
+        #: Callables the app hands the middleware to clear at the end of
+        #: every request — per-request state the app owns and this module
+        #: knows nothing of, the console's board-door memo among them. The
+        #: clear sits in the ``finally``, so it runs on every exit path,
+        #: exceptions and cancellation included: every request leaves the
+        #: context as it found it, and a server that serves several
+        #: requests in one task starts each from what the previous one's
+        #: finally left. Nothing at a request's start needs clearing,
+        #: because no request path leaves anything there.
+        self.resets = tuple(resets)
 
     def _match(self, scope) -> tuple[BaseRoute | None, dict]:
         router_app = scope.get("app")
@@ -463,6 +495,8 @@ class AccessMiddleware:
         finally:
             _ACTING_KEY.reset(acting_key_token)
             _ACTING.reset(acting)
+            for reset in self.resets:
+                reset()
 
     async def _serve(self, scope, receive, send):
         route, params = self._match(scope)
@@ -528,12 +562,21 @@ class AccessMiddleware:
         admitted: str | None = None
         identity: str | None = None
         unset: BearerToken | None = None
+        refused: BearerRefused | None = None
         for name in names:
             bearer = self.table.bearers[name]
             if bearer.recognise is not None:
                 if admitted is None:
-                    who = await bearer.recognise(
-                        presented.decode("utf-8", "replace"))
+                    try:
+                        who = await bearer.recognise(
+                            presented.decode("utf-8", "replace"))
+                    except BearerRefused as exc:
+                        # Said, but kept beside the other bearers: a route
+                        # naming two is two credentials reaching one route,
+                        # and a value the later one admits is admitted.
+                        if refused is None:
+                            refused = exc
+                        continue
                     if who:
                         admitted, identity = name, who
                 continue
@@ -548,6 +591,9 @@ class AccessMiddleware:
                 admitted = name
         if admitted is not None:
             return admitted, None, identity
+        if refused is not None:
+            return None, JSONResponse(
+                {"detail": refused.message}, refused.status), None
         if unset is not None and all(
             self.table.bearers[name].recognise is None
             and not (self.table.bearers[name].token() or "") for name in names

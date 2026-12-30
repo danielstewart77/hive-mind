@@ -30,9 +30,12 @@ the operator reads (`2.17.6`) are computed from an order it is not in.
 
 The console is `HIVE_SITE_URL` and the credential is this mind's own key
 (`MIND_KEY`), the one it uses for everything. The console finds whose key it
-is in the one record of keys and checks the board role the mind holds
-(`board-planner` reads, creates and updates; `board-push` also deletes). It
-admits the operations above and nothing else on the console.
+is in the one record of keys and checks the board role the mind holds or the
+access it was given: `read-the-board`, given singly or through a group of
+minds, opens the reads (`GET`); `board-planner` reads, creates and updates;
+`board-push` also deletes. An access taken away from this one mind refuses
+the whole board to it, and a failed lookup refuses every mind. It admits the
+operations above and nothing else on the console.
 
 `move --under` gives a row a new parent and touches nothing else: a story
 goes to another feature, a feature to another epic, and whatever is under
@@ -109,7 +112,8 @@ def _call(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
 
     Every refusal the console makes is reported as what it was. A 401 is a
     credential this install did not issue or did not match, and a 403 is a
-    route this mind's board role does not reach — telling them apart is the whole
+    route this mind is not admitted to — its access taken away from it, or
+    the access or the board role it lacks — telling them apart is the whole
     difference between "rotate the token" and "that is not yours to do".
     """
     payload = json.dumps(body).encode() if body is not None else None
@@ -128,7 +132,7 @@ def _call(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
             ) from exc
         if exc.code == 403:
             raise Refused(
-                f"this mind's board role does not reach {method} {path}: {detail}"
+                f"this mind is not admitted to {method} {path}: {detail}"
             ) from exc
         raise Refused(f"{method} {path}: {exc.code} {detail}") from exc
     except error.URLError as exc:

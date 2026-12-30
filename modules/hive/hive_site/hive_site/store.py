@@ -629,6 +629,107 @@ async def mark_roles_seeded(at: float) -> None:
 ROLES_SEEDED = "roles.seeded"
 
 
+# ── access, a record apart from roles (feature 2.52) ────────────────────
+#
+# The wrappers over `hive_data.access_grants`, the same shape as the role
+# ones above: the unit this task is inside travels with every call, so a
+# route inside a transaction writes with it and one outside writes alone.
+
+async def access_list_groups() -> list[Row]:
+    return await hive_data.access_grants.list_groups(unit=_live())
+
+
+async def access_get_group(group_id: int) -> Row | None:
+    return await hive_data.access_grants.get_group(group_id, unit=_live())
+
+
+async def access_create_group(name: str) -> Row:
+    return await hive_data.access_grants.create_group(name, unit=_live())
+
+
+async def access_rename_group(group_id: int, name: str) -> Row:
+    return await hive_data.access_grants.rename_group(group_id, name,
+                                                      unit=_live())
+
+
+async def access_delete_group(group_id: int) -> dict:
+    """Delete a group; answers its row count, the members it took and
+    whether it held any role, so the console reconciles exactly those."""
+    written = await hive_data.access_grants.delete_group(group_id, unit=_live())
+    return {"rows": int(written["rows"]), "members": written["members"],
+            "held_roles": written["held_roles"]}
+
+
+async def access_add_member(group_id: int, mind_id: str) -> None:
+    await hive_data.access_grants.add_member(group_id, mind_id, unit=_live())
+
+
+async def access_remove_member(group_id: int, mind_id: str) -> None:
+    await hive_data.access_grants.remove_member(group_id, mind_id, unit=_live())
+
+
+async def access_members_of(group_id: int) -> list[str]:
+    return await hive_data.access_grants.members_of(group_id, unit=_live())
+
+
+async def access_groups_of_mind(mind_id: str) -> list[Row]:
+    return await hive_data.access_grants.groups_of_mind(mind_id, unit=_live())
+
+
+async def access_give_group_access(group_id: int, access: str) -> None:
+    await hive_data.access_grants.give_group_access(group_id, access,
+                                                    unit=_live())
+
+
+async def access_take_group_access(group_id: int, access: str) -> None:
+    await hive_data.access_grants.take_group_access(group_id, access,
+                                                    unit=_live())
+
+
+async def access_group_accesses(group_id: int) -> list[str]:
+    return await hive_data.access_grants.group_accesses(group_id, unit=_live())
+
+
+async def access_give_group_role(group_id: int, role_id: int) -> list:
+    """Give a group a role; answers the minds in it, read under the
+    group's hold, so the console reconciles exactly those."""
+    return await hive_data.access_grants.give_group_role(group_id, role_id,
+                                                         unit=_live())
+
+
+async def access_take_group_role(group_id: int, role_id: int) -> list:
+    """Take a role from a group; answers the minds in it, read under the
+    group's hold, so the console reconciles exactly those."""
+    return await hive_data.access_grants.take_group_role(group_id, role_id,
+                                                         unit=_live())
+
+
+async def access_group_roles(group_id: int) -> list[Row]:
+    return await hive_data.access_grants.group_roles(group_id, unit=_live())
+
+
+async def access_give(mind_id: str, access: str) -> None:
+    await hive_data.access_grants.give_access(mind_id, access, unit=_live())
+
+
+async def access_take_away(mind_id: str, access: str) -> None:
+    await hive_data.access_grants.take_access_away(mind_id, access,
+                                                   unit=_live())
+
+
+async def access_clear(mind_id: str, access: str) -> None:
+    await hive_data.access_grants.clear_access(mind_id, access, unit=_live())
+
+
+async def access_of(mind_id: str, access: str) -> Row:
+    return await hive_data.access_grants.access_of(mind_id, access,
+                                                   unit=_live())
+
+
+async def access_clear_mind(mind_id: str) -> None:
+    await hive_data.access_grants.clear_mind(mind_id, unit=_live())
+
+
 async def add_skill_submission(**fields: Any) -> int:
     made = await roles.add_submission(unit=_live(), **fields)
     return int(made["row"]["id"])

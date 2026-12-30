@@ -156,11 +156,20 @@ async def delete_mind(mind_id: str, *, unit: Unit | None = None) -> Row:
     conversation from losing the mind it ran on. Secret scopes are keyed by
     the mind's *name*, not its identity, so nothing cascades to them: a
     caller deleting a mind clears those itself, in the same unit.
+
+    Its rows in the access record — its single decisions and its places in
+    every group of minds — are cleared here too, in the same unit of work
+    (feature 2.52): the record is filed under the mind's id with no foreign
+    key, so a mind removed from the hive takes its access with it, and a
+    mind set up again later starts with none. Its role rows are left as
+    they are; roles are not this record's to clear.
     """
     named = await _fetch_one(
         unit, 'SELECT lower("name") AS "n" FROM core."minds" WHERE "mind_id" = $1', mind_id)
     result = await _execute(
         unit, 'DELETE FROM core."minds" WHERE "mind_id" = $1', mind_id)
+    from . import access_grants
+    await access_grants.clear_mind(mind_id, unit=unit)
     if named is not None:
         from .core import remove_legacy_keys_of
         await remove_legacy_keys_of(named["n"], unit=unit)

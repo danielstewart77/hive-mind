@@ -157,6 +157,16 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "id", "skill", "submitted_by", "by_owner", "new_skill", "repository",
         "branch", "pr_number", "pr_url", "merged_at", "closed_at",
         "checked_at", "created_at"),
+    #: Access apart from roles (step 29, feature 2.52): one named thing a
+    #: mind may reach, given to a mind or to a group of minds, beside a
+    #: single decision per mind and access that beats both for that mind.
+    "board.mind_groups": ("id", "name", "created_at"),
+    "board.mind_group_members": ("group_id", "mind_id", "joined_at"),
+    "board.group_access": ("group_id", "access", "given_at"),
+    "board.mind_access": ("mind_id", "access", "state", "decided_at"),
+    #: A role given to a group of minds (step 30): every mind in the group
+    #: holds it while it is in the group.
+    "board.group_roles": ("group_id", "role_id", "given_at"),
     #: The chief of staff's ledger (step 6). Dotted like every schema
     #: after `core`.
     "staff.statuses": ("name",),
@@ -312,6 +322,7 @@ GENERATED: dict[str, frozenset[str]] = {
     "board.work_item_attachments": frozenset({"id"}),
     "board.roles": frozenset({"id"}),
     "board.skill_submissions": frozenset({"id"}),
+    "board.mind_groups": frozenset({"id"}),
     #: GENERATED ALWAYS (step 14): an item's ID is the database's to issue
     #: and nobody's to set, on a create or afterwards.
     "board.work_items": frozenset({"item_number"}),
@@ -863,7 +874,18 @@ async def verify(connection: Any) -> None:
 
 def _refuse(missing_tables: list[str], missing_columns: list[str],
             wrong_types: list[str]) -> None:
-    """Refuse to open, naming everything that has drifted at once."""
+    """Refuse to open, naming everything that has drifted at once.
+
+    Steps 29 and 30 follow step 28, so a database stopped before step 28
+    refuses here, on the missing access tables, before the outcome checks
+    are ever weighed (PR 503 Minor 1, Bob) — and the refusal says the
+    repair beside the naming, in the step 28 message's own words: check,
+    then apply, from the hive-comms container. An absent table is not
+    proof of an unapplied step — a table dropped after its step was
+    recorded is absent the same — so the sentence names both causes;
+    telling the two apart per table would mean weighing the migration
+    record against each, which is more logic than the sentence owes
+    (PR 503 nits, Nagatha)."""
     from .errors import SchemaMismatch
 
     parts = []
@@ -873,9 +895,16 @@ def _refuse(missing_tables: list[str], missing_columns: list[str],
         parts.append("columns absent: " + ", ".join(missing_columns))
     if wrong_types:
         parts.append("columns of the wrong type: " + "; ".join(wrong_types))
+    repair = (
+        " The absent tables have two possible causes: a migration step "
+        "this database has not had applied, or a table dropped after its "
+        "step was recorded. Run python -m hive_data.migrate check, then "
+        "apply, from the hive-comms container, before starting this "
+        "release."
+        if missing_tables else "")
     raise SchemaMismatch(
         "the applied schema is not the one these operations were written "
         "against — " + "; ".join(parts) + ". Refusing at startup rather "
         "than at the call site: a column this package names and the "
         "database does not have arrives as a missing dict key, and a "
-        "missing key reads as a value.")
+        "missing key reads as a value." + repair)

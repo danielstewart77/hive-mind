@@ -47,6 +47,10 @@ ROLES = "board.roles"
 MANAGED = "board.managed_minds"
 MIND_ROLES = "board.mind_roles"
 SUBMISSIONS = "board.skill_submissions"
+#: A role given to a group of minds (step 30). The groups and their members
+#: are the access record's own tables; this one holds what each group was
+#: given in roles.
+GROUP_ROLES = "board.group_roles"
 
 #: The harness built-in tools a role's allow-list may name. Shell, files,
 #: sub-minds and web; nothing else is a built-in tool in the sense a role
@@ -60,6 +64,12 @@ TIERS = ("low", "medium", "high", "extra-high")
 
 #: The role every managed mind holds. Its slug, which never changes.
 GENERAL = "general"
+
+#: The operator role: the mind that changes the hive for its owner. It is
+#: never given to a group of minds — it carries host credentials that are
+#: prepared per mind (`api_set_mind_roles` on the console), and a group
+#: must not hand those out; giving it to a group is refused in words.
+OPERATOR = "operator"
 
 #: What `update_role` may set. The slug is fixed at creation: it is what the
 #: role's repo copy is filed under, and a rename must not orphan that file.
@@ -220,16 +230,70 @@ async def managed_minds(*, unit: Unit | None = None) -> list[Row]:
 async def roles_of(mind_id: str, *, unit: Unit | None = None) -> list[Row]:
     """The roles a mind holds, general first, then by name.
 
+    A mind holds a role when it was given it directly or when a group it
+    belongs to was given it (feature 2.52), and each row says which: the
+    `held` key is `{"direct": bool, "groups": [{"id", "name"}, ...]}`, the
+    groups whose giving reaches this mind for this role. A role held both
+    ways is one row with both sources, and losing one of the two leaves it
+    held by the other.
+
     Empty for a mind that is not under role management: it holds nothing,
     not even general, because nothing about it is decided by roles.
     """
+    from . import access_grants
+
     sql = (f"SELECT {_role_columns('r')} "
            f"FROM {qualified(ROLES)} AS r "
            f"JOIN {qualified(MANAGED)} AS m ON m.\"mind_id\" = $1 "
            f"WHERE r.\"slug\" = $2 OR r.\"id\" IN ("
-           f"SELECT \"role_id\" FROM {qualified(MIND_ROLES)} WHERE \"mind_id\" = $1) "
+           f"SELECT \"role_id\" FROM {qualified(MIND_ROLES)} WHERE \"mind_id\" = $1"
+           f" UNION "
+           f"SELECT gr.\"role_id\" FROM {qualified(GROUP_ROLES)} AS gr "
+           f"JOIN {qualified(access_grants.MEMBERS)} AS gm "
+           f"ON gm.\"group_id\" = gr.\"group_id\" "
+           f"WHERE gm.\"mind_id\" = $1) "
            'ORDER BY (r."slug" <> $2), lower(r."name"), r."id"')
-    return await _fetch(unit, sql, mind_id, GENERAL)
+    rows = await _fetch(unit, sql, mind_id, GENERAL)
+    if not rows:
+        return rows
+    held = await _holdings(unit, mind_id, [row["id"] for row in rows])
+    for row in rows:
+        if row["slug"] == GENERAL:
+            # The general role is never stored against a mind or a group:
+            # every managed mind holds it, directly and only that way.
+            row["held"] = {"direct": True, "groups": []}
+        else:
+            row["held"] = held.get(row["id"], {"direct": False, "groups": []})
+    return rows
+
+
+async def _holdings(unit: Unit | None, mind_id: str,
+                    role_ids: list[int]) -> dict[int, Row]:
+    """Per role: whether the mind was given it directly, and which groups'
+    holdings reach it. Read as the roles stand at the moment of the read."""
+    direct = {r["role_id"] for r in await _fetch(
+        unit, f'SELECT "role_id" FROM {qualified(MIND_ROLES)} '
+        'WHERE "mind_id" = $1', mind_id)}
+    sources: dict[int, Row] = {}
+    for role_id in role_ids:
+        sources[role_id] = {"direct": role_id in direct, "groups": []}
+    from . import access_grants
+
+    rows = await _fetch(
+        unit,
+        f'SELECT gr."role_id" AS "role_id", g."id" AS "group_id", '
+        f'g."name" AS "group_name" '
+        f"FROM {qualified(GROUP_ROLES)} AS gr "
+        f"JOIN {qualified(access_grants.MEMBERS)} AS gm "
+        f"ON gm.\"group_id\" = gr.\"group_id\" "
+        f"JOIN {qualified(access_grants.GROUPS)} AS g ON g.\"id\" = gr.\"group_id\" "
+        'WHERE gm."mind_id" = $1 AND gr."role_id" = ANY($2::bigint[]) '
+        'ORDER BY lower(g."name"), g."id"',
+        mind_id, role_ids)
+    for row in rows:
+        sources[row["role_id"]]["groups"].append(
+            {"id": row["group_id"], "name": row["group_name"]})
+    return sources
 
 
 def _role_columns(alias: str) -> str:
@@ -238,7 +302,14 @@ def _role_columns(alias: str) -> str:
 
 
 async def holders(role_id: int, *, unit: Unit | None = None) -> list[str]:
-    """Every mind holding a role, by id. Every managed mind holds general."""
+    """Every mind holding a role, by id. Every managed mind holds general.
+
+    A mind in a group that was given the role holds it too (feature 2.52),
+    and counts here while it is in the group; a mind holding it both ways
+    counts once.
+    """
+    from . import access_grants
+
     role = await get_role(role_id, unit=unit)
     if role is None:
         return []
@@ -246,9 +317,33 @@ async def holders(role_id: int, *, unit: Unit | None = None) -> list[str]:
         rows = await managed_minds(unit=unit)
     else:
         rows = await _fetch(
-            unit, f'SELECT "mind_id" FROM {qualified(MIND_ROLES)} '
-            'WHERE "role_id" = $1 ORDER BY "mind_id"', int(role_id))
+            unit,
+            f'SELECT "mind_id" FROM {qualified(MIND_ROLES)} '
+            f'WHERE "role_id" = $1 '
+            f'UNION '
+            f'SELECT gm."mind_id" FROM {qualified(access_grants.MEMBERS)} AS gm '
+            f'JOIN {qualified(GROUP_ROLES)} AS gr ON gr."group_id" = gm."group_id" '
+            f'WHERE gr."role_id" = $1 '
+            f'ORDER BY "mind_id"', int(role_id))
     return [r["mind_id"] for r in rows]
+
+
+async def ensure_managed(mind_id: str, *, at: float | None = None,
+                         unit: Unit | None = None) -> None:
+    """Enter a mind under role management if it is not already.
+
+    The entry is written by the change that causes it — a role given
+    directly or a role given to a group the mind joins — in the same unit
+    of work as that change (feature 2.52), and nothing ever removes a mind
+    from the table again: a mind under role management stays under it.
+    """
+    mind = str(mind_id or "").strip()
+    if not mind:
+        raise ValueRefused("a mind id is required")
+    now = time.time() if at is None else at
+    sql = (f'INSERT INTO {qualified(MANAGED)} ("mind_id", "managed_at") '
+           'VALUES ($1, $2) ON CONFLICT ("mind_id") DO NOTHING')
+    await _execute(unit, sql, mind, now)
 
 
 async def set_mind_roles(mind_id: str, role_ids: Iterable[int], *,

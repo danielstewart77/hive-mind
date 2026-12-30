@@ -54,6 +54,7 @@
             {% if feature_enabled['usage'] %}<a href="/usage" class="console-nav-link {% if path.startswith('/usage') %}is-active{% endif %}"><i data-lucide="gauge"></i><span>Usage</span></a>{% endif %}
             {% if current_user.is_admin %}
             {% if feature_enabled['roles'] %}<a href="/roles" class="console-nav-link {% if path.startswith('/roles') %}is-active{% endif %}"><i data-lucide="badge-check"></i><span>Roles</span></a>{% endif %}
+            <a href="/access" class="console-nav-link {% if path.startswith('/access') %}is-active{% endif %}"><i data-lucide="key-round"></i><span>Access</span></a>
             {% if feature_enabled['bots'] %}<a href="/bots" class="console-nav-link {% if path.startswith('/bots') %}is-active{% endif %}"><i data-lucide="bot"></i><span>Bots</span></a>{% endif %}
             <a href="/approvals" class="console-nav-link {% if path.startswith('/approvals') %}is-active{% endif %}"><i data-lucide="check-circle"></i><span>Approvals</span></a>
             <a href="/connections" class="console-nav-link {% if path.startswith('/connections') %}is-active{% endif %}"><i data-lucide="plug"></i><span>Connections</span></a>

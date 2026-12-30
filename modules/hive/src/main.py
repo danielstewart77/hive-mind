@@ -79,7 +79,8 @@ import sso
 import store
 import hive_data
 from hive_data import core
-from hive_data.errors import HiveDataError, ValueRefused
+from hive_data.errors import (Conflict, HiveDataError, MissingReference,
+                              ValueRefused)
 from auth import (
     clear_session_cookie,
     get_current_user_from_request,
@@ -272,7 +273,8 @@ app = FastAPI(
 # of every route and websocket; a route the table does not name is admin-only.
 app.add_middleware(mind_runtime.PersonScope, after_click=lambda *args: _pick_up_waiting_work(*args))
 app.add_middleware(mind_rename.EditGate)
-app.add_middleware(route_access.AccessMiddleware, table=console_access.TABLE)
+app.add_middleware(route_access.AccessMiddleware, table=console_access.TABLE,
+                   resets=(console_access.reset_door_memo,))
 
 
 # The registry is read for the signed-in person, with the key that came with
@@ -996,6 +998,7 @@ async def kanban_backlog_page(request: Request):
 _BEARER_USERS = {
     console_access.BOARD: "board-bearer",
     console_access.BOARD_PLANNER: "board-planner-bearer",
+    console_access.BOARD_READ: "board-read-bearer",
     console_access.ROLES: "roles-bearer",
     console_access.KEY_MIGRATION: "key-migration-operator",
 }
@@ -1026,11 +1029,24 @@ async def _board_owner_of_mind(name: str) -> str:
 
     A mind with no owner has no board to write to and is never handed a
     shared one: it is refused, and the reason says why, so the mind can tell
-    its user.
+    its user. A database that cannot be read here — after the door has
+    already admitted the mind — is not a bare 500: the failure is written to
+    the console's log and the hive errors page, and the mind is refused with
+    the saying that the lookup failed (Daniel's standing rule, 29 November
+    2026: errors are never silent).
     """
     from hive_data import core
 
-    mind = await core.get_mind_by_id_or_name(name)
+    try:
+        mind = await core.get_mind_by_id_or_name(name)
+    except Exception as exc:  # noqa: BLE001 - said, never silent
+        log_event(log, "board.owner_lookup_failed", level=logging.ERROR,
+                  exc_info=True, mind_name=name, error=str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail=("the hive could not look up who owns this mind, so the "
+                    "board is refused; the failure is logged and shown on "
+                    "the hive errors page")) from exc
     owner = auth.normalize_username(str((mind or {}).get("owner") or ""))
     if not owner:
         raise HTTPException(
@@ -5571,12 +5587,24 @@ async def _mind_id_for(name: str) -> str:
 
 @app.get("/api/minds/{name}/roles")
 async def api_mind_roles(name: str, user: dict = Depends(require_auth)):
-    """The roles a Mind holds and what their union grants it, read now."""
+    """The roles a Mind holds and what their union grants it, read now.
+
+    The roles given to the Mind directly are the ones its page ticks and
+    its owner saves; the roles that come through a group of minds are
+    listed beside them, each with its group, and the save neither stores
+    nor removes them (feature 2.52, story 1127). A role held both ways is
+    shown with both sources.
+    """
     del user
     mind_id = await _mind_id_for(name)
     held = await store.roles_of(mind_id)
     return {"grants": await store.grants_for(mind_id),
-            "roles": [{"id": r["id"], "slug": r["slug"], "name": r["name"]} for r in held],
+            "roles": [{"id": r["id"], "slug": r["slug"], "name": r["name"]}
+                      for r in held if r["held"]["direct"]],
+            "group_roles": [
+                {"id": r["id"], "slug": r["slug"], "name": r["name"],
+                 "groups": r["held"]["groups"]}
+                for r in held if r["held"]["groups"]],
             # Advice for whoever picks this Mind's model; it decides nothing.
             "suggested_tiers": roles_data.suggestions(held)}
 
@@ -5680,6 +5708,476 @@ async def _attach_for_roles(name: str, mind_id: str, user: dict) -> dict:
                       f"{recreate.get('error') or recreate.get('stderr') or 'no detail'}"}}
     return {"attachments": {"changed": True, "recreated": True,
                             "detail": f"{made}, and it has been."}}
+
+
+# ── access: one thing at a time, apart from roles (feature 2.52) ────────
+#
+# Access is given and taken through the console here, and by the operator
+# with one command (tools/stateless/access/access.py). The routes name a
+# mind by its id and find it in the hive database, the way `board_person`
+# does, so they work for a mind in the middle of a rename and for one
+# created but not yet started. The split is the roles' split (requirement
+# 10): a mind's owner decides their own mind's access, an administrator
+# decides any and makes and changes the groups of minds, and the operator
+# mind does all of it with its own key. A mind's own key decides no access
+# unless it holds the operator role.
+
+async def access_actor(request: Request) -> dict:
+    """Who this access request is made by.
+
+    The operator mind, recognised from the roles it holds, or a signed-in
+    person whose ownership the handler decides. A mind's key that is not
+    the operator's never reaches a handler: the table refuses it.
+    """
+    via = route_access.bearer_of(request)
+    if via == console_access.ACCESS:
+        who = route_access.identity_of(request)
+        if not who:
+            raise HTTPException(
+                status_code=403,
+                detail="That key is not the operator's, so it decides no access.")
+        return {"operator": who}
+    return {"user": await require_auth(request)}
+
+
+def _access_actor_fields(actor: dict) -> dict:
+    """Stable, non-secret actor identity for the access audit records."""
+    if "operator" in actor:
+        return {"actor_id": None, "actor_username": actor["operator"],
+                "actor_type": "operator_mind"}
+    user = actor["user"]
+    return {"actor_id": user.get("id"), "actor_username": user.get("username"),
+            "actor_type": "user"}
+
+
+def _access_user(actor: dict) -> dict:
+    """The actor as the user dict the attach and operation helpers read."""
+    if "operator" in actor:
+        return {"username": actor["operator"]}
+    return actor["user"]
+
+
+async def _access_mind(mind_ref: str) -> dict:
+    """The mind a route's path names, found in the hive database.
+
+    A mind that is not there and a mind that is another person's are
+    answered the same way — 404 "No such mind." — the console's standing
+    answer for a mind the asker may not see (Daniel, 2026-11-17), so the
+    answer tells a signed-in person nothing about which it was and whether
+    the id exists.
+    """
+    mind = await core.get_mind_by_id_or_name(str(mind_ref or "").strip())
+    if mind is None:
+        raise HTTPException(status_code=404, detail="No such mind.")
+    return mind
+
+
+def _access_may_act(actor: dict, mind: dict) -> None:
+    """The owner decides their own mind's access, an administrator decides
+    any, and the operator decides every mind on the hive (requirement 10).
+    A person who does not own the mind and is not an administrator is
+    refused — with the same answer a mind that is not there gets, so the
+    refusal neither confirms nor denies the mind's existence."""
+    if "operator" in actor:
+        return
+    user = actor["user"]
+    if user.get("is_admin"):
+        return
+    owner = auth.normalize_username(str(mind.get("owner") or ""))
+    asker = auth.normalize_username(str(user.get("username") or ""))
+    if owner and owner == asker:
+        return
+    raise HTTPException(status_code=404, detail="No such mind.")
+
+
+def _group_id(value: str) -> int:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail=f"A group is named by its id: {value}") from None
+
+
+async def _attach_for_group_role_change(mind_ids: list[str],
+                                        actor: dict) -> dict:
+    """Bring each touched mind's skills folder into line, as a direct role
+    change does, one mind at a time, and report any member it could not do.
+
+    A mind whose row is gone from the registry is reported as it is in the
+    roles route's own answer: not in the registry, so nothing was changed.
+    """
+    user = _access_user(actor)
+    attachments: dict[str, Any] = {}
+    for mind_id in mind_ids:
+        mind = await core.get_mind_by_id_or_name(mind_id)
+        name = str((mind or {}).get("name") or "")
+        if not name:
+            attachments[mind_id] = {
+                "changed": False, "recreated": False,
+                "detail": ("This mind is not in the registry, so its "
+                           "attachments were not changed.")}
+            continue
+        attachments[name] = (await _attach_for_roles(name, mind_id, user))["attachments"]
+    return attachments
+
+
+@app.get("/access", response_class=HTMLResponse)
+async def access_page(request: Request):
+    """The groups of minds (feature 2.52). Administrators only, reading
+    included: a person who is not an administrator never sees another
+    person's minds listed in a group."""
+    return await _console_page(request, "access.html")
+
+
+#: The roles that open each access at the board's door (feature 2.52,
+#: requirement 16): read the board is opened by the planner and push
+#: roles — the same roles the board's read bearers admit — so a mind's
+#: access read names them beside the groups and the single decision. The
+#: access record itself reads no roles; the door weighs them, and this
+#: read weighs them the same way.
+_ACCESS_OPENING_ROLES = {
+    hive_data.access_grants.READ_THE_BOARD: (
+        console_access.BOARD_PLANNER_ROLE, console_access.BOARD_PUSH_ROLE),
+}
+
+
+@app.get("/api/minds/{mind_id}/access")
+async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
+    """Every access on the hive's list and how this mind has it: given
+    singly, through which groups, through which roles that open it, or
+    taken away from it singly, which beats everything else (requirement
+    16). The mind's groups are named with their ids, so its owner can take
+    it out of one.
+
+    A role is a source of an access here exactly as the board's door treats
+    it: read the board is opened by the planner and push roles, held
+    directly or through a group, so a mind reading through a role is told
+    it has the access and through which role — not that it holds no role
+    that opens one. The access record itself reads no roles; this read
+    weighs the record against the roles the way the door does.
+    """
+    mind = await _access_mind(mind_id)
+    _access_may_act(actor, mind)
+    holder = str(mind["mind_id"])
+    from hive_data import roles as hive_roles
+    held = await store.roles_of(holder)
+    accesses = []
+    for name in hive_data.access_grants.ACCESSES:
+        answer = await store.access_of(holder, name)
+        opening = [r for r in held
+                   if r["slug"] in _ACCESS_OPENING_ROLES.get(name, ())]
+        has = (not answer["taken_away"]
+               and bool(answer["given"] or answer["groups"] or opening))
+        accesses.append({
+            "access": name,
+            "has": has,
+            "given": answer["given"],
+            "taken_away": answer["taken_away"],
+            "decision": ("taken-away" if answer["taken_away"]
+                         else "given" if answer["given"] else None),
+            "groups": answer["groups"],
+            "roles": [{"id": r["id"], "slug": r["slug"], "name": r["name"]}
+                      for r in opening],
+        })
+    return {"mind_id": holder, "mind": mind["name"],
+            "owner": mind.get("owner"),
+            # Whether the mind is under role management, so the mind page
+            # can say plainly what access is not (feature 2.52), and the
+            # groups page can name each mind a change would put under it.
+            "managed": await hive_roles.is_managed(holder),
+            "groups": await store.access_groups_of_mind(holder),
+            "accesses": accesses}
+
+
+@app.put("/api/minds/{mind_id}/access/{access}")
+async def api_set_mind_access(mind_id: str, access: str, body: dict,
+                              actor: dict = Depends(access_actor)):
+    """Give one access to this mind singly, or take it away from it singly.
+
+    The decision is this mind's own and beats every group and every role
+    until it is cleared, which puts the mind back to whatever its roles and
+    groups give (requirement 15). Giving a decision the mind already has
+    succeeds and changes nothing. An owner may undo an administrator's
+    decision on their own mind, and an administrator an owner's.
+    """
+    decision = body.get("decision") if isinstance(body, dict) else None
+    if decision not in ("given", "taken-away"):
+        raise HTTPException(
+            status_code=400,
+            detail="decision must be 'given' or 'taken-away'")
+    mind = await _access_mind(mind_id)
+    _access_may_act(actor, mind)
+    try:
+        if decision == "given":
+            await store.access_give(str(mind["mind_id"]), access)
+        else:
+            await store.access_take_away(str(mind["mind_id"]), access)
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log_event(log, f"mind.access.{decision.replace('-', '_')}",
+              **_access_actor_fields(actor), mind_name=mind["name"],
+              access=access)
+    return {"ok": True, "access": access, "decision": decision}
+
+
+@app.delete("/api/minds/{mind_id}/access/{access}")
+async def api_clear_mind_access(mind_id: str, access: str,
+                                actor: dict = Depends(access_actor)):
+    """Clear the single decision, putting the mind back to whatever its
+    roles and groups give. A mind with no decision has nothing to clear."""
+    mind = await _access_mind(mind_id)
+    _access_may_act(actor, mind)
+    try:
+        await store.access_clear(str(mind["mind_id"]), access)
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log_event(log, "mind.access.cleared", **_access_actor_fields(actor),
+              mind_name=mind["name"], access=access)
+    return {"ok": True, "access": access, "decision": None}
+
+
+@app.get("/api/access/groups")
+async def api_access_groups(actor: dict = Depends(access_actor)):
+    """Every group of minds: its members, what it was given in access and
+    in roles (requirement 9). Administrators and the operator only: a
+    person who is not an administrator never sees another person's minds
+    listed in a group, reading included."""
+    groups = []
+    for group in await store.access_list_groups():
+        members = []
+        from hive_data import roles as hive_roles
+        for member_id in await store.access_members_of(group["id"]):
+            member = await core.get_mind_by_id_or_name(member_id)
+            # Whether the member is under role management, so the groups
+            # page can name each Mind a change would put under it before
+            # the change is saved (feature 2.52, story 1128).
+            members.append({"mind_id": member_id,
+                            "name": (member or {}).get("name"),
+                            "managed": await hive_roles.is_managed(member_id)})
+        groups.append({
+            "id": group["id"], "name": group["name"],
+            "created_at": group["created_at"],
+            "members": members,
+            "accesses": await store.access_group_accesses(group["id"]),
+            "roles": [{"id": r["id"], "slug": r["slug"], "name": r["name"]}
+                      for r in await store.access_group_roles(group["id"])],
+        })
+    return {"groups": groups,
+            "accesses": list(hive_data.access_grants.ACCESSES)}
+
+
+@app.post("/api/access/groups")
+async def api_create_access_group(body: dict,
+                                  actor: dict = Depends(access_actor)):
+    name = body.get("name") if isinstance(body, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="A group needs a name")
+    try:
+        group = await store.access_create_group(name)
+    except Conflict:
+        raise HTTPException(status_code=409,
+                            detail="that name is taken") from None
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    made = group["row"]
+    log_event(log, "access.group.created", **_access_actor_fields(actor),
+              group_id=made["id"], name=made["name"])
+    return {"ok": True, "group": made}
+
+
+@app.put("/api/access/groups/{group_id}")
+async def api_rename_access_group(group_id: str, body: dict,
+                                  actor: dict = Depends(access_actor)):
+    gid = _group_id(group_id)
+    name = body.get("name") if isinstance(body, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="A group needs a name")
+    try:
+        renamed = await store.access_rename_group(gid, name)
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Conflict:
+        raise HTTPException(status_code=409,
+                            detail="that name is taken") from None
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log_event(log, "access.group.renamed", **_access_actor_fields(actor),
+              group_id=gid, name=renamed["row"]["name"])
+    return {"ok": True, "group": renamed["row"]}
+
+
+@app.delete("/api/access/groups/{group_id}")
+async def api_delete_access_group(group_id: str,
+                                  actor: dict = Depends(access_actor)):
+    """Delete a group: its members and what it was given go with it. A
+    member it held roles is brought into line as a direct role change
+    does, and reported if it could not be."""
+    gid = _group_id(group_id)
+    try:
+        # The members and the held roles are read under the group's hold in
+        # the same unit of work as the deletion, so the folders are brought
+        # into line for exactly the minds the deletion took the roles from.
+        removed = await store.access_delete_group(gid)
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    answer: dict = {"ok": True}
+    if removed["held_roles"] and removed["members"]:
+        answer["attachments"] = await _attach_for_group_role_change(
+            removed["members"], actor)
+    log_event(log, "access.group.deleted", **_access_actor_fields(actor),
+              group_id=gid)
+    return answer
+
+
+@app.post("/api/access/groups/{group_id}/members")
+async def api_add_group_member(group_id: str, body: dict,
+                               actor: dict = Depends(access_actor)):
+    """Put a mind in a group. A mind already in it succeeds and changes
+    nothing. A group that holds a role puts the mind under role management
+    and brings its skills folder into line, as a direct role does."""
+    gid = _group_id(group_id)
+    mind_ref = body.get("mind_id") if isinstance(body, dict) else None
+    if not isinstance(mind_ref, str) or not mind_ref.strip():
+        raise HTTPException(status_code=400, detail="mind_id is required")
+    mind = await _access_mind(mind_ref)
+    try:
+        await store.access_add_member(gid, str(mind["mind_id"]))
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    answer: dict = {"ok": True, "mind_id": str(mind["mind_id"])}
+    if await store.access_group_roles(gid):
+        answer["attachments"] = await _attach_for_group_role_change(
+            [str(mind["mind_id"])], actor)
+    log_event(log, "access.group.member.added", **_access_actor_fields(actor),
+              group_id=gid, mind_id=str(mind["mind_id"]))
+    return answer
+
+
+@app.delete("/api/access/groups/{group_id}/members/{mind_id}")
+async def api_remove_group_member(group_id: str, mind_id: str,
+                                  actor: dict = Depends(access_actor)):
+    """Take a mind out of a group. The mind loses the group's access and
+    roles on its very next attempt. A mind's owner may always take their
+    own mind out of a group; an administrator or the operator, any mind
+    (requirement 10)."""
+    gid = _group_id(group_id)
+    mind = await _access_mind(mind_id)
+    if "operator" not in actor:
+        user = actor["user"]
+        if not user.get("is_admin"):
+            owner = auth.normalize_username(str(mind.get("owner") or ""))
+            asker = auth.normalize_username(str(user.get("username") or ""))
+            if not owner or owner != asker:
+                # A mind that is not the asker's is answered as a mind that
+                # is not there, so the refusal confirms nothing about which
+                # it was (the console's standing answer, Daniel 2026-11-17).
+                raise HTTPException(status_code=404, detail="No such mind.")
+    try:
+        await store.access_remove_member(gid, str(mind["mind_id"]))
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    answer: dict = {"ok": True, "mind_id": str(mind["mind_id"])}
+    if await store.access_group_roles(gid):
+        answer["attachments"] = await _attach_for_group_role_change(
+            [str(mind["mind_id"])], actor)
+    log_event(log, "access.group.member.removed", **_access_actor_fields(actor),
+              group_id=gid, mind_id=str(mind["mind_id"]))
+    return answer
+
+
+@app.post("/api/access/groups/{group_id}/access")
+async def api_give_group_access(group_id: str, body: dict,
+                                actor: dict = Depends(access_actor)):
+    """Give a group an access. Every mind in it holds it from this moment;
+    the group keeps it after its members leave."""
+    gid = _group_id(group_id)
+    acc = body.get("access") if isinstance(body, dict) else None
+    if not isinstance(acc, str) or not acc.strip():
+        raise HTTPException(status_code=400, detail="access is required")
+    try:
+        await store.access_give_group_access(gid, acc)
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    log_event(log, "access.group.access.given", **_access_actor_fields(actor),
+              group_id=gid, access=acc)
+    return {"ok": True, "group_id": gid, "access": acc}
+
+
+@app.delete("/api/access/groups/{group_id}/access/{access}")
+async def api_take_group_access(group_id: str, access: str,
+                                actor: dict = Depends(access_actor)):
+    """Take an access away from a group. Every member loses it on their
+    very next attempt."""
+    gid = _group_id(group_id)
+    try:
+        await store.access_take_group_access(gid, access)
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    log_event(log, "access.group.access.taken", **_access_actor_fields(actor),
+              group_id=gid, access=access)
+    return {"ok": True, "group_id": gid, "access": access}
+
+
+@app.post("/api/access/groups/{group_id}/roles")
+async def api_give_group_role(group_id: str, body: dict,
+                              actor: dict = Depends(access_actor)):
+    """Give a group of minds a role. Every mind in it holds it from this
+    moment, exactly as if each had been given it directly, and their skills
+    folders are brought into line one at a time, with any member that could
+    not be done reported (feature 2.52, story 1127)."""
+    gid = _group_id(group_id)
+    role_id = body.get("role_id") if isinstance(body, dict) else None
+    if not isinstance(role_id, int) or isinstance(role_id, bool):
+        raise HTTPException(status_code=400,
+                            detail="role_id must be a role id")
+    try:
+        # The members are the ones the giving read under the group's hold,
+        # so the folders are brought into line for exactly the minds that
+        # now hold the role — not a list a second administrator may have
+        # changed between a read here and the write.
+        members = await store.access_give_group_role(gid, role_id)
+    except ValueRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    answer: dict = {"ok": True, "group_id": gid, "role_id": role_id}
+    if members:
+        answer["attachments"] = await _attach_for_group_role_change(members, actor)
+    log_event(log, "access.group.role.given", **_access_actor_fields(actor),
+              group_id=gid, role_id=role_id)
+    return answer
+
+
+@app.delete("/api/access/groups/{group_id}/roles/{role_id}")
+async def api_take_group_role(group_id: str, role_id: str,
+                              actor: dict = Depends(access_actor)):
+    """Take a role away from a group. Every mind in it loses the role on
+    its next read, unless it holds it directly or through another group;
+    none is taken out of role management."""
+    gid = _group_id(group_id)
+    try:
+        rid = int(str(role_id))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail="role_id must be a role id") from None
+    try:
+        # The members are the ones the taking read under the group's hold,
+        # so the folders are brought into line for exactly the minds that
+        # no longer hold the role through it.
+        members = await store.access_take_group_role(gid, rid)
+    except MissingReference as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    answer: dict = {"ok": True, "group_id": gid, "role_id": rid}
+    if members:
+        answer["attachments"] = await _attach_for_group_role_change(members, actor)
+    log_event(log, "access.group.role.taken", **_access_actor_fields(actor),
+              group_id=gid, role_id=rid)
+    return answer
 
 
 @app.get("/api/minds/{name}/files/{tree}")
