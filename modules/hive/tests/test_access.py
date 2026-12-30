@@ -332,3 +332,46 @@ def test_a_group_with_roles_brought_into_line_when_a_member_joins(monkeypatch):
     # The mind is under role management now, as a direct role would make it.
     from hive_data import roles as roles_mod
     assert testing.run(roles_mod.is_managed("id-joiner")) is True
+
+def test_the_minds_page_carries_the_access_section(monkeypatch):
+    """The mind's own page has an Access section beside its Roles section,
+    and it says plainly that access is separate from roles."""
+    from unittest.mock import AsyncMock
+
+    import route_access
+
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    # The registry the owner rule reads: the mind belongs to sloan.
+    monkeypatch.setattr(route_access, "registered_minds", AsyncMock(
+        return_value=[{"name": "reader", "id": "id-reader",
+                       "mind_id": "id-reader", "owner": "sloan"}]))
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    page = sloan.get("/minds/id-reader")
+    assert page.status_code == 200, page.text
+    assert 'id="mind-access"' in page.text
+    assert "Access is separate from roles" in page.text
+    assert "does not put it under role management" in page.text
+
+
+def test_the_groups_page_is_administrators_only(monkeypatch):
+    """The groups page is administrators only, reading included: a person
+    who is not an administrator sees neither the page nor its members."""
+    daniel = _client(monkeypatch, admin=True)
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    page = daniel.get("/access")
+    assert page.status_code == 200, page.text
+    assert "Groups of minds" in page.text
+
+    refused = sloan.get("/access")
+    assert refused.status_code == 403
+
+
+def test_the_nav_links_the_groups_page_for_admins_alone(monkeypatch):
+    """A person who is not an administrator sees no groups page: the link
+    is not in their navigation either."""
+    daniel = _client(monkeypatch, admin=True)
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    assert 'href="/access"' in daniel.get("/overview").text
+    assert 'href="/access"' not in sloan.get("/overview").text

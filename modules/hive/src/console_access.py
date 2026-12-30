@@ -579,6 +579,11 @@ TABLE.add(
 # do for their own mind, so that route is reached by any signed-in person
 # and the handler decides.
 TABLE.add(
+    Rule(ADMIN),
+    # The groups page itself: administrators only, reading included.
+    "GET /access",
+)
+TABLE.add(
     Rule(USER, bearer=ACCESS),
     "GET /api/minds/{mind_id}/access",
     "PUT /api/minds/{mind_id}/access/{access}",

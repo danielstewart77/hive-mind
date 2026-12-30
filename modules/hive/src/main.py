@@ -5804,6 +5804,14 @@ async def _attach_for_group_role_change(mind_ids: list[str],
     return attachments
 
 
+@app.get("/access", response_class=HTMLResponse)
+async def access_page(request: Request):
+    """The groups of minds (feature 2.52). Administrators only, reading
+    included: a person who is not an administrator never sees another
+    person's minds listed in a group."""
+    return await _console_page(request, "access.html")
+
+
 @app.get("/api/minds/{mind_id}/access")
 async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
     """Every access on the hive's list and how this mind has it: given
@@ -5813,6 +5821,7 @@ async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
     mind = await _access_mind(mind_id)
     _access_may_act(actor, mind)
     holder = str(mind["mind_id"])
+    from hive_data import roles as hive_roles
     accesses = []
     for name in hive_data.access_grants.ACCESSES:
         answer = await store.access_of(holder, name)
@@ -5827,6 +5836,10 @@ async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
         })
     return {"mind_id": holder, "mind": mind["name"],
             "owner": mind.get("owner"),
+            # Whether the mind is under role management, so the mind page
+            # can say plainly what access is not (feature 2.52), and the
+            # groups page can name each mind a change would put under it.
+            "managed": await hive_roles.is_managed(holder),
             "groups": await store.access_groups_of_mind(holder),
             "accesses": accesses}
 
@@ -5887,10 +5900,15 @@ async def api_access_groups(actor: dict = Depends(access_actor)):
     groups = []
     for group in await store.access_list_groups():
         members = []
+        from hive_data import roles as hive_roles
         for member_id in await store.access_members_of(group["id"]):
             member = await core.get_mind_by_id_or_name(member_id)
+            # Whether the member is under role management, so the groups
+            # page can name each Mind a change would put under it before
+            # the change is saved (feature 2.52, story 1128).
             members.append({"mind_id": member_id,
-                            "name": (member or {}).get("name")})
+                            "name": (member or {}).get("name"),
+                            "managed": await hive_roles.is_managed(member_id)})
         groups.append({
             "id": group["id"], "name": group["name"],
             "created_at": group["created_at"],

@@ -1,0 +1,193 @@
+{% extends "layout.html" %}
+{% block title %}Access · Hive{% endblock %}
+{% block content %}
+<main class="page">
+    <header class="page-header">
+        <div class="page-header-copy"><p class="page-eyebrow">Access</p><h1 class="page-title">Groups of minds</h1><p class="page-description">A group of minds is a named set of minds: what it was given — an access or a role — reaches every mind in it, from the moment it joins until the moment it leaves, exactly as if each had been given it directly. A group that is deleted takes its members and what it was given with it. Groups are administrators&#39;: a person who is not an administrator never sees another person&#39;s minds listed in a group, and a mind&#39;s owner may always take their own mind out of any group. Access is separate from roles and from groups: a single access is given and taken on the mind&#39;s own page, and giving one never puts a mind under role management. A role given through a group does put a mind that is not under role management under it, as a direct role would, and this page names each such mind before the change is saved.</p></div>
+    </header>
+    <div id="access-status" class="event-hints" role="status"></div>
+    <section class="surface">
+        <div class="surface-header"><div><h2>New group</h2><p>A name of its own: a group name that is empty or already taken is refused.</p></div></div>
+        <form class="surface-body overview-stack" id="group-new-form">
+            <div class="field"><label for="group-new-name">Name</label><input id="group-new-name" name="name" required maxlength="80" spellcheck="false"></div>
+            <div class="form-actions"><button class="button" type="submit">Make group</button></div>
+        </form>
+    </section>
+    <section class="surface">
+        <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Group</th><th>Members</th><th>Accesses</th><th>Roles</th><th>Change</th></tr></thead><tbody id="groups-table"><tr><td colspan="5" class="loading-state">Loading groups…</td></tr></tbody></table></div>
+    </section>
+</main>
+<script>
+window.addEventListener("DOMContentLoaded", async function () {
+    const h = window.HiveConsole;
+    const status = document.getElementById("access-status");
+    let listing = {groups: [], accesses: []};
+    let roleChoices = [];
+
+    // A change that would give a first role to a mind not under role
+    // management names each such mind and waits for a yes: the mind comes
+    // under role management as a direct role would, and stays under it,
+    // narrowed to the skills its roles name.
+    function firstRoleWarning(names) {
+        if (!names.length) return true;
+        return window.confirm(
+            "The Mind" + (names.length === 1 ? "" : "s") + " " + names.join(", ")
+            + (names.length === 1 ? " is" : " are") + " not under role management. A role given through this group puts "
+            + (names.length === 1 ? "it" : "them") + " under role management: each will be narrowed to the skills "
+            + (names.length === 1 ? "its" : "their") + " roles name, and " + (names.length === 1 ? "it stays" : "they stay")
+            + " under it. Continue?");
+    }
+
+    async function load() {
+        try {
+            listing = await h.requestJson("/api/access/groups");
+        } catch (error) {
+            status.textContent = "Cannot read the groups: " + error.message;
+            return;
+        }
+        try {
+            roleChoices = ((await h.requestJson("/api/roles")).roles || [])
+                .filter(function (r) { return r.id !== null && r.slug !== "general" && r.slug !== "operator"; });
+        } catch (error) {
+            roleChoices = [];
+        }
+        paint();
+    }
+
+    function groupById(id) {
+        return (listing.groups || []).find(function (g) { return String(g.id) === String(id); });
+    }
+
+    function paint() {
+        const table = document.getElementById("groups-table");
+        const groups = listing.groups || [];
+        if (!groups.length) {
+            table.innerHTML = '<tr><td colspan="5">No groups of minds yet. Make one above.</td></tr>';
+            return;
+        }
+        table.innerHTML = groups.map(function (group) {
+            const members = (group.members || []).map(function (m) {
+                return "<li>" + h.escapeHtml(m.name || m.mind_id)
+                    + ' <button class="button button-quiet" type="button" data-action="remove-member" data-group="' + group.id + '" data-mind="' + h.escapeHtml(m.mind_id) + '">remove</button></li>';
+            }).join("") || "<li>nobody</li>";
+            const accesses = (group.accesses || []).map(function (a) {
+                return "<li>" + h.escapeHtml(a)
+                    + ' <button class="button button-quiet" type="button" data-action="take-access" data-group="' + group.id + '" data-access="' + h.escapeHtml(a) + '">take away</button></li>';
+            }).join("") || "<li>none</li>";
+            const roles = (group.roles || []).map(function (r) {
+                return "<li>" + h.escapeHtml(r.name)
+                    + ' <button class="button button-quiet" type="button" data-action="take-role" data-group="' + group.id + '" data-role="' + r.id + '">take away</button></li>';
+            }).join("") || "<li>none</li>";
+            return "<tr>"
+                + "<td>" + h.escapeHtml(group.name) + "</td>"
+                + "<td><ul>" + members + "</ul></td>"
+                + "<td><ul>" + accesses + "</ul></td>"
+                + "<td><ul>" + roles + "</ul></td>"
+                + '<td><div class="row-actions">'
+                + '<button class="button button-quiet" type="button" data-action="rename" data-group="' + group.id + '" data-name="' + h.escapeHtml(group.name) + '">Rename</button>'
+                + '<button class="button button-quiet" type="button" data-action="delete" data-group="' + group.id + '" data-name="' + h.escapeHtml(group.name) + '">Delete</button>'
+                + '<form class="overview-stack" data-form="add-member" data-group="' + group.id + '"><div class="field"><label>Mind</label><input type="text" name="mind" required placeholder="id or name" spellcheck="false"></div><div class="form-actions"><button class="button button-quiet" type="submit">Add member</button></div></form>'
+                + '<form class="overview-stack" data-form="give-access" data-group="' + group.id + '"><div class="field"><label>Access</label><select name="access">' + (listing.accesses || []).map(function (a) { return '<option value="' + h.escapeHtml(a) + '">' + h.escapeHtml(a) + "</option>"; }).join("") + '</select></div><div class="form-actions"><button class="button button-quiet" type="submit">Give access</button></div></form>'
+                + '<form class="overview-stack" data-form="give-role" data-group="' + group.id + '"><div class="field"><label>Role</label><select name="role">' + roleChoices.map(function (r) { return '<option value="' + r.id + '">' + h.escapeHtml(r.name) + "</option>"; }).join("") + '</select></div><div class="form-actions"><button class="button button-quiet" type="submit">Give role</button></div></form>'
+                + "</div></td></tr>";
+        }).join("");
+        wire();
+    }
+
+    async function call(method, path, body) {
+        status.textContent = "";
+        try {
+            await h.requestJson(path, {
+                method: method,
+                headers: body === undefined ? undefined : {"Content-Type": "application/json"},
+                body: body === undefined ? undefined : JSON.stringify(body)
+            });
+        } catch (error) {
+            // A change that fails shows its reason on the page.
+            status.textContent = error.message;
+            return false;
+        }
+        await load();
+        return true;
+    }
+
+    function wire() {
+        document.querySelectorAll("#groups-table button[data-action]").forEach(function (button) {
+            button.addEventListener("click", async function () {
+                const group = groupById(button.dataset.group);
+                if (!group) { status.textContent = "that group no longer exists"; await load(); return; }
+                const action = button.dataset.action;
+                if (action === "remove-member") {
+                    await call("DELETE", "/api/access/groups/" + button.dataset.group + "/members/" + encodeURIComponent(button.dataset.mind));
+                } else if (action === "take-access") {
+                    await call("DELETE", "/api/access/groups/" + button.dataset.group + "/access/" + encodeURIComponent(button.dataset.access));
+                } else if (action === "take-role") {
+                    await call("DELETE", "/api/access/groups/" + button.dataset.group + "/roles/" + encodeURIComponent(button.dataset.role));
+                } else if (action === "rename") {
+                    const name = window.prompt("New name for " + button.dataset.name + ":", button.dataset.name);
+                    if (name === null) return;
+                    await call("PUT", "/api/access/groups/" + button.dataset.group, {name: name});
+                } else if (action === "delete") {
+                    if (!window.confirm("Delete the group " + button.dataset.name + "? Its members and what it was given go with it.")) return;
+                    await call("DELETE", "/api/access/groups/" + button.dataset.group);
+                }
+            });
+        });
+        document.querySelectorAll('#groups-table form[data-form="add-member"]').forEach(function (form) {
+            form.addEventListener("submit", async function (event) {
+                event.preventDefault();
+                const group = groupById(form.dataset.group);
+                if (!group) { status.textContent = "that group no longer exists"; await load(); return; }
+                const mind = form.elements.mind.value.trim();
+                if (!mind) return;
+                // A mind added to a group that holds a role holds it from
+                // the moment it joins; if it is not under role management
+                // it comes under it, and the page names it first.
+                if ((group.roles || []).length) {
+                    let managed = null;
+                    let named = mind;
+                    try {
+                        const read = await h.requestJson("/api/minds/" + encodeURIComponent(mind) + "/access");
+                        managed = read.managed;
+                        named = read.mind || mind;
+                    } catch (error) { managed = null; }
+                    if (managed === false && !firstRoleWarning([named])) return;
+                }
+                await call("POST", "/api/access/groups/" + form.dataset.group + "/members", {mind_id: mind});
+            });
+        });
+        document.querySelectorAll('#groups-table form[data-form="give-access"]').forEach(function (form) {
+            form.addEventListener("submit", async function (event) {
+                event.preventDefault();
+                await call("POST", "/api/access/groups/" + form.dataset.group + "/access",
+                           {access: form.elements.access.value});
+            });
+        });
+        document.querySelectorAll('#groups-table form[data-form="give-role"]').forEach(function (form) {
+            form.addEventListener("submit", async function (event) {
+                event.preventDefault();
+                const group = groupById(form.dataset.group);
+                if (!group) { status.textContent = "that group no longer exists"; await load(); return; }
+                // A role given to a group puts every mind in it under the
+                // role; each one not already under role management comes
+                // under it, and the page names each before the save.
+                const unnamed = (group.members || []).filter(function (m) { return m.managed === false; });
+                if (!firstRoleWarning(unnamed.map(function (m) { return m.name || m.mind_id; }))) return;
+                await call("POST", "/api/access/groups/" + form.dataset.group + "/roles",
+                           {role_id: Number(form.elements.role.value)});
+            });
+        });
+    }
+
+    document.getElementById("group-new-form").addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const name = document.getElementById("group-new-name").value;
+        if (await call("POST", "/api/access/groups", {name: name})) {
+            document.getElementById("group-new-name").value = "";
+        }
+    });
+
+    await load();
+});
+</script>
+{% endblock %}
