@@ -468,10 +468,27 @@ def test_giving_and_taking_an_access_through_the_route_leaves_the_minds_containe
     the single decision and nothing else. They do not call the role attach
     that re-makes a mind's container — every answer is the decision and
     nothing more, where a roles save answers with the attachments it
-    changed (feature 2.52, story 1128)."""
+    changed (feature 2.52, story 1128).
+
+    The witness is the attach itself, stood in for by a spy that records
+    the calls it receives: the three access decisions leave the record
+    empty, and a roles save at the end — which calls the very function the
+    spy stands in for — proves the spy is wired to what the routes call,
+    so the empty record is a fact about the routes and not about a dead
+    witness. A route that grew a call to the attach fails on the record;
+    the exact answers above fail a route that answered with attachments."""
     a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
     sloan = _client(monkeypatch, admin=False, username="sloan")
     url = "/api/minds/id-reader/access/read-the-board"
+
+    calls = []
+
+    async def _spy(name, mind_id, user):
+        calls.append(name)
+        return {"attachments": {"changed": False, "recreated": False,
+                                "detail": "the spy saw it"}}
+
+    monkeypatch.setattr(main_mod, "_attach_for_roles", _spy)
 
     given = sloan.put(url, json={"decision": "given"})
     assert given.status_code == 200, given.text
@@ -487,3 +504,30 @@ def test_giving_and_taking_an_access_through_the_route_leaves_the_minds_containe
     assert cleared.status_code == 200, cleared.text
     assert cleared.json() == {"ok": True, "access": "read-the-board",
                               "decision": None}
+    assert calls == [], (
+        "an access decision called the role attach that re-makes the "
+        "container: " + repr(calls))
+
+    # The proof the spy is wired: a roles save calls the attach the spy
+    # stands in for, and is seen. Without this the empty record above
+    # would be satisfied by a spy nothing could reach. The roles route is
+    # the owner class, so the middleware resolves the mind through the
+    # registry and the route reads it too; both are stood in for as the
+    # other tests stand comms.
+    from unittest.mock import AsyncMock
+
+    import route_access
+
+    async def registry():
+        return [{"name": "reader", "id": "id-reader",
+                 "mind_id": "id-reader", "owner": "sloan"}]
+
+    monkeypatch.setattr(route_access, "registered_minds", AsyncMock(
+        return_value=[{"name": "reader", "id": "id-reader",
+                       "mind_id": "id-reader", "owner": "sloan"}]))
+    monkeypatch.setattr(main_mod, "_broker_minds_safe", registry)
+    saved = sloan.put("/api/minds/reader/roles", json={"role_ids": []})
+    assert saved.status_code == 200, saved.text
+    assert calls == ["reader"], (
+        "the spy is not wired to the attach the roles save calls, so the "
+        "empty record above proves nothing: " + repr(calls))
