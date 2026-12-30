@@ -99,6 +99,16 @@ from hive_data.errors import StopOutcomeNarrow
     # whole check to allowing 'stopped' — which is why the database's
     # answer is the answer in both directions.
     ("CHECK ((outcome IS NOT NULL) AND ('ended' = 'ended'))", False),
+    # A clause on a column beside the outcome restricts that column, not
+    # the outcome (PR 501 Nit 9 of the re-review): read as an outcome
+    # restriction it refused a check whose outcome list allows 'stopped'.
+    ("CHECK ((stop_key <> 'stopped'::text) AND "
+     "(outcome = ANY (ARRAY['ended'::text, 'died'::text, "
+     "'stopped'::text])))", True),
+    # The mirror: the outcome list is the narrow one, and the check is
+    # refused for the outcome clause, not excused by the other column's.
+    ("CHECK ((stop_key <> 'ended'::text) AND "
+     "(outcome = ANY (ARRAY['ended'::text, 'died'::text])))", False),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):

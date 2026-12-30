@@ -511,6 +511,22 @@ def _split_top_level(expr: str, keyword: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+#: The columns a check on the stop and wake tables can name beside
+#: `outcome`. A clause of one of those checks that names a column from
+#: this set, and not `outcome`, restricts that column and not the
+#: outcome: the insert supplies the other column's value, and the scan
+#: must not read the clause as an outcome restriction (PR 501 Nit 9).
+#: Derived from the declarations above, so a column added to either
+#: table is named here with them.
+_BESIDE_OUTCOME_COLUMNS = frozenset(
+    column for table in ("session_stops", "session_wakes")
+    for column in COLUMNS[table]) - {"outcome"}
+_BESIDE_OUTCOME = re.compile(
+    "|".join(r"\b" + re.escape(column) + r"\b"
+             for column in sorted(_BESIDE_OUTCOME_COLUMNS)),
+    re.IGNORECASE)
+
+
 def _outcome_clause_allows_stopped(clause: str) -> bool:
     """Whether one clause of a check allows the 'stopped' value."""
     clause = _strip_outer_parens(clause.strip())
@@ -549,6 +565,15 @@ def _outcome_clause_allows_stopped(clause: str) -> bool:
                     flags=re.IGNORECASE)
     masked = re.sub(r"\bIS\s+DISTINCT\s+FROM\b", "<>", masked,
                     flags=re.IGNORECASE)
+    # A clause naming a column beside the outcome — `stop_key <> 'stopped'`
+    # beside an outcome list — restricts that column and not the outcome:
+    # the insert supplies the other column's value, and read as an outcome
+    # restriction it refused a check whose outcome list allows 'stopped'
+    # (PR 501 Nit 9). A clause naming the outcome column keeps the reading
+    # below, and so does one naming no column at all.
+    if (not re.search(r"\boutcome\b", masked, re.IGNORECASE)
+            and _BESIDE_OUTCOME.search(masked)):
+        return True
     negated = bool(re.search(r"\bNOT\b|<>|!=", masked, re.IGNORECASE))
     return ("stopped" not in literals) if negated else ("stopped" in literals)
 
@@ -565,7 +590,10 @@ def _outcome_check_allows_stopped(definition: str) -> bool:
     like — and allows it. A compound check is judged clause by clause,
     each clause by its own operator: a NOT or <> anywhere in the
     definition does not turn every literal in every clause into an
-    exclusion (PR 501 Nit 1 of the re-review).
+    exclusion (PR 501 Nit 1 of the re-review). A clause naming a column
+    beside the outcome restricts that column and not the outcome, and
+    allows it: the insert supplies that column's value (PR 501 Nit 9 of
+    the re-review).
 
     It is the pattern judgement `verify` falls back to when the database
     cannot weigh a check against the outcome value alone; the database is
