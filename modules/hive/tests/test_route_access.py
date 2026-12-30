@@ -1215,6 +1215,42 @@ def test_a_failed_lookup_refuses_every_mind_role_or_not_and_is_recorded(
                for item in errors)
 
 
+def test_a_failed_credential_lookup_is_refused_loudly_and_recorded(
+        builtin_console, monkeypatch):
+    """Daniel's standing rule: errors are never silent. A failure of the
+    one record of keys at the board's door refuses every key with the
+    saying that the lookup failed — it does not answer the fixed 401 that
+    reads as "your key is wrong" while nothing is wrong with it — and the
+    failure is written to the console's log and shown on the hive errors
+    page, on reads and writes alike."""
+    import hive_logging
+
+    from hive_data import core
+
+    _a_mind_holding("board-planner", "a-board-key", name="board-mind")
+
+    async def _credential_lookup_fails(token):
+        raise RuntimeError("the database is not answering")
+
+    monkeypatch.setattr(core, "credential_for_token",
+                        _credential_lookup_fails)
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-board-key"}
+
+    read = client.get("/api/kanban/data", headers=mind)
+    assert read.status_code == 503, read.text
+    assert "could not read the one record of keys" in read.json()["detail"]
+
+    write = client.post("/api/kanban/epics", json={"title": "No"},
+                        headers=mind)
+    assert write.status_code == 503, write.text
+    assert "could not read the one record of keys" in write.json()["detail"]
+
+    errors = hive_logging.recent_errors()["errors"]
+    assert any("board credential lookup failed" in item["message"]
+               for item in errors)
+
+
 def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
     """The board's reads carry the third bearer; no write does. A mind given
     read the board reaches the reads and nothing else on the board, read off

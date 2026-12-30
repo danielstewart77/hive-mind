@@ -153,6 +153,10 @@ BOARD_LOOKUP_FAILED = (
     "the hive could not look up this mind's board roles and its access, so "
     "the board is refused; the failure is logged and shown on the hive "
     "errors page")
+BOARD_CREDENTIAL_LOOKUP_FAILED = (
+    "the hive could not read the one record of keys, so no key could be "
+    "recognised and the board is refused; the failure is logged and shown "
+    "on the hive errors page")
 BOARD_TAKEN_AWAY = (
     "read the board was taken away from this mind, so the whole board is "
     "refused to it, reading and writing alike")
@@ -176,8 +180,12 @@ async def _board_door(presented: str, slugs: tuple[str, ...], *,
     A failure to read either is refused loudly: the mind is told the lookup
     failed and never let in by default, the failure is written to the
     console's log and to the hive errors page, and it is never turned into
-    "no access". A key that is not a live mind's keeps the table's one
-    fixed answer, which every surface gives word for word.
+    "no access". That holds at the first read too — a key that cannot be
+    read because the hive cannot answer refuses every key with the same
+    saying, never the fixed 401 that reads as "your key is wrong" while
+    nothing is wrong with it. A key that is not a live mind's — answered
+    from a record the hive did read — keeps the table's one fixed answer,
+    which every surface gives word for word.
     """
     import hashlib
     import logging
@@ -196,8 +204,11 @@ async def _board_door(presented: str, slugs: tuple[str, ...], *,
         mind = await core.get_mind_by_id_or_name(str(row["holder"]))
         if not mind:
             return None
-    except Exception:  # noqa: BLE001 - a key that cannot be read admits nobody
-        return None
+    except Exception as exc:  # noqa: BLE001 - said, never silent
+        logging.getLogger("hive-control-plane").error(
+            "board credential lookup failed: %s", exc, exc_info=True)
+        raise BearerRefused(BOARD_CREDENTIAL_LOOKUP_FAILED,
+                            status=503) from exc
     try:
         held = {r["slug"] for r in await roles.roles_of(mind["mind_id"])}
         answer = await access_grants.access_of(
