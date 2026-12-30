@@ -230,8 +230,45 @@ const GROUPS_STUBS = [
   assert.deepEqual(failedRead.errors, []);
   failedRead.dom.window.close();
 
+  // ── the groups page: a read the hive answers with a plain no — it does
+  //    not know the mind — is not called a failed read (nit, Nagatha). The
+  //    warning names what the hive did say, and the add still waits for a
+  //    yes; a "no" adds nothing.
+  const unknownMind = makeDom(accessPage, 'https://testserver/access', helper, [
+    [/^\/api\/access\/groups$/, reply({
+      groups: [{id: 5, name: 'Code minds', created_at: 1.0,
+                members: [], accesses: [],
+                roles: [{id: 7, slug: 'board-planner', name: 'Board Planner'}]}],
+      accesses: ['read-the-board'],
+    })],
+    [/^\/api\/roles$/, reply({roles: [
+      {id: 7, slug: 'board-planner', name: 'Board Planner'},
+    ]})],
+    [/\/api\/minds\/nobody\/access$/,
+      reply({detail: 'No such mind.'}, 404)],
+  ], {confirmResult: false});
+  await delay(150);
+  const udoc = unknownMind.dom.window.document;
+  const uForm = udoc.querySelector(
+    '#groups-table form[data-form="add-member"][data-group="5"]');
+  assert.ok(uForm, 'the group has no add-member form');
+  uForm.elements.mind.value = 'nobody';
+  uForm.dispatchEvent(new unknownMind.dom.window.Event('submit',
+                                                       {bubbles: true, cancelable: true}));
+  await delay(50);
+  assert.ok(!unknownMind.calls.some(call =>
+    call.method === 'POST' && call.url === '/api/access/groups/5/members'),
+    'the add went through on a mind the hive does not know');
+  assert.ok(unknownMind.confirms.some(message =>
+    message.includes('does not know nobody') && !message.includes('could not read')),
+    'the plain 404 was called a failed read: '
+    + JSON.stringify(unknownMind.confirms));
+  assert.deepEqual(unknownMind.errors, []);
+  unknownMind.dom.window.close();
+
   console.log('Access section, group roles beside the direct ones, the first-role '
-    + 'warning, the groups page controls, and the failed-read warning passed.');
+    + 'warning, the groups page controls, the failed-read warning, and the '
+    + 'plain-no warning passed.');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

@@ -147,19 +147,27 @@ window.addEventListener("DOMContentLoaded", async function () {
                     let managed = null;
                     let named = mind;
                     let readFailed = false;
+                    let failure = null;
                     try {
                         const read = await h.requestJson("/api/minds/" + encodeURIComponent(mind) + "/access");
                         managed = read.managed;
                         named = read.mind || mind;
-                    } catch (error) { managed = null; readFailed = true; }
+                    } catch (error) { managed = null; readFailed = true; failure = error; }
                     if (readFailed) {
-                        // The hive could not answer whether this mind is
-                        // under role management. Adding it to a group that
-                        // holds a role would put it under management if it
-                        // is not, and it stays under it — so the add waits
-                        // for a yes that says so, rather than slipping past
-                        // the warning on a read that failed.
-                        if (!window.confirm("The hive could not read whether " + named + " is under role management. Adding it to a group that holds a role will put it under role management if it is not, and it stays under it, narrowed to the skills its roles name. Continue?")) return;
+                        // The hive did not answer whether this mind is
+                        // under role management — the read failed, or it
+                        // answered plainly that it does not know the mind.
+                        // The warning says what the hive did say: a plain
+                        // no is not called a failed read. Adding it to a
+                        // group that holds a role would put it under
+                        // management if it is not, and it stays under it —
+                        // so the add waits for a yes that says so, rather
+                        // than slipping past the warning on a read that
+                        // failed.
+                        const why = (failure && failure.status === 404)
+                            ? "The hive does not know " + named + ", so it cannot say whether " + named + " is under role management."
+                            : "The hive could not read whether " + named + " is under role management.";
+                        if (!window.confirm(why + " Adding it to a group that holds a role will put it under role management if it is not, and it stays under it, narrowed to the skills its roles name. Continue?")) return;
                     } else if (managed === false && !firstRoleWarning([named])) {
                         return;
                     }
