@@ -5744,12 +5744,17 @@ def _access_user(actor: dict) -> dict:
 
 
 async def _access_mind(mind_ref: str) -> dict:
-    """The mind a route's path names, found in the hive database."""
+    """The mind a route's path names, found in the hive database.
+
+    A mind that is not there and a mind that is another person's are
+    answered the same way — 404 "No such mind." — the console's standing
+    answer for a mind the asker may not see (Daniel, 2026-11-17), so the
+    answer tells a signed-in person nothing about which it was and whether
+    the id exists.
+    """
     mind = await core.get_mind_by_id_or_name(str(mind_ref or "").strip())
     if mind is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"That mind does not exist: {mind_ref}")
+        raise HTTPException(status_code=404, detail="No such mind.")
     return mind
 
 
@@ -5757,7 +5762,8 @@ def _access_may_act(actor: dict, mind: dict) -> None:
     """The owner decides their own mind's access, an administrator decides
     any, and the operator decides every mind on the hive (requirement 10).
     A person who does not own the mind and is not an administrator is
-    refused."""
+    refused — with the same answer a mind that is not there gets, so the
+    refusal neither confirms nor denies the mind's existence."""
     if "operator" in actor:
         return
     user = actor["user"]
@@ -5767,9 +5773,7 @@ def _access_may_act(actor: dict, mind: dict) -> None:
     asker = auth.normalize_username(str(user.get("username") or ""))
     if owner and owner == asker:
         return
-    raise HTTPException(
-        status_code=403,
-        detail="That mind is not yours, and you are not an administrator.")
+    raise HTTPException(status_code=404, detail="No such mind.")
 
 
 def _group_id(value: str) -> int:
@@ -6051,10 +6055,10 @@ async def api_remove_group_member(group_id: str, mind_id: str,
             owner = auth.normalize_username(str(mind.get("owner") or ""))
             asker = auth.normalize_username(str(user.get("username") or ""))
             if not owner or owner != asker:
-                raise HTTPException(
-                    status_code=403,
-                    detail=("Only the mind's owner, an administrator or the "
-                            "operator may take it out of a group."))
+                # A mind that is not the asker's is answered as a mind that
+                # is not there, so the refusal confirms nothing about which
+                # it was (the console's standing answer, Daniel 2026-11-17).
+                raise HTTPException(status_code=404, detail="No such mind.")
     try:
         await store.access_remove_member(gid, str(mind["mind_id"]))
     except MissingReference as exc:

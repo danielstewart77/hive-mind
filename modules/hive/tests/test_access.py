@@ -99,17 +99,25 @@ def test_an_administrator_decides_any_minds_access_and_the_owner_undoes_it(monke
 
 def test_a_person_who_owns_neither_is_refused(monkeypatch):
     """A person who does not own the mind and is not an administrator is
-    refused."""
+    refused — with the same answer a mind that is not there gets, so the
+    refusal is no oracle for whether the id exists."""
     a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
     aiden = _client(monkeypatch, admin=False, username="aiden")
 
     refused = aiden.put("/api/minds/id-reader/access/read-the-board",
                         json={"decision": "given"})
-    assert refused.status_code == 403
-    assert "not yours" in refused.json()["detail"]
+    assert refused.status_code == 404
+    assert refused.json()["detail"] == "No such mind."
 
     read = aiden.get("/api/minds/id-reader/access")
-    assert read.status_code == 403
+    assert read.status_code == 404
+    assert read.json()["detail"] == "No such mind."
+
+    # A mind that is not there is answered the same way: the two answers
+    # are indistinguishable, so neither confirms the mind's existence.
+    missing = aiden.get("/api/minds/id-no-such-mind/access")
+    assert missing.status_code == 404
+    assert missing.json() == read.json()
 
 
 def test_a_minds_own_key_decides_no_access_unless_it_holds_the_operator_role(monkeypatch):
@@ -209,7 +217,9 @@ def test_a_group_given_an_access_reaches_its_members_and_leaves_with_them(monkey
 
 def test_a_person_who_does_not_own_the_mind_cannot_take_it_out_of_a_group(monkeypatch):
     """A mind's owner can always take their own mind out of a group; a
-    person who does not own it is refused."""
+    person who does not own it is refused with the same answer a mind that
+    is not there gets, so the refusal is no oracle for the mind's
+    existence."""
     a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
     daniel = _client(monkeypatch, admin=True)
     aiden = _client(monkeypatch, admin=False, username="aiden")
@@ -218,7 +228,8 @@ def test_a_person_who_does_not_own_the_mind_cannot_take_it_out_of_a_group(monkey
                 json={"mind_id": "id-reader"})
 
     refused = aiden.delete(f"/api/access/groups/{gid}/members/id-reader")
-    assert refused.status_code == 403
+    assert refused.status_code == 404
+    assert refused.json()["detail"] == "No such mind."
 
 
 def test_giving_an_access_leaves_the_mind_not_under_role_management(monkeypatch):
