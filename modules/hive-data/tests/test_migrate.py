@@ -714,8 +714,13 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
                 "CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text))",
                 "CHECK ((length(outcome) < 5))",
             ):
+                # IF EXISTS: only the first pass finds the schema's own
+                # outcome check — the second pass drops the constraint the
+                # previous iteration already removed, and an unconditional
+                # drop raised UndefinedObjectError there, so the second
+                # shape and everything after it never ran (PR 501 Major 1).
                 await connection.execute(
-                    "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                    "ALTER TABLE core.session_stops DROP CONSTRAINT IF EXISTS "
                     "session_stops_outcome_check")
                 await connection.execute(
                     f"ALTER TABLE core.session_stops "
