@@ -342,16 +342,20 @@ async def test_a_stale_clear_does_not_wipe_a_row_that_moved_to_a_newer_thread(
     assert row["harness_sid"] == "thread-newer"
 
 
-async def test_a_turn_whose_stop_record_fails_still_clears_the_thread_it_left_unfinished(
+async def test_a_turn_whose_wake_check_fails_still_clears_the_thread_it_left_unfinished(
         gateway, mind, monkeypatch):
     session = await _session(gateway)
-    # PR 501 Minor 4, the re-review: the ending's clear and the stop record
-    # shared one try — a database error on the stop record skipped the
-    # clear, and in the shape where the consumer walked away the clear is
-    # the only clear: the row keeps the dropped thread, the adapter's report
-    # is the only thing left to clear it, and a respawn then resumes the
-    # dropped thread. The clear runs whatever the stop record did; the
-    # failure is reported, not silent.
+    # PR 501 Minor 4, the re-review, retargeted by the edges pass: the
+    # ending's clear and the stop-record cluster shared one try — a failure
+    # anywhere in the cluster skipped the clear whole, and in the shape
+    # where the consumer walked away the clear is the only clear: the row
+    # keeps the dropped thread, the adapter's report is the only thing left
+    # to clear it, and a respawn then resumes the dropped thread. The stop
+    # record itself never raises — it swallows and reports by design, a stop
+    # it cannot record the slow check finds again — so the reachable
+    # failures in the cluster are the watches calls around it; this drives
+    # the wake check's. The clear runs whatever the cluster did; the failure
+    # is reported, not silent.
     mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
                          "event": {"type": "thread.started",
                                    "thread_id": "thread-dropped"},
@@ -359,10 +363,11 @@ async def test_a_turn_whose_stop_record_fails_still_clears_the_thread_it_left_un
     mind.post_mint_events = [{"type": "assistant", "message": {
         "content": [{"type": "text", "text": "More work"}]}}]
 
-    async def failing_record_stop(*args, **kwargs):
-        raise RuntimeError("the database refused the write")
+    async def failing_turn_is_wake(session_arg):
+        raise RuntimeError("the database refused the read")
 
-    monkeypatch.setattr(gateway, "_record_stop", failing_record_stop)
+    monkeypatch.setattr(sessions_module.watches, "turn_is_wake",
+                        failing_turn_is_wake)
 
     agen = gateway.send_message(session["id"], "go")
     first = await asyncio.wait_for(agen.__anext__(), 5)
@@ -371,8 +376,9 @@ async def test_a_turn_whose_stop_record_fails_still_clears_the_thread_it_left_un
     assert second == mind.post_mint_events[0]
     row = await gateway._get_row(session["id"])
     assert row["harness_sid"] == "thread-dropped"
-    # The consumer goes away: the ending runs, the stop record fails, and
-    # the clear still runs — it is the only clear of the dropped thread.
+    # The consumer goes away: the ending runs, the cluster fails at its
+    # first watches call, and the clear still runs — it is the only clear
+    # of the dropped thread.
     await agen.aclose()
     mind.released.setdefault(session["id"], asyncio.Event()).set()
     row = await gateway._get_row(session["id"])
