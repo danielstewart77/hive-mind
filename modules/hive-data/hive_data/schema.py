@@ -449,24 +449,114 @@ async def _sequences_behind(connection: Any,
     return out
 
 
+def _strip_outer_parens(expr: str) -> str:
+    """Strip the parentheses that wrap the whole expression, and no others."""
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        wraps_whole = True
+        for i, ch in enumerate(expr):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(expr) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole:
+            break
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def _split_top_level(expr: str, keyword: str) -> list[str]:
+    """Split on a SQL keyword at parenthesis depth zero, outside literals."""
+    parts: list[str] = []
+    depth = 0
+    in_string = False
+    current: list[str] = []
+    upper = expr.upper()
+    kw_len = len(keyword)
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if in_string:
+            current.append(ch)
+            if ch == "'":
+                if i + 1 < len(expr) and expr[i + 1] == "'":
+                    current.append("'")
+                    i += 1
+                else:
+                    in_string = False
+            i += 1
+            continue
+        if ch == "'":
+            in_string = True
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif (depth == 0 and upper.startswith(keyword, i)
+              and (i == 0 or not upper[i - 1].isalnum())
+              and (i + kw_len >= len(expr) or not upper[i + kw_len].isalnum())):
+            parts.append("".join(current))
+            current = []
+            i += kw_len
+            continue
+        current.append(ch)
+        i += 1
+    parts.append("".join(current))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _outcome_clause_allows_stopped(clause: str) -> bool:
+    """Whether one clause of a check allows the 'stopped' value."""
+    clause = _strip_outer_parens(clause.strip())
+    negates = re.match(r"NOT\s+", clause, re.IGNORECASE)
+    if negates:
+        # NOT inverts its operand, whatever the operand joins: the check
+        # allows 'stopped' when the negated expression does not.
+        return not _outcome_check_allows_stopped(clause[negates.end():])
+    literals = re.findall(r"'([^']*)'", clause)
+    if not literals:
+        # A clause with no values restricts no outcome.
+        return True
+    # A clause that negates its values — PostgreSQL renders NOT IN as
+    # `NOT (outcome = ANY (...))`, and `<>` and `!=` exclude a value —
+    # allows 'stopped' when it is not among them.
+    negated = bool(re.search(r"\bNOT\b|<>|!=", clause, re.IGNORECASE))
+    return ("stopped" not in literals) if negated else ("stopped" in literals)
+
+
 def _outcome_check_allows_stopped(definition: str) -> bool:
     """Whether a CHECK on the outcome column allows the 'stopped' value.
 
     What a check allows is the question, not what it is named. A value
     list — an IN list, which PostgreSQL renders as
     `= ANY (ARRAY['ended'::text, ...])` — allows 'stopped' only when
-    'stopped' is among its values; a negated list allows it when
-    'stopped' is not among the excluded values. A check with no values in
-    it restricts no outcome — `IS NOT NULL` and the like — and allows it.
+    'stopped' is among its values; a clause that negates its values
+    allows it when 'stopped' is not among the excluded values. A clause
+    with no values in it restricts no outcome — `IS NOT NULL` and the
+    like — and allows it. A compound check is judged clause by clause,
+    each clause by its own operator: a NOT or <> anywhere in the
+    definition does not turn every literal in every clause into an
+    exclusion (PR 501 Nit 1 of the re-review).
     """
-    literals = re.findall(r"'([^']*)'", definition)
-    if not literals:
-        return True
-    # A check with values in it and a NOT in it excludes those values —
-    # PostgreSQL renders NOT IN as `NOT (outcome = ANY (...))` — so
-    # 'stopped' is allowed when it is not among them.
-    negated = bool(re.search(r"\bNOT\b|<>|!=", definition, re.IGNORECASE))
-    return ("stopped" not in literals) if negated else ("stopped" in literals)
+    body = definition.strip()
+    if body.upper().startswith("CHECK"):
+        body = body[len("CHECK"):].strip()
+    body = _strip_outer_parens(body)
+    # An OR of AND-clauses: the check allows 'stopped' when any branch
+    # allows it, and a branch allows it when every clause in it does.
+    branches = _split_top_level(body, "OR")
+    if len(branches) > 1:
+        return any(all(_outcome_clause_allows_stopped(c)
+                       for c in _split_top_level(b, "AND"))
+                   for b in branches)
+    return all(_outcome_clause_allows_stopped(c)
+               for c in _split_top_level(body, "AND"))
 
 
 async def verify(connection: Any) -> None:

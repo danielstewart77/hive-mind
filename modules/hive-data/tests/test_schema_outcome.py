@@ -31,6 +31,16 @@ from hive_data import schema
     ("CHECK (outcome IS NOT NULL)", True),
     # A single excluded value.
     ("CHECK ((outcome <> 'ended'::text))", True),
+    # A compound check judged clause by clause (PR 501 Nit 1 of the
+    # re-review): a NOT inside one clause does not turn every literal in
+    # every clause into an exclusion — the IS NOT NULL clause restricts
+    # no value, and the value list is still the narrow one.
+    ("CHECK (((outcome IS NOT NULL) AND "
+     "(outcome = ANY (ARRAY['ended'::text, 'died'::text]))))", False),
+    # A wide check joined with an exclusion of another value: the value
+    # clause holds 'stopped', and the <> excludes a value that is not it.
+    ("CHECK (((outcome = ANY (ARRAY['ended'::text, 'died'::text, "
+     "'stopped'::text])) AND (outcome <> 'exploded'::text)))", True),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):
