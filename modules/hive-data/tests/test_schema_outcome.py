@@ -1,10 +1,14 @@
-"""The outcome-check judgement `verify` makes: what a CHECK allows.
+"""The pattern judgement `verify` falls back to: what a CHECK allows.
 
 A pure judgement over the definition text PostgreSQL hands back — no
 database needed — because the question it answers is whether a 'stopped'
-insert would land, and the answer is in the definition string itself. The
-database half — weighing only the checks on the outcome column — lives in
-test_migrate.py beside the step 28 refusal it serves.
+insert would land, and the answer is in the definition string itself. It
+is the judgement `verify` falls back to when the database cannot weigh a
+check against the outcome value alone: the database is asked first, by
+evaluating each check's own expression with outcome set to 'stopped'
+(PR 501 Nit 2 of the re-review). The database half — weighing only the
+checks on the outcome column — lives in test_migrate.py beside the step
+28 refusal it serves.
 """
 
 from __future__ import annotations

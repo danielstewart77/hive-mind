@@ -672,3 +672,60 @@ async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
             await schema.verify(connection)
         finally:
             await connection.close()
+
+
+async def test_the_outcome_check_is_weighed_by_the_database_itself():
+    """PR 501 Nit 2 of the re-review: the pattern judgement passed checks
+    that refuse 'stopped' — the NOT of IS NOT DISTINCT FROM read as a
+    negation of the clause, and a clause with no values taken as allowing
+    everything. The database is asked instead: each check's own
+    expression, evaluated with outcome set to 'stopped'. The shapes the
+    pattern judgement passed are refused here, and a check weighing
+    columns beside the outcome — which a probe holding the outcome column
+    alone cannot weigh — falls back to the pattern judgement, which still
+    refuses the narrow one and lets the permissive one stand."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # The shapes the pattern judgement passed: the database weighs
+            # each against outcome = 'stopped', refuses it, and verify
+            # refuses the table.
+            for shape in (
+                "CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text))",
+                "CHECK ((length(outcome) < 5))",
+            ):
+                await connection.execute(
+                    "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                    "session_stops_outcome_check")
+                await connection.execute(
+                    f"ALTER TABLE core.session_stops "
+                    f"ADD CONSTRAINT hand_written {shape}")
+                with pytest.raises(StopOutcomeNarrow) as caught:
+                    await schema.verify(connection)
+                assert "core.session_stops" in str(caught.value)
+                await connection.execute(
+                    "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                    "hand_written")
+            # The table now carries no outcome check of its own. A check
+            # weighing a column beside the outcome: the probe cannot weigh
+            # it, the pattern judgement does, and it refuses the narrow
+            # one — as it always did.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died') "
+                "AND length(stop_key) > 0)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            # The permissive shape beside the same unweighable column: the
+            # pattern judgement allows it, and verify passes the table.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome <> 'ended' "
+                "AND length(stop_key) > 0)")
+            await schema.verify(connection)
+        finally:
+            await connection.close()

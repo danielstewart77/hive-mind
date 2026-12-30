@@ -551,6 +551,10 @@ def _outcome_check_allows_stopped(definition: str) -> bool:
     each clause by its own operator: a NOT or <> anywhere in the
     definition does not turn every literal in every clause into an
     exclusion (PR 501 Nit 1 of the re-review).
+
+    It is the pattern judgement `verify` falls back to when the database
+    cannot weigh a check against the outcome value alone; the database is
+    asked first (PR 501 Nit 2 of the re-review).
     """
     body = definition.strip()
     if body.upper().startswith("CHECK"):
@@ -565,6 +569,44 @@ def _outcome_check_allows_stopped(definition: str) -> bool:
                    for b in branches)
     return all(_outcome_clause_allows_stopped(c)
                for c in _split_top_level(body, "AND"))
+
+
+def _check_expression(definition: str) -> str:
+    """A check's expression as the database rendered it: the CHECK wrapper
+    and any trailing constraint attributes — NO INHERIT, DEFERRABLE,
+    INITIALLY DEFERRED or IMMEDIATE — stripped, the expression whole."""
+    expression = definition.strip()
+    if expression.upper().startswith("CHECK"):
+        expression = expression[len("CHECK"):].strip()
+    return re.sub(
+        r"(?:\s+(?:NO\s+INHERIT|DEFERRABLE|NOT\s+DEFERRABLE"
+        r"|INITIALLY\s+(?:DEFERRED|IMMEDIATE)))+\s*$",
+        "", expression, flags=re.IGNORECASE)
+
+
+async def _database_says_allows_stopped(
+        connection: Any, definition: str) -> bool | None:
+    """Whether the database itself says the check allows 'stopped'.
+
+    The definition is the check's own expression as the database rendered
+    it; it is evaluated here with ``outcome`` set to ``'stopped'`` — the
+    question the refusal answers, answered by the database that owns the
+    answer rather than read off the definition's text. A pattern scan over
+    the text passed checks that refuse 'stopped': the NOT of
+    IS NOT DISTINCT FROM read as a negation of the clause, and a clause
+    with no values taken as allowing everything (PR 501 Nit 2 of the
+    re-review). None when the database cannot answer it this way — an
+    expression weighing columns beside the outcome one has no place in a
+    probe holding the outcome column alone — and the pattern judgement
+    weighs it then, as it always has.
+    """
+    import asyncpg
+    try:
+        return bool(await connection.fetchval(
+            f"SELECT ({_check_expression(definition)}) "
+            "FROM (SELECT 'stopped'::text AS outcome) AS probe"))
+    except asyncpg.exceptions.PostgresError:
+        return None
 
 
 async def verify(connection: Any) -> None:
@@ -682,10 +724,23 @@ async def verify(connection: Any) -> None:
     for con, definition in definitions.items():
         if con in touches_outcome:
             outcome_by_table.setdefault(con[0], []).append(definition)
+
+    async def _allows_stopped(definition: str) -> bool:
+        # The database is asked first: the check's own expression,
+        # evaluated with outcome set to 'stopped' (PR 501 Nit 2 of the
+        # re-review). A check the database cannot weigh this way — one
+        # weighing columns beside the outcome — falls back to the pattern
+        # judgement, exactly as it was always weighed before.
+        database_says = await _database_says_allows_stopped(
+            connection, definition)
+        if database_says is not None:
+            return database_says
+        return _outcome_check_allows_stopped(definition)
+
     narrow_outcome = sorted(
         f"core.{table}" for table in ("session_stops", "session_wakes")
-        if not all(_outcome_check_allows_stopped(definition)
-                   for definition in outcome_by_table.get(table, ())))
+        if not all([await _allows_stopped(definition)
+                    for definition in outcome_by_table.get(table, ())]))
     if narrow_outcome:
         raise StopOutcomeNarrow(
             "the outcome checks on " + ", ".join(narrow_outcome) +
