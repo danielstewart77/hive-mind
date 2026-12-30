@@ -115,16 +115,24 @@ def test_a_person_who_owns_neither_is_refused(monkeypatch):
 def test_a_minds_own_key_decides_no_access_unless_it_holds_the_operator_role(monkeypatch):
     """Requirement 10: a mind's own key cannot give itself or any mind an
     access unless it holds the operator role. The operator's reach is every
-    mind on the hive."""
+    mind on the hive — and the operator role alone: a mind holding a board
+    role, and not operator, is refused as a mind holding no role at all is."""
     a_mind_with_a_key("a-plain-minds-key", name="plain", owner="daniel")
     a_mind_with_a_key("an-operators-key", name="operator-mind", owner="daniel")
     give_role("operator-mind", "operator")
+    a_mind_with_a_key("a-board-role-key", name="board-role-mind", owner="daniel")
+    give_role("board-role-mind", "board-planner")
     client = TestClient(main_mod.app)
 
     plain = client.put("/api/minds/id-plain/access/read-the-board",
                        json={"decision": "given"},
                        headers={"Authorization": "Bearer a-plain-minds-key"})
     assert plain.status_code == 401, plain.text
+
+    board_role = client.put("/api/minds/id-plain/access/read-the-board",
+                            json={"decision": "given"},
+                            headers={"Authorization": "Bearer a-board-role-key"})
+    assert board_role.status_code == 401, board_role.text
 
     operator = client.put("/api/minds/id-plain/access/read-the-board",
                           json={"decision": "given"},
@@ -262,7 +270,11 @@ def test_a_role_given_to_a_group_is_listed_beside_the_minds_direct_ones(monkeypa
     planner_role = testing.run(roles.role_by_slug("board-planner"))
 
     shown = daniel.get("/api/minds/planner/roles").json()
-    assert "board-planner" in {r["slug"] for r in shown["roles"]}
+    direct = {r["slug"] for r in shown["roles"]}
+    assert "board-planner" in direct
+    assert "board-push" not in direct, (
+        "a role that comes through a group must not be listed as given "
+        "directly: the section's save would copy it onto the mind for good")
     through = {r["slug"]: r for r in shown["group_roles"]}
     assert "board-push" in through
     assert [g["id"] for g in through["board-push"]["groups"]] == [gid]
@@ -438,3 +450,29 @@ def test_a_mind_reading_through_a_role_is_told_it_has_the_access_and_through_whi
     assert entry["given"] is False
     assert entry["taken_away"] is False
     assert entry["groups"] == []
+
+
+def test_giving_and_taking_an_access_through_the_route_leaves_the_minds_container_alone(monkeypatch):
+    """Protected behaviour 2's other half: the access routes give and take
+    the single decision and nothing else. They do not call the role attach
+    that re-makes a mind's container — every answer is the decision and
+    nothing more, where a roles save answers with the attachments it
+    changed (feature 2.52, story 1128)."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    url = "/api/minds/id-reader/access/read-the-board"
+
+    given = sloan.put(url, json={"decision": "given"})
+    assert given.status_code == 200, given.text
+    assert given.json() == {"ok": True, "access": "read-the-board",
+                            "decision": "given"}
+
+    taken = sloan.put(url, json={"decision": "taken-away"})
+    assert taken.status_code == 200, taken.text
+    assert taken.json() == {"ok": True, "access": "read-the-board",
+                            "decision": "taken-away"}
+
+    cleared = sloan.delete(url)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == {"ok": True, "access": "read-the-board",
+                              "decision": None}

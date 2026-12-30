@@ -85,6 +85,29 @@ async def test_giving_an_access_leaves_a_mind_not_under_role_management_with_its
     assert after["skills"] == []
 
 
+async def test_giving_an_access_to_a_managed_mind_leaves_what_it_may_use_unchanged(connected):
+    """Protected behaviour 2's "same skills" half, made non-vacuous: the
+    mind above holds no roles, so its empty skills say nothing about what
+    an access might have changed. Here a mind already under role management
+    holds a role with skills and a built-in tool, and giving it read the
+    board leaves exactly the grants its roles give — the access adds no
+    skill, no tool, and puts the mind nowhere new."""
+    made = await roles.create_role("Access Coder", slug="access-coder",
+                                   skills=["code"], tools=["files"])
+    mind = f"mind-{_tag()}"
+    await roles.set_mind_roles(mind, [made["row"]["id"]])
+    before = await roles.grants_for(mind)
+    assert before["managed"] is True
+    assert before["skills"] == ["code"]
+    assert before["tools"] == ["files"]
+
+    await access_grants.give_access(mind, "read-the-board")
+
+    after = await roles.grants_for(mind)
+    assert after == before
+    assert await roles.is_managed(mind) is True
+
+
 async def test_a_single_decision_clears_back_to_what_the_group_gives(connected):
     group = await access_grants.create_group(f"Clearers {_tag()}")
     gid = group["row"]["id"]
