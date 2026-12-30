@@ -381,7 +381,7 @@ async def group_accesses(group_id: int, *, unit: Unit | None = None) -> list[str
 
 async def give_group_role(group_id: int, role_id: int, *,
                           at: float | None = None,
-                          unit: Unit | None = None) -> None:
+                          unit: Unit | None = None) -> list[str]:
     """Give a group of minds a role. Giving one it already has changes
     nothing.
 
