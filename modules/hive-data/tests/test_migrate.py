@@ -16,8 +16,10 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
-from hive_data import migrate, schema
-from hive_data.errors import MigrationFailed, MigrationRefused, StopOutcomeNarrow
+import hive_data
+from hive_data import core, migrate, schema, watches
+from hive_data.errors import (MigrationFailed, MigrationRefused,
+                              StopOutcomeNarrow, ValueRefused)
 from hive_data.schema import COLUMNS, bare, schema_of
 
 from tests._scratch import claimed_database
@@ -840,6 +842,121 @@ async def test_a_second_column_check_added_not_valid_is_weighed_for_what_it_allo
                 "CHECK (outcome IN ('ended', 'died', 'stopped') "
                 "AND stop_key IS NOT NULL) NOT VALID")
             await schema.verify(connection)
+        finally:
+            await connection.close()
+
+
+async def _armed_watched_pair(clock: float) -> tuple[str, str]:
+    """A mind, two sessions and a watch between them, armed.
+
+    The setup the hive's own stop path needs: a watched session with an
+    armed watch owed a wake by its sender. Sessions and the watch are the
+    package's own functions, not hand-written rows, because the test below
+    drives the hive's real insert.
+    """
+    mind_id = f"mind-{uuid.uuid4().hex[:8]}"
+    await core.upsert_mind(
+        mind_id=mind_id, name=f"name-{mind_id}",
+        gateway_url="http://127.0.0.1:8426", model="claude-opus-5",
+        harness="claude", registered_at=clock, last_seen=clock)
+    watched = f"sess-{uuid.uuid4().hex[:10]}"
+    sender = f"sess-{uuid.uuid4().hex[:10]}"
+    for session_id in (watched, sender):
+        await core.create_session(
+            id=session_id, surface="telegram", surface_id="1",
+            mind_id=mind_id, created_at=clock, last_active=clock,
+            conversation_id=f"conv-{uuid.uuid4().hex[:10]}")
+    await watches.ask(watched, sender, "task", b"\x00" * 32, now=clock)
+    await watches.arm(watched, sender, 0)
+    return watched, sender
+
+
+async def test_a_check_refusing_every_stopped_wake_the_hive_writes_is_refused_naming_step_28(
+        monkeypatch, clock):
+    """PR 501 Major 2: the pattern scan read a clause on another column as
+    allowing a stopped turn even standing alone as one side of an OR, so
+    `CHECK (outcome IN ('ended', 'died') OR state = 'claimed')` — which
+    the database refuses for every stopped wake the hive writes, the
+    insert at watches.py writing outcome 'stopped' and taking the default
+    'pending' for state — passed verify: the service started and silently
+    never recorded a stopped wake, the failure verify exists to prevent.
+    The check is tested against the hive's own insert, not arbitrary
+    values: the stopped-wake insert is driven for real, the database
+    refuses it with the driver's own sentence, and verify refuses the
+    check naming step 28. The test fails without the revert — verify
+    passes the check and the wake is lost in silence — and passes with
+    it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
+            await hive_data.connect()
+            try:
+                watched, sender = await _armed_watched_pair(clock)
+                await connection.execute(
+                    "ALTER TABLE core.session_wakes ADD CONSTRAINT "
+                    "hand_written "
+                    "CHECK (outcome IN ('ended', 'died') "
+                    "OR state = 'claimed')")
+                # The hive's own stopped-wake insert: outcome 'stopped',
+                # state taking its default. The database refuses it —
+                # every stopped wake the hive writes is refused — and the
+                # refusal carries the driver's own sentence naming the
+                # constraint.
+                with pytest.raises(ValueRefused) as caught:
+                    await watches.record_stop(watched, "t1", "stopped",
+                                              turn_id=1)
+                assert "hand_written" in str(caught.value)
+            finally:
+                await hive_data.close(drain_timeout=5.0)
+            # verify refuses the check the database refuses the hive with.
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_wakes" in str(caught.value)
+            assert "step 28" in str(caught.value)
+        finally:
+            await connection.close()
+
+
+async def test_a_not_around_a_clause_naming_both_columns_is_weighed_for_what_it_allows(
+        monkeypatch, clock):
+    """PR 501 Minor 8: a NOT around a clause naming both the outcome and
+    another column was read as allowing and then inverted, refusing
+    checks the database allows a stopped insert for. Both shapes the
+    re-review named are driven here against the database's own answer:
+    the hive's stopped-wake insert lands — the watch is owed its wake —
+    and verify passes the table. The test fails without the revert —
+    verify refused both shapes, naming step 28 — and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
+            await hive_data.connect()
+            try:
+                watched, sender = await _armed_watched_pair(clock)
+                shapes = (
+                    ("t1", "NOT (stop_key = 'x' AND outcome = 'stopped') "
+                     "AND outcome IN ('ended', 'died', 'stopped')"),
+                    ("t2", "NOT (stop_key = 'x' OR outcome <> 'stopped')"),
+                )
+                for stop_key, check in shapes:
+                    await connection.execute(
+                        "ALTER TABLE core.session_wakes ADD CONSTRAINT "
+                        f"hand_written CHECK ({check})")
+                    # The database allows the hive's stopped insert: the
+                    # watch is owed its wake.
+                    owed = await watches.record_stop(watched, stop_key,
+                                                     "stopped", turn_id=1)
+                    assert owed == [sender]
+                    # verify passes the table: the check allows 'stopped'.
+                    await schema.verify(connection)
+                    await connection.execute(
+                        "ALTER TABLE core.session_wakes DROP CONSTRAINT "
+                        "hand_written")
+            finally:
+                await hive_data.close(drain_timeout=5.0)
         finally:
             await connection.close()
 
