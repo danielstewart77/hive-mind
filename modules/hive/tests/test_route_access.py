@@ -1284,6 +1284,74 @@ def test_the_board_door_reads_fresh_on_every_request_not_once_per_key(builtin_co
     assert "taken away from this mind" in third.json()["detail"]
 
 
+async def test_the_access_middleware_clears_the_per_request_state_it_is_given():
+    """Nit: the access middleware resets its own per-request variables at
+    the start and the end of every request; the console hands it the board
+    door's memo reset beside them, so a server that serves several
+    requests in the caller's own task — an in-process ASGI client — cannot
+    carry one request's state into the next. The contract is proved here
+    on a bare app, where the request runs in this task: the state the
+    request sets is cleared by the middleware's end, and the second
+    request starts with none of the first's."""
+    import contextvars
+
+    import httpx
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    state = contextvars.ContextVar("test_request_state", default=None)
+
+    async def endpoint(request):
+        state.set({"served": request.url.path})
+        return PlainTextResponse("ok")
+
+    table = route_access.RouteTable()
+    table.add(route_access.Rule(route_access.PUBLIC), "GET /x")
+    guarded = route_access.AccessMiddleware(
+        Starlette(routes=[Route("/x", endpoint)]), table=table,
+        resets=[lambda: state.set(None)])
+
+    transport = httpx.ASGITransport(app=guarded)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://testserver") as client:
+        first = await client.get("/x")
+        assert first.status_code == 200, first.text
+        # The request set the state in this task; the middleware's end
+        # cleared it, so nothing of the first request is left here.
+        assert state.get() is None, (
+            "the middleware left the request's state set in the caller's "
+            "task: " + repr(state.get()))
+        second = await client.get("/x")
+        assert second.status_code == 200, second.text
+        assert state.get() is None
+
+
+def test_the_console_hands_the_middleware_the_door_memo_reset():
+    """The console's wiring: the access middleware in front of every route
+    is given the board door's memo reset beside its own per-request
+    variables, and the reset it is given clears the memo. Without the
+    wiring the middleware's contract holds for state nothing ever hands
+    it, and a server serving several requests in one task would carry one
+    request's lookup into the next."""
+    resets = None
+    for entry in main.app.user_middleware:
+        if entry.cls is route_access.AccessMiddleware:
+            resets = tuple(entry.kwargs.get("resets", ()))
+    assert resets is not None, (
+        "the console's middleware is not the access middleware")
+    assert console_access.reset_door_memo in resets, (
+        f"the access middleware is not given the door memo reset: {resets}")
+
+    # The reset it is given clears the door's memo.
+    console_access._DOOR_MEMO.set({"stale": "a previous request's lookup"})
+    try:
+        console_access.reset_door_memo()
+        assert console_access._DOOR_MEMO.get() is None
+    finally:
+        console_access._DOOR_MEMO.set(None)
+
+
 def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
     """The board's reads carry the third bearer; no write does. A mind given
     read the board reaches the reads and nothing else on the board, read off
