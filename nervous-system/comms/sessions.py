@@ -821,12 +821,13 @@ class SessionManager:
         #: stream that broke. Cleared when the next turn takes the lock.
         self._interrupts_asked: dict[str, int] = {}
         #: Sessions whose last stop request was answered nothing_running with
-        #: the pass's ending not yet read: the request stands unconfirmed
+        #: the pass's ending not yet read: the requests stand unconfirmed
         #: until the stream says which ending it is — a result or a
-        #: replacement consumes it as the stop it was asked for, a stream
-        #: that ends with no result takes it back (story 1058, PR 501 Major
-        #: 1's codex window). Cleared when the next turn takes the lock.
-        self._interrupts_unconfirmed: dict[str, bool] = {}
+        #: replacement consumes them as the stop they were asked for, a
+        #: stream that ends with no result takes them back (story 1058, PR
+        #: 501 Major 1's codex window). Counted, so two deferrals are two
+        #: take-backs. Cleared when the next turn takes the lock.
+        self._interrupts_unconfirmed: dict[str, int] = {}
         #: Sessions whose turn has had a pass ending read off its stream. A
         #: stop asked from there is a stop of the turn between its passes —
         #: the replacement gap, where a per-turn mind runs no process and
@@ -3215,12 +3216,23 @@ class SessionManager:
             or event.get("subtype") in ("interrupted", "error_during_execution")
         )
 
-    async def _take_interrupt_request(self, session_id: str) -> bool:
+    async def _take_interrupt_request(self, session_id: str,
+                                      *, on_drop: bool = False) -> bool:
         """Whether somebody asked to stop this session's turn; asking is spent.
 
         A stop still waiting on the mind's answer is waited for first, bounded
         by that call's own five seconds: until the mind has said it stopped
         something, a stream that ended may equally be a mind that fell over.
+
+        `on_drop` — the drop paths' call, a stream that ended with no result
+        or a transport error: the requests a nothing_running answer deferred
+        are weighed after the wait, not before it. An answer landing during
+        the wait defers its request after a weigh-before-pop would have
+        passed, and the drop would read as the stop it was not (PR 501
+        edges): the deferred requests are taken back first — the mind carried
+        nothing out, and the drop that followed is the drop it is (story
+        1058) — and a confirmed request, if one stands beside them, still
+        reads the ending.
         """
         waiting = list(self._interrupts_settling.get(session_id, ()))
         if waiting:
@@ -3231,7 +3243,12 @@ class SessionManager:
                 log.error("stop request on session %s never settled; a drop is shown as a fault",
                           session_id)
                 self._interrupts_asked.pop(session_id, None)
+                if on_drop:
+                    self._interrupts_unconfirmed.pop(session_id, None)
                 return False
+        if on_drop:
+            for _ in range(self._interrupts_unconfirmed.pop(session_id, 0)):
+                self._withdraw_interrupt_request(session_id)
         return self._interrupts_asked.pop(session_id, 0) > 0
 
     def _withdraw_interrupt_request(self, key: str) -> None:
@@ -3529,6 +3546,11 @@ class SessionManager:
         if goal_rounds:
             body["goal_rounds"] = int(goal_rounds)
         while True:
+            # Each pass's stream opens with this pass's ending unread: a stop
+            # answered nothing_running mid-pass defers until this pass's
+            # result is read, and a flag a previous pass left must not keep
+            # it standing unconfirmed-free (PR 501 edges).
+            self._turn_result_seen.pop(session_id, None)
             try:
                 async with aiohttp.ClientSession(read_bufsize=10 * 1024 * 1024) as http:
                     async with http.post(
@@ -3857,16 +3879,13 @@ class SessionManager:
                             # for the stop is the one cause the gateway knows
                             # of, so it says so: without this the surface sees
                             # only a stream that ended, which is what a broken
-                            # connection looks like too.
-                            # A request left unconfirmed by a mind that
-                            # answered nothing_running is taken back first:
-                            # the mind did not carry the stop out, and the
-                            # drop that followed it is the drop it is (story
-                            # 1058) — a confirmed request, if one stands
-                            # beside it, still reads the ending.
-                            if self._interrupts_unconfirmed.pop(session_id, False):
-                                self._withdraw_interrupt_request(session_id)
-                            if await self._take_interrupt_request(session_id):
+                            # connection looks like too. A request deferred by
+                            # a mind that answered nothing_running is taken
+                            # back after the settling wait — the mind carried
+                            # nothing out, and the drop that followed is the
+                            # drop it is (story 1058).
+                            if await self._take_interrupt_request(session_id,
+                                                                  on_drop=True):
                                 stopped = self._stopped_on_request_event(session_id)
                                 if resend:
                                     await self._clear_resend(session_id)
@@ -3881,12 +3900,11 @@ class SessionManager:
                 # beside the first.
                 if not _turn_events and outcome.get("unaccepted") is not False:
                     outcome["unaccepted"] = True
-                if self._interrupts_unconfirmed.pop(session_id, False):
-                    # As above: the mind answered nothing_running to a stop,
-                    # and the transport that followed it is the drop it is,
-                    # not the stop (story 1058).
-                    self._withdraw_interrupt_request(session_id)
-                if not outcome.get("unaccepted") and await self._take_interrupt_request(session_id):
+                # A request deferred by a nothing_running answer is taken back
+                # after the settling wait, as above: the transport that
+                # followed it is the drop it is, not the stop (story 1058).
+                if not outcome.get("unaccepted") and await self._take_interrupt_request(
+                        session_id, on_drop=True):
                     # The interrupt closes the mind's end of this stream, and a
                     # closed stream can surface here as a transport error. It is
                     # the stop that was asked for, not a mind that fell over.
@@ -5216,9 +5234,12 @@ class SessionManager:
                     # stands unconfirmed until the stream says which ending
                     # it is: a result or a replacement pass consumes it as
                     # the stop it was asked for; a stream that ends with no
-                    # result withdraws it here, as story 1058 requires, and
-                    # the drop reads as the drop it is.
-                    self._interrupts_unconfirmed[session_id] = True
+                    # result withdraws it, as story 1058 requires, and the
+                    # drop reads as the drop it is. Counted: two stops both
+                    # deferred are two requests both taken back, and neither
+                    # is read as the other's confirmed stop.
+                    self._interrupts_unconfirmed[session_id] = (
+                        self._interrupts_unconfirmed.get(session_id, 0) + 1)
                 else:
                     self._withdraw_interrupt_request(session_id)
         finally:

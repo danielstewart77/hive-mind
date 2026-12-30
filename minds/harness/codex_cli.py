@@ -1031,13 +1031,16 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     detail = f"exit status {status}"
     if said:
         detail += f"; stderr: {said}"
-    error_msg = (last_error
-                 or "The Codex process ended before the turn finished.")
-    error_msg = f"{error_msg} ({detail})"
+    base = (last_error
+            or "The Codex process ended before the turn finished.")
+    error_msg = f"{base} ({detail})"
+    # The code is classified on what codex said, not on the display message:
+    # a stderr tail merely containing an overflow phrase would otherwise
+    # rotate and re-send a message that only died (PR 501 edges).
     result: dict[str, Any] = {
         "type": "result", "session_id": current_thread_id,
         "stop_reason": "error", "is_error": True,
-        "error_code": _error_code(error_msg),
+        "error_code": _error_code(base),
         "error": error_msg,
     }
     yield result
