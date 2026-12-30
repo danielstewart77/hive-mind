@@ -140,3 +140,28 @@ exit 3
     assert events[-1]["is_error"] is True
     assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
                      {"harness_sid": "", "expected_thread": "thread-under-test"})]
+
+
+async def test_a_codex_death_reason_carries_the_exit_status_and_what_stderr_said(
+    codex, tmp_path,
+):
+    """PR 501 Minor 4: the reason a dead Codex turn ends on carries the exit
+    status — known once the process is reaped — and what stderr said. A
+    SIGKILL from the out-of-memory killer reads nothing alike from exit 7,
+    and someone reading the fault has to be able to tell them apart; a
+    made-up reason cannot pass this."""
+    dies_with_a_word = """#!/bin/sh
+cat > /dev/null
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Half an answ"}}'
+echo "the rust child was killed" >&2
+exit 7
+"""
+    (tmp_path / "codex").write_text(dies_with_a_word)
+
+    events = [event async for event in codex._run_codex_turn("s1", "go", None)]
+
+    assert events[-1]["type"] == "result"
+    assert events[-1]["is_error"] is True
+    reason = events[-1]["error"]
+    assert "exit status 7" in reason
+    assert "the rust child was killed" in reason

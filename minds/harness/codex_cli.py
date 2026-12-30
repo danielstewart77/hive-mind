@@ -820,6 +820,27 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     await proc.stdin.drain()
     proc.stdin.close()
 
+    # codex's stderr is a pipe nobody read: a chatty tool could fill it and
+    # block the turn on a full buffer. It is drained here so the death reason
+    # can carry what it said, keeping only the tail — the reason is a
+    # sentence, not a log.
+    stderr_tail = bytearray()
+
+    async def _drain_stderr() -> None:
+        try:
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_tail.extend(chunk)
+                if len(stderr_tail) > 8192:
+                    del stderr_tail[:-2048]
+        except (OSError, ValueError):
+            # The pipe closed under us; the tail we hold is the tail.
+            pass
+
+    stderr_drain = asyncio.create_task(_drain_stderr())
+
     current_thread_id = thread_id
 
     # Track whether the model produced any assistant text this turn, plus the
@@ -990,7 +1011,21 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # fault, not a finished answer. Say so with the reason, so the chat shows
     # a fault and never presents the half answer as whole (story 1071). The
     # thread is dropped above, so the next message starts fresh.
-    error_msg = last_error or "The Codex process ended before the turn finished."
+    #
+    # The reason carries the exit status and what stderr said: the exit
+    # status is known now the process is reaped, and a SIGKILL from the
+    # out-of-memory killer reads nothing alike from exit 7 — someone reading
+    # the fault has to be able to tell them apart (PR 501 Minor 4). The
+    # reap leaves the stderr pipe at EOF; the drain holds what it read.
+    await asyncio.gather(stderr_drain, return_exceptions=True)
+    status = proc.returncode
+    said = bytes(stderr_tail).decode("utf-8", "replace").strip()
+    detail = f"exit status {status}"
+    if said:
+        detail += f"; stderr: {said}"
+    error_msg = (last_error
+                 or "The Codex process ended before the turn finished.")
+    error_msg = f"{error_msg} ({detail})"
     result: dict[str, Any] = {
         "type": "result", "session_id": current_thread_id,
         "stop_reason": "error", "is_error": True,
