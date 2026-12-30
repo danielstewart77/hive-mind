@@ -459,7 +459,7 @@ async def verify(connection: Any) -> None:
     something else is none of this package's business. A column declared
     here and missing there is, because every read names it.
     """
-    from .errors import SchemaMismatch, SequenceBehind
+    from .errors import SchemaMismatch, SequenceBehind, StopOutcomeNarrow
 
     present = await _present_schemas(connection)
     if REQUIRED_SCHEMA not in present:
@@ -521,6 +521,39 @@ async def verify(connection: Any) -> None:
     # the rest of the drift on the next boot.
     if missing_tables or missing_columns or wrong_types:
         _refuse(missing_tables, missing_columns, wrong_types)
+
+    # The outcome checks on the stop and wake records must allow the outcome
+    # these operations write for a turn cut short on request. What a check
+    # allows is the question, not what it is named: step 17's checks were
+    # inline and unnamed, and step 28 widened them whatever their name. A
+    # database without that widening refuses here at startup — every
+    # 'stopped' insert would be refused, the stop never recorded and the
+    # watcher never woken — rather than starting clean and failing at the
+    # first stopped turn (PR 501 Minor 3).
+    outcome_checks = await connection.fetch(
+        "SELECT t.relname AS table_name, c.conname, "
+        "pg_catalog.pg_get_constraintdef(c.oid) AS definition "
+        "FROM pg_catalog.pg_constraint c "
+        "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = 'core' "
+        "AND t.relname IN ('session_stops', 'session_wakes') "
+        "AND c.contype = 'c'")
+    allows_stopped = {
+        row["table_name"] for row in outcome_checks
+        if "stopped" in row["definition"]
+    }
+    narrow_outcome = sorted(
+        f"core.{table}" for table in ("session_stops", "session_wakes")
+        if table not in allows_stopped)
+    if narrow_outcome:
+        raise StopOutcomeNarrow(
+            "the outcome checks on " + ", ".join(narrow_outcome) +
+            " do not allow 'stopped': a turn stopped on request cannot be "
+            "recorded, its stop is never written and its watcher is never "
+            "woken. Migration step 28 widens these checks — apply it before "
+            "starting this release (python -m hive_data.migrate check, then "
+            "apply, from the hive-comms container).")
 
     behind = await _sequences_behind(connection, declared)
     if behind:

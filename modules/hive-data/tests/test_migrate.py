@@ -17,7 +17,7 @@ import asyncpg
 import pytest
 
 from hive_data import migrate, schema
-from hive_data.errors import MigrationFailed, MigrationRefused
+from hive_data.errors import MigrationFailed, MigrationRefused, StopOutcomeNarrow
 from hive_data.schema import COLUMNS, bare, schema_of
 
 from tests._scratch import claimed_database
@@ -563,3 +563,43 @@ async def test_a_mind_with_no_row_in_the_record_loses_its_old_keys_when_given_a_
             assert await access.key_for("tools-old-gone", service="tools") is None
         finally:
             await hive_data.close(drain_timeout=5.0)
+
+
+async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_clean():
+    """PR 501 Minor 3: the current operations record a turn stopped on
+    request as its own outcome, and the gateway records the stop and wakes
+    its watcher from that record. Against a database whose outcome checks
+    still allow only 'ended' and 'died' — step 28 not applied — every such
+    insert is refused, the stop is never recorded and the watcher is never
+    woken. `verify` checks what the checks allow, not just the columns: the
+    database refuses at startup, naming the step, instead of starting clean
+    and failing at the first stopped turn."""
+    async with claimed_database(ADMIN_DSN, "hive_data_step28_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn, chosen=[s for s in every if s.version < 28])
+        connection = await asyncpg.connect(dsn)
+        try:
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "step 28" in str(caught.value)
+            assert "core.session_stops" in str(caught.value)
+            assert "core.session_wakes" in str(caught.value)
+        finally:
+            await connection.close()
+
+        # The step, applied, widens both checks and the database verifies.
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await schema.verify(connection)
+            await connection.execute(
+                "INSERT INTO core.sessions (id, surface, surface_id, "
+                "created_at, last_active) VALUES ('s-28', 'web', 'u-28', 1, 1)")
+            await connection.execute(
+                "INSERT INTO core.session_stops (session_id, stop_key, "
+                "outcome, stopped_at) VALUES ('s-28', 't-28', 'stopped', 1)")
+            assert await connection.fetchval(
+                "SELECT count(*) FROM core.session_stops "
+                "WHERE outcome = 'stopped'") == 1
+        finally:
+            await connection.close()
