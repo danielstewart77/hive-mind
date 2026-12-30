@@ -380,14 +380,17 @@ async def test_an_ending_that_outlives_its_lock_after_a_double_cancel_cannot_cle
 
     monkeypatch.setattr(gateway, "_record_stop", held_record_stop)
 
-    # The ending's clear is watched, not stubbed: the watch names the moment
-    # the ending that outlived its lock reaches its clear.
+    # The ending's clear is watched, not stubbed: the watch sets its event
+    # only once the clear has landed, so the row read below reads the row
+    # after the clear and never before it — a wrong clear landing after the
+    # read could not pass for a caught one (PR 501 Minor 5).
     clear_ran = asyncio.Event()
     real_clear = gateway._clear_dropped_thread
 
     async def watched_clear(session_arg, thread_arg):
+        cleared = await real_clear(session_arg, thread_arg)
         clear_ran.set()
-        return await real_clear(session_arg, thread_arg)
+        return cleared
 
     monkeypatch.setattr(gateway, "_clear_dropped_thread", watched_clear)
 
