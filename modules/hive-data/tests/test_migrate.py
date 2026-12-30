@@ -397,19 +397,17 @@ async def test_a_database_that_already_holds_steps_18_and_19_gets_the_key_steps_
         out = await migrate.apply(dsn)
 
         # The key steps run in order after 18 and 19. Step 0028 between
-        # them is pull request 501's 0028_stop_outcome.sql, which merges
-        # before the access steps of feature 2.52: on this branch alone
-        # the applied list runs 27 then 29, and once 501 has merged it
-        # runs 28 then 29. Nothing else may sit between the two, in any
-        # order, and the two access steps close the list.
+        # them is pull request 501's 0028_stop_outcome.sql, on master and
+        # merged into this branch: 27, then 28, then the two access steps
+        # closing the list. Nothing else may sit between the key steps
+        # and the access steps, in any order.
         applied = out["applied"]
         assert applied[:8] == [20, 21, 22, 23, 24, 25, 26, 27]
-        assert applied[8:-2] in ([], [28])
+        assert applied[8:-2] == [28]
         assert applied[-2:] == [29, 30]
         assert [names[v] for v in applied[-2:]] == [
             "access_grants", "group_roles"]
-        if 28 in names:
-            assert names[28] == "stop_outcome"
+        assert names[28] == "stop_outcome"
         report = await migrate.check(dsn)
         assert report["ok"] and report["pending"] == []
 
@@ -452,11 +450,11 @@ async def test_minds_not_yet_moved_to_one_key_are_still_accepted_by_the_memory_s
             await connection.close()
 
         out = await migrate.apply(dsn)
-        # As above: the key steps after 19, then nothing but pull request
-        # 501's 0028_stop_outcome.sql, which merges before the access
-        # steps, then the access steps closing the list.
+        # As above: the key steps after 19, then pull request 501's
+        # 0028_stop_outcome.sql, on master and merged into this branch,
+        # then the access steps closing the list.
         assert out["applied"][:8] == [20, 21, 22, 23, 24, 25, 26, 27]
-        assert out["applied"][8:-2] in ([], [28])
+        assert out["applied"][8:-2] == [28]
         assert out["applied"][-2:] == [29, 30]
 
         monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
