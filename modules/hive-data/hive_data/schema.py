@@ -896,10 +896,11 @@ def _refuse(missing_tables: list[str], missing_columns: list[str],
     if wrong_types:
         parts.append("columns of the wrong type: " + "; ".join(wrong_types))
     repair = (
-        " The absent tables are made by migration steps — a step this "
-        "database has not had applied, or a table dropped after its step "
-        "was recorded. Run python -m hive_data.migrate check, then apply, "
-        "from the hive-comms container, before starting this release."
+        " The absent tables have two possible causes: a migration step "
+        "this database has not had applied, or a table dropped after its "
+        "step was recorded. Run python -m hive_data.migrate check, then "
+        "apply, from the hive-comms container, before starting this "
+        "release."
         if missing_tables else "")
     raise SchemaMismatch(
         "the applied schema is not the one these operations were written "
