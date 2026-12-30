@@ -573,13 +573,14 @@ def _outcome_check_allows_stopped(definition: str) -> bool:
 
 def _check_expression(definition: str) -> str:
     """A check's expression as the database rendered it: the CHECK wrapper
-    and any trailing constraint attributes — NO INHERIT, DEFERRABLE,
-    INITIALLY DEFERRED or IMMEDIATE — stripped, the expression whole."""
+    and any trailing constraint attributes — NO INHERIT, NOT VALID,
+    DEFERRABLE, NOT DEFERRABLE, INITIALLY DEFERRED or IMMEDIATE — stripped,
+    the expression whole."""
     expression = definition.strip()
     if expression.upper().startswith("CHECK"):
         expression = expression[len("CHECK"):].strip()
     return re.sub(
-        r"(?:\s+(?:NO\s+INHERIT|DEFERRABLE|NOT\s+DEFERRABLE"
+        r"(?:\s+(?:NO\s+INHERIT|NOT\s+VALID|DEFERRABLE|NOT\s+DEFERRABLE"
         r"|INITIALLY\s+(?:DEFERRED|IMMEDIATE)))+\s*$",
         "", expression, flags=re.IGNORECASE)
 
@@ -595,18 +596,30 @@ async def _database_says_allows_stopped(
     the text passed checks that refuse 'stopped': the NOT of
     IS NOT DISTINCT FROM read as a negation of the clause, and a clause
     with no values taken as allowing everything (PR 501 Nit 2 of the
-    re-review). None when the database cannot answer it this way — an
-    expression weighing columns beside the outcome one has no place in a
-    probe holding the outcome column alone — and the pattern judgement
-    weighs it then, as it always has.
+    re-review).
+
+    A CHECK refuses only FALSE: an expression weighing NULL for 'stopped'
+    — an OR with a null term, a CASE with no else — accepts the row, and
+    the database's answer is "allows", read as such and not as a refusal.
+
+    None when the database cannot answer it this way — an expression
+    weighing columns beside the outcome one has no place in a probe
+    holding the outcome column alone — and the pattern judgement weighs it
+    then, as it always has. Only that unweighable shape falls back: a
+    cancellation of the probe is not an answer about the check, and it
+    propagates rather than handing the verdict to a scan that passed the
+    very shapes this ask exists to refuse (PR 501 Nit 2, the edges pass).
     """
     import asyncpg
     try:
-        return bool(await connection.fetchval(
+        result = await connection.fetchval(
             f"SELECT ({_check_expression(definition)}) "
-            "FROM (SELECT 'stopped'::text AS outcome) AS probe"))
-    except asyncpg.exceptions.PostgresError:
+            "FROM (SELECT 'stopped'::text AS outcome) AS probe")
+    except asyncpg.exceptions.UndefinedColumnError:
         return None
+    # NULL is no row's refusal: the probe holds one row and the expression
+    # weighed it to NULL, so the check accepts the stopped insert.
+    return True if result is None else bool(result)
 
 
 async def verify(connection: Any) -> None:

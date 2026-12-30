@@ -354,7 +354,12 @@ async def test_an_ending_that_outlives_its_lock_after_a_double_cancel_cannot_cle
     # that very row — matches, and the ending clears a live thread. The
     # thread is held on the turn's own dictionary: the ending that outlives
     # its lock pops the thread of the turn it belongs to, names a thread the
-    # row no longer holds, and the guard refuses.
+    # row no longer holds, and the guard refuses. The same-thread shape — a
+    # later turn running on the very thread the cancelled turn held, where
+    # the guard cannot tell them apart — is unreachable in production: a
+    # codex stream abandoned mid-turn drops the mind-side thread and reports
+    # the drop, so a later turn mints a new one, and dsh holds no
+    # harness_sid at all.
     mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
                          "event": {"type": "thread.started",
                                    "thread_id": "thread-first"},

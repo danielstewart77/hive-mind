@@ -8,7 +8,10 @@ check against the outcome value alone: the database is asked first, by
 evaluating each check's own expression with outcome set to 'stopped'
 (PR 501 Nit 2 of the re-review). The database half — weighing only the
 checks on the outcome column — lives in test_migrate.py beside the step
-28 refusal it serves.
+28 refusal it serves. The database ask's own edges — a NULL result read
+as the answer the database gave, the unweighable shape falling back, a
+cancelled probe propagating — are driven here against the driver's
+transport, no database needed.
 """
 
 from __future__ import annotations
@@ -72,3 +75,55 @@ from hive_data import schema
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):
     assert schema._outcome_check_allows_stopped(definition) is allows
+
+
+async def test_a_null_probe_result_is_read_as_the_allows_the_database_gave():
+    """PR 501 Nit 2, the edges pass: a CHECK refuses only FALSE, and the
+    probe weighing an expression to NULL for 'stopped' — an OR with a null
+    term, a CASE with no else — is the database saying the stopped insert
+    lands. None is read as that answer, not as a refusal."""
+    import asyncpg.exceptions as pg_ex  # noqa: F401  (transport's driver)
+
+    class NullConnection:
+        async def fetchval(self, *args, **kwargs):
+            return None
+
+    assert await schema._database_says_allows_stopped(
+        NullConnection(), "CHECK ((outcome = 'ended'::text) OR NULL)") is True
+
+
+async def test_an_unweighable_check_falls_back_instead_of_answering():
+    """The shape the fallback exists for: an expression weighing a column
+    the probe does not hold is the database refusing to answer this way,
+    and None — not a verdict — is what comes back, for the pattern
+    judgement to weigh as it always has."""
+    import asyncpg.exceptions as pg_ex
+
+    class UnweighableConnection:
+        async def fetchval(self, *args, **kwargs):
+            raise pg_ex.UndefinedColumnError('column "stop_key" does not exist')
+
+    assert await schema._database_says_allows_stopped(
+        UnweighableConnection(),
+        "CHECK ((outcome IN ('ended', 'died') AND stop_key IS NOT NULL))"
+    ) is None
+
+
+async def test_a_cancelled_probe_propagates_instead_of_reading_as_an_answer():
+    """PR 501 Nit 2, the edges pass: the probe's catch is the unweighable
+    shape alone. A cancellation of the probe — a statement timeout, a
+    terminate landing on it — is not an answer about the check, and it
+    propagates rather than handing the verdict to the pattern judgement,
+    which passed the very shapes the ask exists to refuse. The connection
+    is the transport: the exception is the driver's own."""
+    import asyncpg.exceptions as pg_ex
+
+    class CancelledConnection:
+        async def fetchval(self, *args, **kwargs):
+            raise pg_ex.QueryCanceledError(
+                "canceling statement due to statement timeout")
+
+    with pytest.raises(pg_ex.QueryCanceledError):
+        await schema._database_says_allows_stopped(
+            CancelledConnection(),
+            "CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text))")

@@ -727,5 +727,16 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
                 "CHECK (outcome <> 'ended' "
                 "AND length(stop_key) > 0)")
             await schema.verify(connection)
+            # An expression weighing NULL for 'stopped' — an OR with a null
+            # term: a CHECK refuses only FALSE, so the row is accepted and
+            # the check is not narrow. The database's answer is "allows",
+            # read as such and not as a refusal (PR 501 Nit 2, the edges
+            # pass).
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome = 'ended'::text) OR NULL)")
+            await schema.verify(connection)
         finally:
             await connection.close()
