@@ -629,3 +629,39 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
                     "outcome, stopped_at) VALUES ('s-28', 't-29', 'exploded', 1)")
         finally:
             await connection.close()
+
+
+async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
+    """PR 501 Nit 3: a substring match over every check on the table passed
+    a narrow outcome check beside another check that merely mentioned the
+    word, and refused a table carrying no outcome check at all — which
+    allows everything, 'stopped' included. Only the checks on the outcome
+    column itself decide the refusal."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # A narrow outcome check beside a check on another column that
+            # mentions the word: the refusal stands.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                "session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT "
+                "narrow_outcome CHECK (outcome IN ('ended', 'died'))")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT "
+                "mentions_stopped CHECK (stop_key <> 'stopped')")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+
+            # A table with no outcome check at all: nothing refuses a
+            # 'stopped' insert, and verify passes it.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT narrow_outcome")
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT mentions_stopped")
+            await schema.verify(connection)
+        finally:
+            await connection.close()

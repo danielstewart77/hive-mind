@@ -18,6 +18,7 @@ whose three states decide whether a permanent session row is kept or retired.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 #: Every column of every `core` table these operations touch, as the applied
@@ -448,6 +449,26 @@ async def _sequences_behind(connection: Any,
     return out
 
 
+def _outcome_check_allows_stopped(definition: str) -> bool:
+    """Whether a CHECK on the outcome column allows the 'stopped' value.
+
+    What a check allows is the question, not what it is named. A value
+    list — an IN list, which PostgreSQL renders as
+    `= ANY (ARRAY['ended'::text, ...])` — allows 'stopped' only when
+    'stopped' is among its values; a negated list allows it when
+    'stopped' is not among the excluded values. A check with no values in
+    it restricts no outcome — `IS NOT NULL` and the like — and allows it.
+    """
+    literals = re.findall(r"'([^']*)'", definition)
+    if not literals:
+        return True
+    # A check with values in it and a NOT in it excludes those values —
+    # PostgreSQL renders NOT IN as `NOT (outcome = ANY (...))` — so
+    # 'stopped' is allowed when it is not among them.
+    negated = bool(re.search(r"\bNOT\b|<>|!=", definition, re.IGNORECASE))
+    return ("stopped" not in literals) if negated else ("stopped" in literals)
+
+
 async def verify(connection: Any) -> None:
     """Check the applied schema against what is declared here.
 
@@ -532,20 +553,35 @@ async def verify(connection: Any) -> None:
     # first stopped turn (PR 501 Minor 3).
     outcome_checks = await connection.fetch(
         "SELECT t.relname AS table_name, c.conname, "
-        "pg_catalog.pg_get_constraintdef(c.oid) AS definition "
+        "pg_catalog.pg_get_constraintdef(c.oid) AS definition, "
+        "bool_or(a.attname = 'outcome') AS touches_outcome "
         "FROM pg_catalog.pg_constraint c "
         "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
         "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+        "LEFT JOIN pg_catalog.pg_depend d "
+        "ON d.objid = c.oid "
+        "AND d.classid = 'pg_catalog.pg_constraint'::regclass "
+        "LEFT JOIN pg_catalog.pg_attribute a "
+        "ON a.attrelid = c.conrelid AND a.attnum = d.objsubid "
         "WHERE n.nspname = 'core' "
         "AND t.relname IN ('session_stops', 'session_wakes') "
-        "AND c.contype = 'c'")
-    allows_stopped = {
-        row["table_name"] for row in outcome_checks
-        if "stopped" in row["definition"]
-    }
+        "AND c.contype = 'c' "
+        "GROUP BY t.relname, c.conname, c.oid")
+    # Only the checks on the outcome column itself are weighed, and a check
+    # allows 'stopped' when its value list holds it or lists no values at
+    # all. A substring match over every check on the table passed a narrow
+    # outcome check beside another check that merely mentioned the word,
+    # and refused a table carrying no outcome check at all — which allows
+    # everything, 'stopped' included (PR 501 Nit 3).
+    outcome_by_table: dict[str, list[str]] = {}
+    for row in outcome_checks:
+        if row["touches_outcome"]:
+            outcome_by_table.setdefault(
+                row["table_name"], []).append(row["definition"])
     narrow_outcome = sorted(
         f"core.{table}" for table in ("session_stops", "session_wakes")
-        if table not in allows_stopped)
+        if not all(_outcome_check_allows_stopped(definition)
+                   for definition in outcome_by_table.get(table, ())))
     if narrow_outcome:
         raise StopOutcomeNarrow(
             "the outcome checks on " + ", ".join(narrow_outcome) +
