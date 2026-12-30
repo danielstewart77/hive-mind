@@ -356,10 +356,12 @@ async def test_an_ending_that_outlives_its_lock_after_a_double_cancel_cannot_cle
     # its lock pops the thread of the turn it belongs to, names a thread the
     # row no longer holds, and the guard refuses. The same-thread shape — a
     # later turn running on the very thread the cancelled turn held, where
-    # the guard cannot tell them apart — is unreachable in production: a
-    # codex stream abandoned mid-turn drops the mind-side thread and reports
-    # the drop, so a later turn mints a new one, and dsh holds no
-    # harness_sid at all.
+    # the guard cannot tell them apart — is narrow but reachable: the
+    # adapter's drop report travels a second connection and can be lost, as
+    # the report paths in sessions.py say of themselves, and a turn that
+    # completed on the mind's side keeps its thread there, so a later turn
+    # can resume the very thread a stalled ending then clears. What this
+    # fix closes is the different-thread shape, the one Minor 2 named.
     mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
                          "event": {"type": "thread.started",
                                    "thread_id": "thread-first"},
