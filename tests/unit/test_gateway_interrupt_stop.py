@@ -58,6 +58,8 @@ class FakeMind:
         self.first_pass_result: dict | None = None
         #: HTTP status of the interrupt answer (401: the credential is refused).
         self.interrupt_status = 200
+        #: HTTP status of the message answer (404: the mind never found the session).
+        self.message_status = 200
         #: When set, the interrupt's answer is held until this is set.
         self.interrupt_gate: asyncio.Event | None = None
         #: Answers handed out in order, each (gate or None, body); falls back to interrupt_answer.
@@ -77,6 +79,9 @@ class FakeMind:
     async def _message(self, request: web.Request) -> web.StreamResponse:
         sid = request.match_info["sid"]
         self.calls += 1
+        if self.message_status != 200:
+            return web.json_response({"error": "session not found"},
+                                     status=self.message_status)
         if self.calls > 1:
             # A later pass on the same conversation holds open afresh.
             self.released[sid] = asyncio.Event()
@@ -273,6 +278,22 @@ async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, 
     events = await _turn(gateway, session["id"])
 
     assert events[-1]["is_error"] is True
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
+
+
+async def test_a_turn_the_mind_never_found_leaves_the_rows_thread_alone(gateway, mind):
+    session = await _session(gateway)
+    # PR 501 edges: the mind answers 404 twice across the respawn, and the
+    # turn ends without a result and without being taken — the thread on the
+    # row is the previous turn's, a completed one: the ending clears nothing.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+    mind.message_status = 404
+
+    with pytest.raises(ValueError):
+        await _turn(gateway, session["id"])
+
     row = await gateway._get_row(session["id"])
     assert row["harness_sid"] == "valid-thread"
 

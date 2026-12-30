@@ -3341,17 +3341,6 @@ class SessionManager:
         which was accepted and then failed to begin is told it died.
         """
         try:
-            # A turn that ends without reading a result left its thread
-            # unfinished exactly as a stop or a death does. The durable copy
-            # is cleared here — in the shielded ending, which runs even when
-            # the consumer walked away and the stream's own drop paths never
-            # ran — and not by the adapter's report alone: the report travels
-            # a second connection and can be lost, and a row keeping the
-            # dropped thread is the story 1072 failure a respawn then
-            # resumes (PR 501 Minor 3).
-            thread = self._turn_harness_thread.pop(session_id, None)
-            if thread and not turn.get("result"):
-                await self._clear_dropped_thread(session_id, thread)
             user_turn = turn.get("user_turn_id")
             if user_turn is not None and turn.get("unaccepted"):
                 # A wake is known by its ids, or, for one sent again after a
@@ -3411,6 +3400,21 @@ class SessionManager:
             # A sender that was busy goes idle here: what was held for it
             # arrives now, as one message.
             self._wake_when_idle(session_id)
+            # A turn that ends without reading a result left its thread
+            # unfinished exactly as a stop or a death does. The durable copy
+            # is cleared here — in the shielded ending, which runs even when
+            # the consumer walked away and the stream's own drop paths never
+            # ran — and not by the adapter's report alone: the report travels
+            # a second connection and can be lost, and a row keeping the
+            # dropped thread is the story 1072 failure a respawn then
+            # resumes (PR 501 Minor 3). It runs last, past the turn the mind
+            # never took and the turn that never began — a turn of neither
+            # left a thread of its own unfinished — and past the stop record
+            # and the wake, so a clear that fails cannot cost either (PR 501
+            # edges).
+            thread = self._turn_harness_thread.pop(session_id, None)
+            if thread and not turn.get("result") and not turn.get("unaccepted"):
+                await self._clear_dropped_thread(session_id, thread)
         except Exception:
             log.exception("could not record how a turn of %s ended", session_id)
 
