@@ -532,8 +532,17 @@ def _outcome_clause_allows_stopped(clause: str) -> bool:
     # `NOT (outcome = ANY (...))`, and `<>` and `!=` exclude a value —
     # allows 'stopped' when it is not among them. The scan reads the
     # clause with its string contents masked, so a value that merely
-    # holds the word NOT is not read as a negation of the clause.
+    # holds the word NOT is not read as a negation of the clause. The
+    # DISTINCT FROM operators are read as what they are first: the NOT
+    # of IS NOT DISTINCT FROM belongs to the operator and negates
+    # nothing — read as a negation of the clause it let a narrow check
+    # name a second column and pass the fallback (PR 501 Nit 5) — while
+    # IS DISTINCT FROM negates its equality, as <> does.
     masked = re.sub(r"'[^']*'", "''", clause)
+    masked = re.sub(r"\bIS\s+NOT\s+DISTINCT\s+FROM\b", "IS", masked,
+                    flags=re.IGNORECASE)
+    masked = re.sub(r"\bIS\s+DISTINCT\s+FROM\b", "<>", masked,
+                    flags=re.IGNORECASE)
     negated = bool(re.search(r"\bNOT\b|<>|!=", masked, re.IGNORECASE))
     return ("stopped" not in literals) if negated else ("stopped" in literals)
 

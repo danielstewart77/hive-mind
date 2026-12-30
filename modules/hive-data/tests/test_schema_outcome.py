@@ -74,6 +74,15 @@ from hive_data.errors import StopOutcomeNarrow
     # no values, which allow everything (PR 501 Nit 3 of the re-review:
     # the case that tells quoted splitting from unquoted).
     ("CHECK ((outcome = 'x OR y'::text))", False),
+    # A narrow check naming a second column: IS NOT DISTINCT FROM is an
+    # equality and its NOT belongs to the operator — read as a negation of
+    # the clause it allowed 'stopped' and let the check pass the fallback
+    # (PR 501 Nit 5 of the re-review).
+    ("CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text) AND "
+     "(stop_key IS NOT NULL))", False),
+    # The mirror: IS DISTINCT FROM negates its equality, as <> does, and
+    # allows 'stopped' when it is not the excluded value.
+    ("CHECK ((outcome IS DISTINCT FROM 'ended'::text))", True),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):

@@ -742,6 +742,19 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
             with pytest.raises(StopOutcomeNarrow) as caught:
                 await schema.verify(connection)
             assert "core.session_stops" in str(caught.value)
+            # A narrow check naming a second column (PR 501 Nit 5): the
+            # probe cannot weigh it, and the fallback refuses it — the NOT
+            # of IS NOT DISTINCT FROM is the operator's own and negates
+            # nothing; read as a negation of the clause it let this pass.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IS NOT DISTINCT FROM 'ended' "
+                "AND stop_key IS NOT NULL)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
             # The permissive shape beside the same unweighable column: the
             # pattern judgement allows it, and verify passes the table.
             await connection.execute(
