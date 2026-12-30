@@ -573,12 +573,32 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
     insert is refused, the stop is never recorded and the watcher is never
     woken. `verify` checks what the checks allow, not just the columns: the
     database refuses at startup, naming the step, instead of starting clean
-    and failing at the first stopped turn."""
-    async with claimed_database(ADMIN_DSN, "hive_data_step28_") as dsn:
+    and failing at the first stopped turn.
+
+    The baseline now carries the widened checks (PR 501 Major 1), so the
+    narrow state is built the way a hive migrated before step 28 was
+    released carries it: the steps below 28 applied, then both checks
+    narrowed back to what step 17 wrote. The test fails without the refusal
+    in `verify` and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         every = migrate.steps()
         await migrate.apply(dsn, chosen=[s for s in every if s.version < 28])
         connection = await asyncpg.connect(dsn)
         try:
+            # The pre-step-28 state, narrowed back: the checks step 17
+            # wrote, unnamed, allowing only 'ended' and 'died'.
+            await connection.execute(
+                "ALTER TABLE core.session_stops "
+                "DROP CONSTRAINT session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops "
+                "ADD CHECK (outcome IN ('ended', 'died'))")
+            await connection.execute(
+                "ALTER TABLE core.session_wakes "
+                "DROP CONSTRAINT session_wakes_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_wakes "
+                "ADD CHECK (outcome IN ('ended', 'died'))")
             with pytest.raises(StopOutcomeNarrow) as caught:
                 await schema.verify(connection)
             assert "step 28" in str(caught.value)
@@ -587,7 +607,8 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
         finally:
             await connection.close()
 
-        # The step, applied, widens both checks and the database verifies.
+        # The step, applied, drops the narrow checks and puts the widened
+        # ones in their place; the database verifies and records a stop.
         await migrate.apply(dsn)
         connection = await asyncpg.connect(dsn)
         try:
@@ -601,5 +622,10 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
             assert await connection.fetchval(
                 "SELECT count(*) FROM core.session_stops "
                 "WHERE outcome = 'stopped'") == 1
+            # A bogus outcome is still refused: the widening added one value.
+            with pytest.raises(asyncpg.PostgresError):
+                await connection.execute(
+                    "INSERT INTO core.session_stops (session_id, stop_key, "
+                    "outcome, stopped_at) VALUES ('s-28', 't-29', 'exploded', 1)")
         finally:
             await connection.close()
