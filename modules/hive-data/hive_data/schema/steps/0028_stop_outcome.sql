@@ -12,6 +12,13 @@
 -- recorded, and the watcher is woken for nothing. This step widens both
 -- checks to allow 'stopped'.
 --
+-- Why the previous release's writes still pass this new CHECK: the widened
+-- check allows everything the narrow one allowed — 'ended' and 'died' — and
+-- adds 'stopped' to what it permits. The previous release writes only the
+-- two outcomes the narrow check allowed, so every row it can write the
+-- widened check accepts too: the new check refuses nothing the old one
+-- accepted.
+--
 -- The two old checks were written inline and unnamed, so they carry the
 -- names PostgreSQL generated for them. This step drops whichever outcome
 -- check on either table is still the narrow one — matched on what it allows,
