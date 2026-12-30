@@ -533,11 +533,17 @@ def _outcome_clause_allows_stopped(clause: str) -> bool:
     # allows 'stopped' when it is not among them. The scan reads the
     # clause with its string contents masked, so a value that merely
     # holds the word NOT is not read as a negation of the clause. The
-    # DISTINCT FROM operators are read as what they are first: the NOT
-    # of IS NOT DISTINCT FROM belongs to the operator and negates
-    # nothing — read as a negation of the clause it let a narrow check
-    # name a second column and pass the fallback (PR 501 Nit 5) — while
-    # IS DISTINCT FROM negates its equality, as <> does.
+    # DISTINCT FROM operators are read as what they are first: IS
+    # DISTINCT FROM negates its equality, as <> does, and the NOT of
+    # IS NOT DISTINCT FROM belongs to the operator and negates nothing —
+    # read as a negation of the clause it let a narrow check name a
+    # second column and pass the fallback (PR 501 Nit 5). No stored
+    # check is rendered with the IS NOT DISTINCT FROM operator, though:
+    # PostgreSQL writes `a IS NOT DISTINCT FROM b` as
+    # `NOT (a IS DISTINCT FROM b)`, which the NOT recursion above reads
+    # through the IS DISTINCT FROM reading — the substitution for the
+    # operator as written is for text handed to the pattern judgement
+    # that way, never for database text (PR 501 Nit 8).
     masked = re.sub(r"'[^']*'", "''", clause)
     masked = re.sub(r"\bIS\s+NOT\s+DISTINCT\s+FROM\b", "IS", masked,
                     flags=re.IGNORECASE)

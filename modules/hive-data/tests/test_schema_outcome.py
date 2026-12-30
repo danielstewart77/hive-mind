@@ -75,11 +75,20 @@ from hive_data.errors import StopOutcomeNarrow
     # no values, which allow everything (PR 501 Nit 3 of the re-review:
     # the case that tells quoted splitting from unquoted).
     ("CHECK ((outcome = 'x OR y'::text))", False),
-    # A narrow check naming a second column: IS NOT DISTINCT FROM is an
-    # equality and its NOT belongs to the operator — read as a negation of
-    # the clause it allowed 'stopped' and let the check pass the fallback
-    # (PR 501 Nit 5 of the re-review).
+    # A narrow check naming a second column, spelled the way the operator
+    # is written by hand: IS NOT DISTINCT FROM is an equality and its NOT
+    # belongs to the operator — read as a negation of the clause it
+    # allowed 'stopped' and let the check pass the fallback (PR 501 Nit 5
+    # of the re-review). No stored check is rendered this way (PR 501 Nit
+    # 8 of the re-review): the database writes the operator as a NOT
+    # around IS DISTINCT FROM, and the case below is that shape.
     ("CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text) AND "
+     "(stop_key IS NOT NULL))", False),
+    # The same narrow check as PostgreSQL renders it (PR 501 Nit 8 of the
+    # re-review): `a IS NOT DISTINCT FROM b` is stored as
+    # `NOT (a IS DISTINCT FROM b)`, and the NOT recursion reads it to
+    # refusing 'stopped' — the shape verify meets on a real database.
+    ("CHECK ((NOT (outcome IS DISTINCT FROM 'ended'::text)) AND "
      "(stop_key IS NOT NULL))", False),
     # The mirror: IS DISTINCT FROM negates its equality, as <> does, and
     # allows 'stopped' when it is not the excluded value.
