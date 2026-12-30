@@ -1420,13 +1420,15 @@ async def test_the_board_owner_lookup_failure_is_said_not_a_bare_500(monkeypatch
         raise RuntimeError("the database is not answering")
 
     monkeypatch.setattr(core, "get_mind_by_id_or_name", _db_down)
-    before = len(hive_logging.recent_errors()["errors"])
 
     with pytest.raises(HTTPException) as caught:
         await main_mod._board_owner_of_mind("some-mind")
 
     assert caught.value.status_code == 503
     assert "could not look up who owns this mind" in caught.value.detail
-    fresh = hive_logging.recent_errors()["errors"][before:]
+    # The failure reached the console's log and the hive errors page. The
+    # saying is this test's alone, so its presence is the record; the list
+    # is newest first and shared with the suite, so it is not sliced.
+    errors = hive_logging.recent_errors()["errors"]
     assert any("board.owner_lookup_failed" in item["message"]
-               for item in fresh)
+               for item in errors)
