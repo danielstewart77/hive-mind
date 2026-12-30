@@ -609,6 +609,13 @@ async def _database_says_allows_stopped(
     cancellation of the probe is not an answer about the check, and it
     propagates rather than handing the verdict to a scan that passed the
     very shapes this ask exists to refuse (PR 501 Nit 2, the edges pass).
+
+    Any other database error weighing the check — a cast the outcome value
+    cannot take, a function that does not exist — is not an answer either:
+    it refuses as a StopOutcomeNarrow carrying the driver's error, naming
+    the check and the step that widens it, instead of reaching the operator
+    as the driver's own sentence (PR 501 Minor 3). Cancellations and
+    statement timeouts still propagate as what they are.
     """
     import asyncpg
     try:
@@ -617,6 +624,21 @@ async def _database_says_allows_stopped(
             "FROM (SELECT 'stopped'::text AS outcome) AS probe")
     except asyncpg.exceptions.UndefinedColumnError:
         return None
+    except asyncpg.exceptions.QueryCanceledError:
+        # A statement timeout is not an answer about the check, and it is
+        # not a refusal: it propagates as what it is (PR 501 Minor 3).
+        raise
+    except asyncpg.PostgresError as exc:
+        from .errors import StopOutcomeNarrow
+        raise StopOutcomeNarrow(
+            "the database refused to weigh the outcome check " + definition +
+            " against 'stopped': " + str(exc) + ". A check the database "
+            "refuses to weigh cannot be shown to allow 'stopped', and a "
+            "turn stopped on request cannot be recorded, its stop is never "
+            "written and its watcher is never woken. Migration step 28 "
+            "widens these checks — apply it before starting this release "
+            "(python -m hive_data.migrate check, then apply, from the "
+            "hive-comms container).") from exc
     # NULL is no row's refusal: the probe holds one row and the expression
     # weighed it to NULL, so the check accepts the stopped insert.
     return True if result is None else bool(result)

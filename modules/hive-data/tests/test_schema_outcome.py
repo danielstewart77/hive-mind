@@ -16,9 +16,12 @@ transport, no database needed.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from hive_data import schema
+from hive_data.errors import StopOutcomeNarrow
 
 
 @pytest.mark.parametrize("definition, allows", [
@@ -127,3 +130,39 @@ async def test_a_cancelled_probe_propagates_instead_of_reading_as_an_answer():
         await schema._database_says_allows_stopped(
             CancelledConnection(),
             "CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text))")
+
+
+async def test_a_probe_error_that_is_neither_unweighable_nor_cancelled_refuses_carrying_the_driver():
+    """PR 501 Minor 3: an error weighing the check that is neither the
+    unweighable shape nor a cancellation — a cast the outcome value cannot
+    take — reached the operator as the driver's own sentence, naming
+    neither the outcome check nor step 28. The probe refuses with a
+    StopOutcomeNarrow carrying the driver's error instead, and startup is
+    refused as it is for any check that refuses a stopped insert."""
+    import asyncpg.exceptions as pg_ex  # noqa: F401  (transport's driver)
+
+    class CastingConnection:
+        async def fetchval(self, *args, **kwargs):
+            raise pg_ex.InvalidTextRepresentationError(
+                'invalid input syntax for type integer: "stopped"')
+
+    with pytest.raises(StopOutcomeNarrow) as caught:
+        await schema._database_says_allows_stopped(
+            CastingConnection(),
+            "CHECK ((outcome)::integer > 0)")
+    assert "invalid input syntax" in str(caught.value)
+    assert "step 28" in str(caught.value)
+
+
+async def test_a_client_side_cancellation_of_the_probe_propagates_untouched():
+    """PR 501 Minor 3: cancels and timeouts still propagate as what they
+    are. A client-side cancellation is not a PostgresError, and the
+    probe's catch must not reach it: it leaves the function as it came."""
+    class CancelledConnection:
+        async def fetchval(self, *args, **kwargs):
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await schema._database_says_allows_stopped(
+            CancelledConnection(),
+            "CHECK ((outcome = 'ended'::text))")

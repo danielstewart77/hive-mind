@@ -764,3 +764,30 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
             await schema.verify(connection)
         finally:
             await connection.close()
+
+
+async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
+    """PR 501 Minor 3: `CHECK ((outcome)::integer > 0)` reached startup as
+    the driver's own sentence — invalid input syntax for type integer —
+    and nothing in it named the outcome check or step 28; a statement
+    timeout on the probe did the same. Startup is still refused, as it is
+    for any check that refuses a stopped insert, but the refusal is a
+    StopOutcomeNarrow now, carrying the driver's error and naming the
+    check and the step."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                "session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome)::integer > 0)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            message = str(caught.value)
+            assert "step 28" in message
+            assert "invalid input syntax" in message
+        finally:
+            await connection.close()
