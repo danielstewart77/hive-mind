@@ -20,12 +20,13 @@ const reply = (body, status = 200) => ({
   ok: status === 200, status, json: async () => body,
 });
 
-function makeDom(pagePath, url, helperPath, stubs) {
+function makeDom(pagePath, url, helperPath, stubs, options = {}) {
   const calls = [];
   const confirms = [];
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', error => errors.push(error));
+  const confirmResult = options.confirmResult !== false;
   const dom = new JSDOM(fs.readFileSync(pagePath, 'utf8'), {
     url, runScripts: 'dangerously', virtualConsole,
     beforeParse(window) {
@@ -39,7 +40,7 @@ function makeDom(pagePath, url, helperPath, stubs) {
         }
         return reply({});
       };
-      window.confirm = message => { confirms.push(String(message)); return true; };
+      window.confirm = message => { confirms.push(String(message)); return confirmResult; };
       window.prompt = (message, current) => { confirms.push(String(message)); return current; };
       window.eval(fs.readFileSync(helperPath, 'utf8'));
     },
@@ -186,8 +187,45 @@ const GROUPS_STUBS = [
   assert.deepEqual(groups.errors, []);
   groups.dom.window.close();
 
+  // ── the groups page: a failed read of the mind does not slip past the
+  //    first-role warning (major, Nagatha). Adding a mind to a group that
+  //    holds a role, when the hive cannot answer whether the mind is under
+  //    role management, asks the lookup-failed warning and waits; a "no"
+  //    adds nothing.
+  const failedRead = makeDom(accessPage, 'https://testserver/access', helper, [
+    [/^\/api\/access\/groups$/, reply({
+      groups: [{id: 5, name: 'Code minds', created_at: 1.0,
+                members: [], accesses: [],
+                roles: [{id: 7, slug: 'board-planner', name: 'Board Planner'}]}],
+      accesses: ['read-the-board'],
+    })],
+    [/^\/api\/roles$/, reply({roles: [
+      {id: 7, slug: 'board-planner', name: 'Board Planner'},
+    ]})],
+    [/\/api\/minds\/nagatha\/access$/,
+      reply({detail: 'the hive could not look it up'}, 503)],
+  ], {confirmResult: false});
+  await delay(150);
+  const fdoc = failedRead.dom.window.document;
+  const addForm = fdoc.querySelector(
+    '#groups-table form[data-form="add-member"][data-group="5"]');
+  assert.ok(addForm, 'the group has no add-member form');
+  addForm.elements.mind.value = 'nagatha';
+  addForm.dispatchEvent(new failedRead.dom.window.Event('submit',
+                                                        {bubbles: true, cancelable: true}));
+  await delay(50);
+  assert.ok(!failedRead.calls.some(call =>
+    call.method === 'POST' && call.url === '/api/access/groups/5/members'),
+    'a failed read of the mind slipped past the warning and added it');
+  assert.ok(failedRead.confirms.some(message =>
+    message.includes('could not read whether') && message.includes('under role management')),
+    'the failed read did not ask the lookup-failed warning: '
+    + JSON.stringify(failedRead.confirms));
+  assert.deepEqual(failedRead.errors, []);
+  failedRead.dom.window.close();
+
   console.log('Access section, group roles beside the direct ones, the first-role '
-    + 'warning, and the groups page controls passed.');
+    + 'warning, the groups page controls, and the failed-read warning passed.');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

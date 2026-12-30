@@ -146,12 +146,23 @@ window.addEventListener("DOMContentLoaded", async function () {
                 if ((group.roles || []).length) {
                     let managed = null;
                     let named = mind;
+                    let readFailed = false;
                     try {
                         const read = await h.requestJson("/api/minds/" + encodeURIComponent(mind) + "/access");
                         managed = read.managed;
                         named = read.mind || mind;
-                    } catch (error) { managed = null; }
-                    if (managed === false && !firstRoleWarning([named])) return;
+                    } catch (error) { managed = null; readFailed = true; }
+                    if (readFailed) {
+                        // The hive could not answer whether this mind is
+                        // under role management. Adding it to a group that
+                        // holds a role would put it under management if it
+                        // is not, and it stays under it — so the add waits
+                        // for a yes that says so, rather than slipping past
+                        // the warning on a read that failed.
+                        if (!window.confirm("The hive could not read whether " + named + " is under role management. Adding it to a group that holds a role will put it under role management if it is not, and it stays under it, narrowed to the skills its roles name. Continue?")) return;
+                    } else if (managed === false && !firstRoleWarning([named])) {
+                        return;
+                    }
                 }
                 await call("POST", "/api/access/groups/" + form.dataset.group + "/members", {mind_id: mind});
             });
