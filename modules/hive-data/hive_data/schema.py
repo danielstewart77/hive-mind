@@ -750,10 +750,17 @@ async def verify(connection: Any) -> None:
             return database_says
         return _outcome_check_allows_stopped(definition)
 
-    narrow_outcome = sorted(
-        f"core.{table}" for table in ("session_stops", "session_wakes")
+    # A plain loop, not a generator expression: an await anywhere inside a
+    # generator expression — its element or its condition — makes the whole
+    # expression an async generator, which `sorted` cannot iterate, and
+    # verify raised TypeError on every database before any check was
+    # weighed, a fully migrated one included (PR 501 Critical 1). The
+    # tables are named in sorted order already.
+    narrow_outcome: list[str] = []
+    for table in ("session_stops", "session_wakes"):
         if not all([await _allows_stopped(definition)
-                    for definition in outcome_by_table.get(table, ())]))
+                    for definition in outcome_by_table.get(table, ())]):
+            narrow_outcome.append(f"core.{table}")
     if narrow_outcome:
         raise StopOutcomeNarrow(
             "the outcome checks on " + ", ".join(narrow_outcome) +

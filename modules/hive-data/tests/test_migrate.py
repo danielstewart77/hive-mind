@@ -638,6 +638,25 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
             await connection.close()
 
 
+async def test_verify_runs_to_completion_on_a_fully_migrated_database():
+    """PR 501 Critical 1: `verify` collected the narrow outcome tables in a
+    sorted generator expression whose condition held the probe's await, and
+    an await inside a generator expression makes the generator an async
+    generator — which `sorted` cannot iterate — so verify raised TypeError
+    before any check was weighed, on every database, a fully migrated one
+    included, and every process that verifies its schema at pool open
+    refused to start. A database every step has migrated verifies to
+    completion. The test fails on the generator expression and passes on
+    the plain loop that replaced it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            assert await schema.verify(connection) is None
+        finally:
+            await connection.close()
+
+
 async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
     """PR 501 Nit 3: a substring match over every check on the table passed
     a narrow outcome check beside another check that merely mentioned the
