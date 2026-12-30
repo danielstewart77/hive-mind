@@ -804,3 +804,34 @@ async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
             assert "invalid input syntax" in message
         finally:
             await connection.close()
+
+
+async def test_a_constant_check_that_refuses_every_row_is_weighed_and_refused():
+    """PR 501 Nit 6: a bare `CHECK (false)` passed verify — the pg_depend
+    join keeps only checks with a dependency on the outcome column, and a
+    constant check has none, so it was never weighed, though it refuses
+    every row the table would take, 'stopped' included. A check that
+    references no column is weighed like any other now: the probe weighs
+    it against 'stopped' and the table is refused. A constant that allows
+    everything is not a refusal, and passes. Only a hand-written
+    constraint can put either there."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (false)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            # The mirror: a constant that allows everything refuses
+            # nothing, and the table verifies.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (true)")
+            await schema.verify(connection)
+        finally:
+            await connection.close()

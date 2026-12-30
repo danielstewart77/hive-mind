@@ -751,22 +751,33 @@ async def verify(connection: Any) -> None:
         "WHERE n.nspname = 'core' "
         "AND t.relname IN ('session_stops', 'session_wakes') "
         "AND c.contype = 'c'")
-    # Only the checks on the outcome column itself are weighed, and a check
-    # allows 'stopped' when its value list holds it or lists no values at
-    # all. A substring match over every check on the table passed a narrow
-    # outcome check beside another check that merely mentioned the word,
-    # and refused a table carrying no outcome check at all — which allows
-    # everything, 'stopped' included (PR 501 Nit 3).
+    # The checks weighed are the ones on the outcome column itself, and
+    # the ones that reference no column at all: a check allows 'stopped'
+    # when its value list holds it or lists no values at all. A substring
+    # match over every check on the table passed a narrow outcome check
+    # beside another check that merely mentioned the word, and refused a
+    # table carrying no outcome check at all — which allows everything,
+    # 'stopped' included (PR 501 Nit 3).
     definitions: dict[tuple[str, str], str] = {}
     touches_outcome: set[tuple[str, str]] = set()
+    touches_any_column: set[tuple[str, str]] = set()
     for row in outcome_checks:
         con = (row["table_name"], row["conname"])
         definitions[con] = row["definition"]
+        if row["referenced_column"] is not None:
+            touches_any_column.add(con)
         if row["referenced_column"] == "outcome":
             touches_outcome.add(con)
     outcome_by_table: dict[str, list[str]] = {}
     for con, definition in definitions.items():
-        if con in touches_outcome:
+        # A constant check — `CHECK (false)` — depends on no column, so
+        # the pg_depend join kept it precisely because it references none,
+        # and it was never weighed: yet it refuses every row the table
+        # would take, 'stopped' included (PR 501 Nit 6). It is weighed
+        # like any other now, the probe answering it against 'stopped'; a
+        # check on a column beside the outcome is still not, for it cannot
+        # refuse the stopped outcome on its own (PR 501 Nit 3).
+        if con in touches_outcome or con not in touches_any_column:
             outcome_by_table.setdefault(con[0], []).append(definition)
 
     async def _allows_stopped(definition: str) -> bool:
