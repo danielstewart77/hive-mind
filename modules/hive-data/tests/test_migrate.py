@@ -577,12 +577,19 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
 
     The baseline now carries the widened checks (PR 501 Major 1), so the
     narrow state is built the way a hive migrated before step 28 was
-    released carries it: the steps below 28 applied, then both checks
+    released carries it: every step but 28 applied, then both checks
     narrowed back to what step 17 wrote. The test fails without the refusal
     in `verify` and passes with it."""
     async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         every = migrate.steps()
-        await migrate.apply(dsn, chosen=[s for s in every if s.version < 28])
+        # Not `< 28`: with PR 503's steps above 28 in the tree, a database
+        # built from the steps below 28 alone lacks their tables and
+        # `verify` refuses with SchemaMismatch before it ever reaches
+        # StopOutcomeNarrow. `!= 28` holds before and after 503: it selects
+        # the same set while 28 is the last step, and once 29 and 30 exist
+        # it applies them too, so the database verifies far enough to refuse
+        # on step 28 (PR 501 Minor 1, re-review).
+        await migrate.apply(dsn, chosen=[s for s in every if s.version != 28])
         connection = await asyncpg.connect(dsn)
         try:
             # The pre-step-28 state, narrowed back: the checks step 17
