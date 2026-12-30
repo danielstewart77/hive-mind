@@ -820,6 +820,13 @@ class SessionManager:
         #: turn when its stream ends, so a stop asked for is told apart from a
         #: stream that broke. Cleared when the next turn takes the lock.
         self._interrupts_asked: dict[str, int] = {}
+        #: Sessions whose turn has had a pass ending read off its stream. A
+        #: stop asked from there is a stop of the turn between its passes —
+        #: the replacement gap, where a per-turn mind runs no process and
+        #: answers nothing_running — and the pass boundary must still hear it
+        #: (PR 501 Major 1). Cleared when the next turn takes the lock, with
+        #: the requests it guards.
+        self._turn_result_seen: dict[str, bool] = {}
         #: Stop requests whose answer from the mind has not come back yet.
         #: A turn whose stream ends meanwhile waits for them, so a mind that
         #: died on its own as somebody pressed stop is not shown as a stop.
@@ -3041,6 +3048,7 @@ class SessionManager:
                 # turn that finished first, must not make this turn's own
                 # dropped stream read as a stop somebody asked for.
                 self._interrupts_asked.pop(session_id, None)
+                self._turn_result_seen.pop(session_id, None)
                 outcome: dict = {}
                 # Story 1067: a rotation is one turn seen from the outside,
                 # and a stop asked at any moment of it stops the turn. A pass
@@ -3622,6 +3630,14 @@ class SessionManager:
                             _turn_events.append(event)
                             if event.get("type") == "dsh_report":
                                 _answer.expect_report(event.get("report"))
+                            if event.get("type") == "result":
+                                # The pass has an ending on this stream now.
+                                # A stop asked from here is of the turn
+                                # between its passes — the replacement gap —
+                                # and the boundary must still hear it (PR 501
+                                # Major 1), so it is remembered for
+                                # `interrupt_session` to weigh.
+                                self._turn_result_seen[session_id] = True
 
                             ending = self._replacing_ending(event, resend)
                             if ending:
@@ -5122,7 +5138,22 @@ class SessionManager:
             ):
                 # The mind did not stop anything, so a stream that breaks after
                 # this is a fault and must not be told as a stop asked for.
-                self._withdraw_interrupt_request(session_id)
+                # The one answer that is not withdrawn is nothing_running
+                # once the pass's ending has been read off the stream: a
+                # per-turn harness runs no process between a pass ending and
+                # the next one spawning, so mid-replacement it answers
+                # nothing_running to a stop that is the turn's own —
+                # withdrawing it would lose the stop and let the re-send run.
+                # The request stays recorded for the pass boundary to read, as
+                # it does when no process entry is registered at all, and the
+                # answer stays an honest nothing_running. While the stream is
+                # still open the same answer is withdrawn as before: the mind
+                # did not carry the stop out, and a drop that follows one must
+                # not read as it (story 1058).
+                if not (isinstance(result, dict)
+                        and result.get("message") == "nothing_running"
+                        and self._turn_result_seen.get(session_id)):
+                    self._withdraw_interrupt_request(session_id)
         finally:
             if asked:
                 self._interrupts_settling[session_id].remove(settled)

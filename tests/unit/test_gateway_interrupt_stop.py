@@ -4,6 +4,10 @@ Driven against the real session manager and a scratch Postgres of its own. Only
 the process that stops being ours is faked: the mind's HTTP endpoint, which
 streams a turn, can be held open mid-turn, and ends the stream without a
 finishing event when it is interrupted, as a mind killed by an interrupt does.
+Left to itself the fake answers an interrupt as a real per-turn harness does:
+"interrupted" while a turn is held open, "nothing_running" when none is (PR 501
+Major 1 — a replacement test passed only while the fake claimed a stop no real
+harness would have carried out).
 """
 
 from __future__ import annotations
@@ -37,8 +41,13 @@ class FakeMind:
     def __init__(self) -> None:
         self.entered: dict[str, asyncio.Event] = {}
         self.released: dict[str, asyncio.Event] = {}
-        #: What the mind answers when asked to interrupt.
-        self.interrupt_answer: dict = {"ok": True, "message": "interrupted"}
+        #: What the mind answers when asked to interrupt. None answers as a
+        #: real per-turn harness answers: "interrupted" while a turn is held
+        #: open, "nothing_running" when none is — a per-turn mind runs no
+        #: process between turns, and the replacement gap is between turns.
+        self.interrupt_answer: dict | None = None
+        #: Whether a turn is held open right now, as a per-turn mind knows.
+        self.turn_running = False
         #: Whether the stream ends when interrupted (a mind that is really stopped).
         self.ends_on_interrupt = True
         #: What the stream ends with when interrupted: nothing, a result, or a cut.
@@ -67,17 +76,20 @@ class FakeMind:
             # A later pass on the same conversation holds open afresh.
             self.released[sid] = asyncio.Event()
         self.entered.setdefault(sid, asyncio.Event()).set()
+        self.turn_running = True
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         await response.write(f"data: {json.dumps(PARTIAL)}\n\n".encode())
         await self.released.setdefault(sid, asyncio.Event()).wait()
         if self.abort_on_interrupt:
+            self.turn_running = False
             request.transport.abort()
             return response
         ending = (self.first_pass_result or self.final_event) if self.calls == 1 else self.final_event
         if ending:
             await response.write(f"data: {json.dumps(ending)}\n\n".encode())
         await response.write_eof()
+        self.turn_running = False
         return response
 
     async def _interrupt(self, request: web.Request) -> web.Response:
@@ -85,7 +97,14 @@ class FakeMind:
         gate, answer = self.interrupt_gate, self.interrupt_answer
         if self.scripted:
             gate, answer = self.scripted.pop(0)
-        if self.ends_on_interrupt:
+        if answer is None:
+            # As a real per-turn harness answers: a held-open turn is
+            # stopped; with no turn running there is nothing to stop, and
+            # the mind says so rather than claiming a stop.
+            answer = ({"ok": True, "message": "interrupted"}
+                      if self.turn_running else
+                      {"ok": True, "message": "nothing_running"})
+        if self.ends_on_interrupt and answer.get("message") != "nothing_running":
             self.released.setdefault(sid, asyncio.Event()).set()
         if gate is not None:
             await gate.wait()
