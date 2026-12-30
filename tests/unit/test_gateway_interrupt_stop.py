@@ -688,6 +688,80 @@ async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monk
     assert row["resend_content"] is not None
 
 
+async def test_a_stop_that_does_not_stand_puts_the_owed_re_send_back_on_the_row(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2: the boundary clears the owed re-send before the stop
+    # is weighed, because the clear is the write that makes the stop true on
+    # the row. When the mind refuses the credential and the stop does not
+    # stand, the turn goes on as the re-send it was — and the debt must be
+    # back on the row before that re-send runs, or a gateway restarted during
+    # it sends nothing on resume and the message is never answered, with
+    # nothing said.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_status = 401
+    refuse = asyncio.Event()
+    mind.scripted = [(refuse, {"error": "unauthorized"})]
+    answer = {"type": "result", "is_error": False, "result": "the whole answer"}
+    mind.final_event = answer
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Pass one runs to its overflow; the replacement holds with the debt owed.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked while the conversation is being replaced: the
+    # replacement runs under the turn's lock, so the stop is of the turn and
+    # is recorded, and the mind's answer is held here — in flight.
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    release.set()
+    # The boundary runs: it clears the debt, then waits for the stop's answer.
+    row = {}
+    for _ in range(100):
+        row = await gateway._get_row(session["id"])
+        if row["resend_content"] is None:
+            break
+        await asyncio.sleep(0.05)
+    assert row["resend_content"] is None
+    # The mind refuses the credential: the request is withdrawn, the stop did
+    # not stand, and the turn goes on as the re-send it was.
+    refuse.set()
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await asyncio.wait_for(stop, 5)
+    # The re-send opens, and the debt is back on the row while it runs.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls == 2
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is not None
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1] == answer
+    assert not events[-1].get("stopped_on_request")
+    # The re-send got its answer: the debt is settled, as any re-send's is.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
+
+
 async def test_a_stop_asked_before_the_overflow_result_is_read_stops_the_turn_at_the_boundary(
         gateway, mind, monkeypatch):
     session = await _session(gateway)

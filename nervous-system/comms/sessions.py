@@ -3139,6 +3139,40 @@ class SessionManager:
                                 turn["result"] = stopped
                                 yield stopped
                                 break
+                            # The stop did not stand: the mind refused the
+                            # gateway's credential, was unreachable, or never
+                            # answered within the wait, and its request is
+                            # withdrawn or discarded. The turn goes on as the
+                            # re-send it was, and the debt is put back on the
+                            # row before it does: the clear above was the
+                            # write that made the stop true on the row while
+                            # the stop was weighed, and a gateway restarted
+                            # during a re-send whose debt was already off
+                            # sends nothing on resume — the message is never
+                            # answered, with nothing said (PR 501 Minor 2). A
+                            # restore that fails every time still propagates:
+                            # the turn ends as the failure it is, loudly.
+                            if follow.get("resend"):
+                                for _attempt in range(3):
+                                    try:
+                                        await _update_session(
+                                            session_id,
+                                            resend_content=follow["content"],
+                                            resend_images=(
+                                                json.dumps(follow["images"])
+                                                if follow.get("images") else None),
+                                            resend_goal_rounds=follow.get("goal_rounds"),
+                                            resend_dispatched_at=None,
+                                        )
+                                        break
+                                    except Exception:
+                                        if _attempt == 2:
+                                            raise
+                                        log.warning(
+                                            "restore of the owed re-send for "
+                                            "session %s refused (attempt %d); "
+                                            "retrying", session_id, _attempt + 1)
+                                        await asyncio.sleep(0.05 * (_attempt + 1))
                         # A request to stop belongs to the pass it was asked
                         # of. A replacement pass (rotation, overflow re-send,
                         # next goal round) is a different turn and starts
