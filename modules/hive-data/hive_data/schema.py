@@ -554,7 +554,7 @@ async def verify(connection: Any) -> None:
     outcome_checks = await connection.fetch(
         "SELECT t.relname AS table_name, c.conname, "
         "pg_catalog.pg_get_constraintdef(c.oid) AS definition, "
-        "bool_or(a.attname = 'outcome') AS touches_outcome "
+        "a.attname AS referenced_column "
         "FROM pg_catalog.pg_constraint c "
         "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
         "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
@@ -565,19 +565,24 @@ async def verify(connection: Any) -> None:
         "ON a.attrelid = c.conrelid AND a.attnum = d.objsubid "
         "WHERE n.nspname = 'core' "
         "AND t.relname IN ('session_stops', 'session_wakes') "
-        "AND c.contype = 'c' "
-        "GROUP BY t.relname, c.conname, c.oid")
+        "AND c.contype = 'c'")
     # Only the checks on the outcome column itself are weighed, and a check
     # allows 'stopped' when its value list holds it or lists no values at
     # all. A substring match over every check on the table passed a narrow
     # outcome check beside another check that merely mentioned the word,
     # and refused a table carrying no outcome check at all — which allows
     # everything, 'stopped' included (PR 501 Nit 3).
-    outcome_by_table: dict[str, list[str]] = {}
+    definitions: dict[tuple[str, str], str] = {}
+    touches_outcome: set[tuple[str, str]] = set()
     for row in outcome_checks:
-        if row["touches_outcome"]:
-            outcome_by_table.setdefault(
-                row["table_name"], []).append(row["definition"])
+        key = (row["table_name"], row["conname"])
+        definitions[key] = row["definition"]
+        if row["referenced_column"] == "outcome":
+            touches_outcome.add(key)
+    outcome_by_table: dict[str, list[str]] = {}
+    for key, definition in definitions.items():
+        if key in touches_outcome:
+            outcome_by_table.setdefault(key[0], []).append(definition)
     narrow_outcome = sorted(
         f"core.{table}" for table in ("session_stops", "session_wakes")
         if not all(_outcome_check_allows_stopped(definition)
