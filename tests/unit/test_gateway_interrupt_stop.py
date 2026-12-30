@@ -524,6 +524,41 @@ async def test_a_turn_refused_at_the_credential_leaves_the_rows_thread_alone(
     assert row["harness_sid"] == "valid-thread"
 
 
+async def test_a_turn_cancelled_at_the_credential_leaves_the_rows_thread_alone(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 1, the edges' completion: a cancel lands while the
+    # credential lookup is suspended — a websocket or SSE disconnect, a
+    # gateway shutdown — and CancelledError is a BaseException, not an
+    # Exception. The guard must take it too: a turn cancelled before the
+    # mind took it was never taken by the mind either, and the ending's
+    # clear must not read it as taken and wipe the row's previous thread,
+    # silently, so the next message opens a fresh one with nothing behind
+    # it.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+    hold = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held_credential(*args, **kwargs):
+        hold.set()
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(gateway, "_mind_auth_headers_for_session",
+                        held_credential)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(hold.wait(), 5)
+    # The consumer walks away while the lookup is suspended.
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    release.set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
+
+
 async def test_an_interrupt_the_mind_did_not_carry_out_does_not_make_a_later_drop_read_as_a_stop(
         gateway, mind):
     session = await _session(gateway)

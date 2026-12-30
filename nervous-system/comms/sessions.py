@@ -3676,11 +3676,17 @@ class SessionManager:
             # and the mind never took the turn. Marking it unaccepted keeps
             # the row's thread, which belongs to the previous completed turn:
             # a turn the mind never took clears nothing (PR 501 Major 1).
+            # The guard takes BaseException, not only Exception: the lookup
+            # suspends on the broker and key reads, and a cancel landing
+            # there — a websocket or SSE disconnect, a gateway shutdown —
+            # arrives as CancelledError, which is a BaseException. The turn
+            # it ends was never taken by the mind either, and the same
+            # invariant holds for it (PR 501 Major 1, the edges' completion).
             try:
                 headers = await self._mind_auth_headers_for_session(
                     session_id, mind_id
                 )
-            except Exception:
+            except BaseException:
                 outcome["unaccepted"] = True
                 raise
             try:
