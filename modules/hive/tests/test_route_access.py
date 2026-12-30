@@ -1286,13 +1286,14 @@ def test_the_board_door_reads_fresh_on_every_request_not_once_per_key(builtin_co
 
 async def test_the_access_middleware_clears_the_per_request_state_it_is_given():
     """Nit: the access middleware resets its own per-request variables at
-    the start and the end of every request; the console hands it the board
-    door's memo reset beside them, so a server that serves several
-    requests in the caller's own task — an in-process ASGI client — cannot
-    carry one request's state into the next. The contract is proved here
-    on a bare app, where the request runs in this task: the state the
-    request sets is cleared by the middleware's end, and the second
-    request starts with none of the first's."""
+    the end of every request, in the finally that runs on every exit path;
+    the console hands it the board door's memo reset beside them, so a
+    server that serves several requests in the caller's own task — an
+    in-process ASGI client — cannot carry one request's state into the
+    next. The contract is proved here on a bare app, where the request
+    runs in this task: the state the request sets is cleared by the
+    middleware's end, and the second request starts with none of the
+    first's."""
     import contextvars
 
     import httpx

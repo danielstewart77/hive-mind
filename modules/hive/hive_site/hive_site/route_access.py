@@ -464,11 +464,15 @@ class AccessMiddleware:
                  resets: Iterable[Callable[[], None]] = ()):
         self.app = app
         self.table = table
-        #: Callables the app hands the middleware to clear at the start of
-        #: every request and again at its end — per-request state the app
-        #: owns and this module knows nothing of, the console's board-door
-        #: memo among them. A server that serves several requests in one
-        #: task would otherwise carry one request's state into the next.
+        #: Callables the app hands the middleware to clear at the end of
+        #: every request — per-request state the app owns and this module
+        #: knows nothing of, the console's board-door memo among them. The
+        #: clear sits in the ``finally``, so it runs on every exit path,
+        #: exceptions and cancellation included: every request leaves the
+        #: context as it found it, and a server that serves several
+        #: requests in one task starts each from what the previous one's
+        #: finally left. Nothing at a request's start needs clearing,
+        #: because no request path leaves anything there.
         self.resets = tuple(resets)
 
     def _match(self, scope) -> tuple[BaseRoute | None, dict]:
@@ -486,8 +490,6 @@ class AccessMiddleware:
             return
         acting = _ACTING.set(None)
         acting_key_token = _ACTING_KEY.set(None)
-        for reset in self.resets:
-            reset()
         try:
             await self._serve(scope, receive, send)
         finally:

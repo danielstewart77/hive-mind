@@ -172,11 +172,11 @@ BOARD_NO_READ_ACCESS = (
 #: request's task owns. A server that runs each request in a task of its
 #: own — which uvicorn does — lets the memo die with the task: the next
 #: request is a new task whose memo starts empty. The middleware also
-#: clears it at the start and the end of every request
-#: (``reset_door_memo``), so a server that serves several requests in one
-#: task — an in-process client — cannot carry one request's memo into the
-#: next either: a taken-away decision is still refused on the very next
-#: attempt (requirement 7). Nothing is cached between requests.
+#: clears it at the end of every request (``reset_door_memo``), in the
+#: finally that runs on every exit path, so a server that serves several
+#: requests in one task — an in-process client — cannot carry one request's
+#: memo into the next either: a taken-away decision is still refused on the
+#: very next attempt (requirement 7). Nothing is cached between requests.
 _DOOR_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "hive_board_door_memo", default=None)
 
@@ -192,11 +192,12 @@ def _door_memo() -> dict:
 def reset_door_memo() -> None:
     """Clear the board door's per-request memo.
 
-    The access middleware calls this at the start and the end of every
-    request, beside its own per-request variables: without it a server
-    that serves several requests in one task would carry one request's
-    lookup into the next, and an access given or taken away between them
-    would be answered from the stale record."""
+    The access middleware calls this at the end of every request, in the
+    finally that runs on every exit path, beside its own per-request
+    variables: without it a server that serves several requests in one
+    task would carry one request's lookup into the next, and an access
+    given or taken away between them would be answered from the stale
+    record."""
     _DOOR_MEMO.set(None)
 
 
