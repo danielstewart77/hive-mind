@@ -375,3 +375,38 @@ def test_the_nav_links_the_groups_page_for_admins_alone(monkeypatch):
 
     assert 'href="/access"' in daniel.get("/overview").text
     assert 'href="/access"' not in sloan.get("/overview").text
+
+
+def test_a_mind_that_changes_owner_keeps_its_access_and_reads_its_new_owner_s_board(monkeypatch):
+    """Requirement 11: a mind that changes owner keeps its access and
+    anything taken away from it — the record is filed under the mind's id —
+    and then reads its new owner's board."""
+    from hive_data import core
+
+    a_mind_with_a_key("a-reader-key", name="reader", owner="sloan")
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    given = sloan.put("/api/minds/id-reader/access/read-the-board",
+                      json={"decision": "given"})
+    assert given.status_code == 200, given.text
+
+    # The owner moves, as the gateway records it on the mind's row.
+    row = testing.run(core.get_mind("id-reader"))
+    testing.run(core.upsert_mind(
+        mind_id="id-reader", name=row["name"],
+        gateway_url=row["gateway_url"], model=row["model"],
+        harness=row["harness"], registered_at=row["registered_at"],
+        last_seen=row["last_seen"], owner="daniel"))
+
+    daniel = _client(monkeypatch, admin=True)
+    kept = daniel.get("/api/minds/id-reader/access").json()
+    assert kept["owner"] == "daniel"
+    assert kept["accesses"][0]["has"] is True
+
+    # And the mind's own key now reads its new owner's board.
+    item_id = daniel.post("/api/kanban/epics",
+                          json={"title": "On daniel's board"}).json()["id"]
+    mind = TestClient(main_mod.app)
+    listing = mind.get("/api/kanban/data",
+                       headers={"Authorization": "Bearer a-reader-key"})
+    assert listing.status_code == 200, listing.text
+    assert [row["id"] for row in listing.json()["epics"]] == [item_id]
