@@ -987,6 +987,7 @@ window.addEventListener("DOMContentLoaded", async function () {
             if (entry.taken_away) sources.push("taken away from this Mind alone, which beats every role and group it has");
             if (entry.given) sources.push("given to this Mind singly");
             (entry.groups || []).forEach(function (g) { sources.push("through the group " + g.name); });
+            (entry.roles || []).forEach(function (r) { sources.push("through the role " + r.name); });
             if (!sources.length) sources.push("has no access, and holds no role that opens one");
             const buttons = [];
             if (!entry.taken_away) buttons.push('<button class="button button-quiet" type="button" data-access-action="take" data-access="' + h.escapeHtml(entry.access) + '">Take away from this Mind</button>');

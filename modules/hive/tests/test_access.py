@@ -410,3 +410,31 @@ def test_a_mind_that_changes_owner_keeps_its_access_and_reads_its_new_owner_s_bo
                        headers={"Authorization": "Bearer a-reader-key"})
     assert listing.status_code == 200, listing.text
     assert [row["id"] for row in listing.json()["epics"]] == [item_id]
+
+
+def test_a_mind_reading_through_a_role_is_told_it_has_the_access_and_through_which_role(monkeypatch):
+    """Requirement 16 names a role first among the sources of an access,
+    and requirement 8 says the role opens the board: a mind under role
+    management holding board-planner, with no single decision and in no
+    group, reads the board through that role, and its access read says so —
+    it has read the board and through the role — never that it holds no
+    role that opens one. The access read and the board's door agree."""
+    a_mind_with_a_key("a-planner-key", name="planner-mind", owner="sloan")
+    give_role("planner-mind", "board-planner")
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    # The door lets the mind read the board through the role.
+    mind = TestClient(main_mod.app)
+    board = mind.get("/api/kanban/data",
+                     headers={"Authorization": "Bearer a-planner-key"})
+    assert board.status_code == 200, board.text
+
+    # And the access read names the role as the source, not "no role".
+    shown = sloan.get("/api/minds/id-planner-mind/access").json()
+    entry = next(a for a in shown["accesses"]
+                 if a["access"] == "read-the-board")
+    assert entry["has"] is True
+    assert [r["slug"] for r in entry["roles"]] == ["board-planner"]
+    assert entry["given"] is False
+    assert entry["taken_away"] is False
+    assert entry["groups"] == []

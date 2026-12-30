@@ -5812,27 +5812,55 @@ async def access_page(request: Request):
     return await _console_page(request, "access.html")
 
 
+#: The roles that open each access at the board's door (feature 2.52,
+#: requirement 16): read the board is opened by the planner and push
+#: roles — the same roles the board's read bearers admit — so a mind's
+#: access read names them beside the groups and the single decision. The
+#: access record itself reads no roles; the door weighs them, and this
+#: read weighs them the same way.
+_ACCESS_OPENING_ROLES = {
+    hive_data.access_grants.READ_THE_BOARD: (
+        console_access.BOARD_PLANNER_ROLE, console_access.BOARD_PUSH_ROLE),
+}
+
+
 @app.get("/api/minds/{mind_id}/access")
 async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
     """Every access on the hive's list and how this mind has it: given
-    singly, through which groups, or taken away from it singly, which
-    beats everything else (requirement 16). The mind's groups are named
-    with their ids, so its owner can take it out of one."""
+    singly, through which groups, through which roles that open it, or
+    taken away from it singly, which beats everything else (requirement
+    16). The mind's groups are named with their ids, so its owner can take
+    it out of one.
+
+    A role is a source of an access here exactly as the board's door treats
+    it: read the board is opened by the planner and push roles, held
+    directly or through a group, so a mind reading through a role is told
+    it has the access and through which role — not that it holds no role
+    that opens one. The access record itself reads no roles; this read
+    weighs the record against the roles the way the door does.
+    """
     mind = await _access_mind(mind_id)
     _access_may_act(actor, mind)
     holder = str(mind["mind_id"])
     from hive_data import roles as hive_roles
+    held = await store.roles_of(holder)
     accesses = []
     for name in hive_data.access_grants.ACCESSES:
         answer = await store.access_of(holder, name)
+        opening = [r for r in held
+                   if r["slug"] in _ACCESS_OPENING_ROLES.get(name, ())]
+        has = (not answer["taken_away"]
+               and bool(answer["given"] or answer["groups"] or opening))
         accesses.append({
             "access": name,
-            "has": answer["has"],
+            "has": has,
             "given": answer["given"],
             "taken_away": answer["taken_away"],
             "decision": ("taken-away" if answer["taken_away"]
                          else "given" if answer["given"] else None),
             "groups": answer["groups"],
+            "roles": [{"id": r["id"], "slug": r["slug"], "name": r["name"]}
+                      for r in opening],
         })
     return {"mind_id": holder, "mind": mind["name"],
             "owner": mind.get("owner"),
