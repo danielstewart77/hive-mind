@@ -316,3 +316,38 @@ async def test_a_failed_read_of_the_record_is_raised_not_answered_as_no_access(c
         # running it whole restores the dropped table and changes nothing
         # else.
         await inspector.execute(step)
+
+async def test_access_of_reads_the_decision_and_the_groups_in_one_statement(connected, monkeypatch):
+    """The answer cannot mix a taken-away decision with the state before
+    it: the single decision and the group holdings are read in one
+    statement, so a decision written while the question is being asked
+    cannot split the answer. What went out is the assertion — one read,
+    not two — and the answer is still the true one."""
+    from hive_data import access_grants
+
+    group = await access_grants.create_group(f"One Read {_tag()}")
+    gid = group["row"]["id"]
+    mind = f"mind-{_tag()}"
+    await access_grants.add_member(gid, mind)
+    await access_grants.give_group_access(gid, "read-the-board")
+
+    statements = []
+    real_fetch = access_grants._fetch
+    real_one = access_grants._fetch_one
+
+    async def recording_fetch(unit, sql, *args):
+        statements.append(sql)
+        return await real_fetch(unit, sql, *args)
+
+    async def recording_one(unit, sql, *args):
+        statements.append(sql)
+        return await real_one(unit, sql, *args)
+
+    monkeypatch.setattr(access_grants, "_fetch", recording_fetch)
+    monkeypatch.setattr(access_grants, "_fetch_one", recording_one)
+    answer = await access_grants.access_of(mind, "read-the-board")
+
+    assert len(statements) == 1, statements
+    assert answer["has"] is True
+    assert answer["taken_away"] is False
+    assert [g["id"] for g in answer["groups"]] == [gid]

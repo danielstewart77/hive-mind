@@ -535,23 +535,42 @@ async def access_of(mind_id: str, access: str, *,
     the group rows themselves; `has` is the answer — given singly or
     through a group, unless taken away from this one mind. Read fresh on
     every call; nothing is cached.
+
+    The single decision and the group holdings are read in ONE statement,
+    so the answer cannot mix a decision written mid-read with the state
+    before it: a taken-away decision landed while this question was being
+    asked is either in the answer or not in it, and the next question
+    reads whatever stands then.
     """
     mind = _mind_id(mind_id)
     acc = _access(access)
-    decision = await _fetch_one(
-        unit, f'SELECT "state" FROM {qualified(MIND_ACCESS)} '
-        'WHERE "mind_id" = $1 AND "access" = $2', mind, acc)
-    state = decision["state"] if decision else None
-    if state == TAKEN_AWAY:
-        return {"mind_id": mind, "access": acc, "taken_away": True,
-                "given": False, "groups": [], "has": False}
-    groups = await _fetch(
-        unit, f"SELECT {_group_columns('g')} "
+    rows = await _fetch(
+        unit,
+        f"SELECT 'decision' AS \"kind\", ma.\"state\" AS \"state\", "
+        f"NULL::bigint AS \"group_id\", NULL::text AS \"group_name\", "
+        f"NULL::double precision AS \"created_at\" "
+        f"FROM {qualified(MIND_ACCESS)} AS ma "
+        'WHERE ma."mind_id" = $1 AND ma."access" = $2 '
+        "UNION ALL "
+        f"SELECT 'group', NULL::text, g.\"id\", g.\"name\", g.\"created_at\" "
         f"FROM {qualified(GROUPS)} AS g "
         f"JOIN {qualified(MEMBERS)} AS m ON m.\"group_id\" = g.\"id\" "
         f"JOIN {qualified(GROUP_ACCESS)} AS ga ON ga.\"group_id\" = g.\"id\" "
         'WHERE m."mind_id" = $1 AND ga."access" = $2 '
-        'ORDER BY lower(g."name"), g."id"', mind, acc)
+        "ORDER BY 1",
+        mind, acc)
+    state = None
+    groups: list[Row] = []
+    for row in rows:
+        if row["kind"] == "decision":
+            state = row["state"]
+        else:
+            groups.append({"id": row["group_id"], "name": row["group_name"],
+                           "created_at": row["created_at"]})
+    groups.sort(key=lambda g: (str(g["name"]).lower(), g["id"]))
+    if state == TAKEN_AWAY:
+        return {"mind_id": mind, "access": acc, "taken_away": True,
+                "given": False, "groups": [], "has": False}
     given = state == GIVEN
     return {"mind_id": mind, "access": acc, "taken_away": False,
             "given": given, "groups": groups,
