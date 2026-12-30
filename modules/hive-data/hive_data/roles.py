@@ -258,7 +258,12 @@ async def roles_of(mind_id: str, *, unit: Unit | None = None) -> list[Row]:
         return rows
     held = await _holdings(unit, mind_id, [row["id"] for row in rows])
     for row in rows:
-        row["held"] = held.get(row["id"], {"direct": False, "groups": []})
+        if row["slug"] == GENERAL:
+            # The general role is never stored against a mind or a group:
+            # every managed mind holds it, directly and only that way.
+            row["held"] = {"direct": True, "groups": []}
+        else:
+            row["held"] = held.get(row["id"], {"direct": False, "groups": []})
     return rows
 
 
