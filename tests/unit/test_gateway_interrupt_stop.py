@@ -62,6 +62,11 @@ class FakeMind:
         self.interrupt_gate: asyncio.Event | None = None
         #: Answers handed out in order, each (gate or None, body); falls back to interrupt_answer.
         self.scripted: list[tuple[asyncio.Event | None, dict]] = []
+        #: Observer-only events (a codex thread mint, say) written before the
+        #: hold, after the partial answer.
+        self.mint_events: list[dict] = []
+        #: Visible events written after the mints, before the hold.
+        self.post_mint_events: list[dict] = []
         self.app = web.Application()
         self.app.router.add_post("/sessions/{sid}/message", self._message)
         self.app.router.add_post("/sessions/{sid}/interrupt", self._interrupt)
@@ -80,6 +85,10 @@ class FakeMind:
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         await response.write(f"data: {json.dumps(PARTIAL)}\n\n".encode())
+        for event in self.mint_events:
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+        for event in self.post_mint_events:
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
         await self.released.setdefault(sid, asyncio.Event()).wait()
         if self.abort_on_interrupt:
             self.turn_running = False
@@ -185,6 +194,87 @@ async def test_a_stream_that_ends_with_nothing_asked_of_it_ends_with_no_result_a
     mind.released.setdefault(session["id"], asyncio.Event()).set()
 
     assert await asyncio.wait_for(turn, 5) == [PARTIAL]
+
+
+async def test_a_stream_that_drops_after_the_turn_minted_its_thread_clears_the_durable_copy_itself(
+        gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 3: the turn mints a thread on its stream, then the stream
+    # ends with no result: the turn left that thread unfinished. The gateway
+    # that read the drop clears the durable copy itself — the adapter's
+    # report travels a second connection and can be lost, and a row keeping
+    # the dropped thread is the story 1072 failure a respawn then resumes.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-dropped"},
+                         "_observer_only": True}]
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The gateway reads the mint off the stream: the row holds the thread
+    # the turn is running on.
+    row = {}
+    for _ in range(100):
+        row = await gateway._get_row(session["id"])
+        if row.get("harness_sid") == "thread-dropped":
+            break
+        await asyncio.sleep(0.05)
+    assert row.get("harness_sid") == "thread-dropped"
+    # The stream ends with no result: a drop, not an ending.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events == [PARTIAL]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_turn_whose_consumer_walked_away_clears_the_thread_it_left_unfinished(
+        gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 3, the shape where the gateway's own stream never saw a
+    # drop: the consumer walks away mid-turn, the generator is closed, and
+    # the stream's drop paths never run. The shielded ending still clears
+    # the durable copy of the thread the turn left unfinished — the clear
+    # does not rest on the adapter's report, which can be lost.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-walked-away"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    # Pulling past the second visible event means the gateway has read the
+    # mint off the stream: the row holds the thread.
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-walked-away"
+    # The consumer goes away: the generator is closed mid-stream.
+    await agen.aclose()
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 3, the other half: the mind is down, the turn never took,
+    # and the thread on the row is the previous turn's — a completed one,
+    # not this turn's to drop. A drop that belonged to no thread clears
+    # nothing.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+    gateway._procs[session["id"]] = {"_mind_url": "http://127.0.0.1:9"}
+
+    events = await _turn(gateway, session["id"])
+
+    assert events[-1]["is_error"] is True
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
 
 
 async def test_an_interrupt_the_mind_did_not_carry_out_does_not_make_a_later_drop_read_as_a_stop(

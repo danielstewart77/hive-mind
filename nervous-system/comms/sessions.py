@@ -839,6 +839,13 @@ class SessionManager:
         #: A turn whose stream ends meanwhile waits for them, so a mind that
         #: died on its own as somebody pressed stop is not shown as a stop.
         self._interrupts_settling: dict[str, list[asyncio.Event]] = {}
+        #: The provider thread the session's current turn is running on, set
+        #: each time the pass mints one and at each pass's opening from the
+        #: row. A turn that ends without reading a result leaves the thread
+        #: unfinished, and `_finish_turn` clears the durable copy from this —
+        #: the clear does not rest on the adapter's report alone, which
+        #: travels a second connection and can be lost (PR 501 Minor 3).
+        self._turn_harness_thread: dict[str, str] = {}
         self._observer_queues: dict[str, set[asyncio.Queue]] = {}
         #: The hive-wide live view a dashboard reads. Text only, sequenced,
         #: and with an explicit notion of which conversations are producing —
@@ -3058,6 +3065,7 @@ class SessionManager:
                 self._interrupts_asked.pop(session_id, None)
                 self._interrupts_unconfirmed.pop(session_id, None)
                 self._turn_result_seen.pop(session_id, None)
+                self._turn_harness_thread.pop(session_id, None)
                 outcome: dict = {}
                 # Story 1067: a rotation — or a goal run continuing into its
                 # next round — is one turn seen from the outside, and a stop
@@ -3333,6 +3341,17 @@ class SessionManager:
         which was accepted and then failed to begin is told it died.
         """
         try:
+            # A turn that ends without reading a result left its thread
+            # unfinished exactly as a stop or a death does. The durable copy
+            # is cleared here — in the shielded ending, which runs even when
+            # the consumer walked away and the stream's own drop paths never
+            # ran — and not by the adapter's report alone: the report travels
+            # a second connection and can be lost, and a row keeping the
+            # dropped thread is the story 1072 failure a respawn then
+            # resumes (PR 501 Minor 3).
+            thread = self._turn_harness_thread.pop(session_id, None)
+            if thread and not turn.get("result"):
+                await self._clear_dropped_thread(session_id, thread)
             user_turn = turn.get("user_turn_id")
             if user_turn is not None and turn.get("unaccepted"):
                 # A wake is known by its ids, or, for one sent again after a
@@ -3595,6 +3614,13 @@ class SessionManager:
             # result is read, and a flag a previous pass left must not keep
             # it standing unconfirmed-free (PR 501 edges).
             self._turn_result_seen.pop(session_id, None)
+            # The thread this pass opens on is the row's, until the pass
+            # mints one. `_finish_turn` reads it back to clear the durable
+            # copy of a turn that ends without a result (PR 501 Minor 3).
+            if _harness_sid:
+                self._turn_harness_thread[session_id] = _harness_sid
+            else:
+                self._turn_harness_thread.pop(session_id, None)
             try:
                 async with aiohttp.ClientSession(read_bufsize=10 * 1024 * 1024) as http:
                     async with http.post(
@@ -3758,6 +3784,11 @@ class SessionManager:
                                     if thread_id:
                                         await self.set_harness_sid(session_id, thread_id)
                                         _harness_sid = thread_id
+                                        # The thread this turn is running on,
+                                        # for the ending's own clear (PR 501
+                                        # Minor 3): a turn that ends without
+                                        # a result leaves it unfinished.
+                                        self._turn_harness_thread[session_id] = thread_id
 
                             # Detect stale --resume
                             if (
@@ -3928,6 +3959,18 @@ class SessionManager:
                             # back after the settling wait — the mind carried
                             # nothing out, and the drop that followed is the
                             # drop it is (story 1058).
+                            #
+                            # A turn that ran on a thread and ended here left
+                            # that thread unfinished: the durable copy is
+                            # cleared by the gateway that read the drop
+                            # itself, before the settling wait and not by the
+                            # adapter's report alone — the report travels a
+                            # second connection and can be lost, and the row
+                            # keeping the dropped thread is the story 1072
+                            # failure a respawn then resumes (PR 501 Minor 3).
+                            if _harness_sid:
+                                await self._clear_dropped_thread(
+                                    session_id, _harness_sid)
                             if await self._take_interrupt_request(session_id,
                                                                   on_drop=True):
                                 stopped = self._stopped_on_request_event(session_id)
@@ -3944,6 +3987,13 @@ class SessionManager:
                 # beside the first.
                 if not _turn_events and outcome.get("unaccepted") is not False:
                     outcome["unaccepted"] = True
+                # As above: a turn the mind took and then lost left its
+                # thread unfinished, and the durable copy is cleared here —
+                # not by the adapter's report alone, which can be lost (PR
+                # 501 Minor 3). A turn the mind never took has no thread of
+                # this turn to clear.
+                if _harness_sid and outcome.get("unaccepted") is False:
+                    await self._clear_dropped_thread(session_id, _harness_sid)
                 # A request deferred by a nothing_running answer is taken back
                 # after the settling wait, as above: the transport that
                 # followed it is the drop it is, not the stop (story 1058).
@@ -5404,6 +5454,22 @@ class SessionManager:
             )
         await _update_session(session_id, harness_sid=value)
         return await self._session_dict(session_id)
+
+    async def _clear_dropped_thread(self, session_id: str,
+                                    thread_id: str) -> None:
+        """Clear the durable copy of a thread a turn left unfinished.
+
+        The clear names the thread the turn ran on, so a row that has moved
+        to a newer thread is left alone (story 1072). A row gone mid-turn is
+        the ordinary shape of an ended conversation, as it is for every write
+        in the loop: there is no durable copy left to clear.
+        """
+        try:
+            await self.set_harness_sid(session_id, None,
+                                       expected_thread=thread_id)
+        except ValueError:
+            log.info("the harness thread of session %s was dropped with its "
+                     "turn; the row is gone", session_id)
 
     async def kill_session(self, session_id: str) -> dict:
         """End a conversation: SIGTERM the process, then remove the row.
