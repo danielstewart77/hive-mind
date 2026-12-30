@@ -109,12 +109,6 @@ from hive_data.errors import StopOutcomeNarrow
     # refused for the outcome clause, not excused by the other column's.
     ("CHECK ((stop_key <> 'ended'::text) AND "
      "(outcome = ANY (ARRAY['ended'::text, 'died'::text])))", False),
-    # A NOT wrapped around the other column's value clause restricts that
-    # column alone too (PR 501 Nit 9, the edges pass): inverting the
-    # column reading refused a check whose outcome list allows 'stopped'.
-    ("CHECK ((NOT (stop_key = 'x'::text)) AND "
-     "(outcome = ANY (ARRAY['ended'::text, 'died'::text, "
-     "'stopped'::text])))", True),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):

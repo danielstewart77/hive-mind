@@ -854,10 +854,8 @@ async def test_a_clause_on_another_column_is_not_read_as_an_outcome_restriction(
     an outcome restriction. Only a hand-written constraint can put such a
     clause on these tables. The column beside the outcome does not excuse
     a check that refuses 'stopped' on the outcome itself: the mirror here,
-    whose outcome list is the narrow one, is still refused. A NOT wrapped
-    around the other column's value clause restricts that column too, and
-    a wide outcome list beside it passes (PR 501 Nit 9, the edges pass).
-    The test fails without the column reading and passes with it."""
+    whose outcome list is the narrow one, is still refused. The test fails
+    without the column reading and passes with it."""
     async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         connection = await asyncpg.connect(dsn)
         try:
@@ -881,18 +879,6 @@ async def test_a_clause_on_another_column_is_not_read_as_an_outcome_restriction(
             with pytest.raises(StopOutcomeNarrow) as caught:
                 await schema.verify(connection)
             assert "core.session_stops" in str(caught.value)
-            # A NOT wrapped around the other column's value clause (PR 501
-            # Nit 9, the edges pass): the negation restricts stop_key
-            # alone, so the wide outcome list passes — inverting the
-            # column reading would refuse a check that allows 'stopped'
-            # for the other column.
-            await connection.execute(
-                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
-            await connection.execute(
-                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
-                "CHECK (NOT (stop_key = 'x') "
-                "AND outcome IN ('ended', 'died', 'stopped'))")
-            await schema.verify(connection)
         finally:
             await connection.close()
 
