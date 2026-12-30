@@ -33,7 +33,13 @@ async def test_upgrade_enters_the_gateway_once_and_a_second_run_changes_nothing(
         await _sql(dsn, "INSERT INTO memory.credentials (holder, username, role, token_sha, created_at) "
                         "VALUES ('hive-comms', 'daniel', 'service', $1, 1)", access.digest(KEY))
         applied = (await migrate.apply(dsn))["applied"]
+        # The gateway step and the steps after it, then nothing but pull
+        # request 501's 0028_stop_outcome.sql, which merges before the
+        # access steps of feature 2.52, then the access steps closing the
+        # list: on this branch alone 27 is followed by 29, and once 501
+        # has merged 28 sits between them.
         assert applied[:5] == [23, 24, 25, 26, 27]
+        assert applied[5:-2] in ([], [28])
         assert applied[-2:] == [29, 30]
         rows = await _sql(dsn, "SELECT holder, role, token_sha FROM core.credentials "
                                "WHERE holder = 'hive-comms'")
