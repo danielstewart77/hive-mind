@@ -28,6 +28,7 @@ first operation against an unopened package is an error that says so.
 from __future__ import annotations
 
 from . import access
+from . import access_grants
 from . import board
 from . import core
 from .config import Settings, from_environment
@@ -70,7 +71,8 @@ __all__ = [
     "SchemaMismatch", "SequenceBehind", "Settings", "TimedOut",
     "TransactionAborted", "TransactionMisuse", "UNSET",
     "Unit", "Unreachable", "UnsettableColumn", "ValueRefused",
-    "WriteRejected", "board", "close", "connect", "conversation_lock",
+    "WriteRejected", "access_grants", "board", "close", "connect",
+    "conversation_lock",
     "core",
     "from_environment", "graph",
     "live_pool", "memory", "run", "settings_in_use", "staff", "tools",

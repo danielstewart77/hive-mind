@@ -156,6 +156,13 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "id", "skill", "submitted_by", "by_owner", "new_skill", "repository",
         "branch", "pr_number", "pr_url", "merged_at", "closed_at",
         "checked_at", "created_at"),
+    #: Access apart from roles (step 28, feature 2.52): one named thing a
+    #: mind may reach, given to a mind or to a group of minds, beside a
+    #: single decision per mind and access that beats both for that mind.
+    "board.mind_groups": ("id", "name", "created_at"),
+    "board.mind_group_members": ("group_id", "mind_id", "joined_at"),
+    "board.group_access": ("group_id", "access", "given_at"),
+    "board.mind_access": ("mind_id", "access", "state", "decided_at"),
     #: The chief of staff's ledger (step 6). Dotted like every schema
     #: after `core`.
     "staff.statuses": ("name",),
@@ -311,6 +318,7 @@ GENERATED: dict[str, frozenset[str]] = {
     "board.work_item_attachments": frozenset({"id"}),
     "board.roles": frozenset({"id"}),
     "board.skill_submissions": frozenset({"id"}),
+    "board.mind_groups": frozenset({"id"}),
     #: GENERATED ALWAYS (step 14): an item's ID is the database's to issue
     #: and nobody's to set, on a create or afterwards.
     "board.work_items": frozenset({"item_number"}),
