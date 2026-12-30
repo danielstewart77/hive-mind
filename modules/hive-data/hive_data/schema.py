@@ -527,14 +527,38 @@ _BESIDE_OUTCOME = re.compile(
     re.IGNORECASE)
 
 
+def _masked(clause: str) -> str:
+    """A clause with its string contents masked and the DISTINCT FROM
+    operators read as what they are (PR 501 Nit 5 of the re-review, Nit 8
+    of the re-review)."""
+    masked = re.sub(r"'[^']*'", "''", clause)
+    masked = re.sub(r"\bIS\s+NOT\s+DISTINCT\s+FROM\b", "IS", masked,
+                    flags=re.IGNORECASE)
+    masked = re.sub(r"\bIS\s+DISTINCT\s+FROM\b", "<>", masked,
+                    flags=re.IGNORECASE)
+    return masked
+
+
 def _outcome_clause_allows_stopped(clause: str) -> bool:
     """Whether one clause of a check allows the 'stopped' value."""
     clause = _strip_outer_parens(clause.strip())
     negates = re.match(r"NOT\s+", clause, re.IGNORECASE)
     if negates:
+        operand = clause[negates.end():]
+        # A NOT around a clause holding values and naming a column beside
+        # the outcome is still a clause on that column: the negation names
+        # no column of its own, and inverting the column reading refused a
+        # check whose outcome list allows 'stopped' (PR 501 Nit 9, the
+        # edges pass). The no-values forms keep the inversion below.
+        masked_operand = _masked(_strip_outer_parens(operand.strip()))
+        if (re.search(r"'[^']*'", operand)
+                and not re.search(r"\boutcome\b", masked_operand,
+                                  re.IGNORECASE)
+                and _BESIDE_OUTCOME.search(masked_operand)):
+            return True
         # NOT inverts its operand, whatever the operand joins: the check
         # allows 'stopped' when the negated expression does not.
-        return not _outcome_check_allows_stopped(clause[negates.end():])
+        return not _outcome_check_allows_stopped(operand)
     literals = re.findall(r"'([^']*)'", clause)
     if not literals:
         # A clause with no values restricts no outcome — except one that
@@ -560,11 +584,7 @@ def _outcome_clause_allows_stopped(clause: str) -> bool:
     # through the IS DISTINCT FROM reading — the substitution for the
     # operator as written is for text handed to the pattern judgement
     # that way, never for database text (PR 501 Nit 8).
-    masked = re.sub(r"'[^']*'", "''", clause)
-    masked = re.sub(r"\bIS\s+NOT\s+DISTINCT\s+FROM\b", "IS", masked,
-                    flags=re.IGNORECASE)
-    masked = re.sub(r"\bIS\s+DISTINCT\s+FROM\b", "<>", masked,
-                    flags=re.IGNORECASE)
+    masked = _masked(clause)
     # A clause naming a column beside the outcome — `stop_key <> 'stopped'`
     # beside an outcome list — restricts that column and not the outcome:
     # the insert supplies the other column's value, and read as an outcome
@@ -592,8 +612,8 @@ def _outcome_check_allows_stopped(definition: str) -> bool:
     definition does not turn every literal in every clause into an
     exclusion (PR 501 Nit 1 of the re-review). A clause naming a column
     beside the outcome restricts that column and not the outcome, and
-    allows it: the insert supplies that column's value (PR 501 Nit 9 of
-    the re-review).
+    allows it — whether or not a NOT wraps it: the insert supplies that
+    column's value (PR 501 Nit 9 of the re-review).
 
     It is the pattern judgement `verify` falls back to when the database
     cannot weigh a check against the outcome value alone; the database is
