@@ -59,10 +59,15 @@ MEMBERS = "board.mind_group_members"
 GROUP_ACCESS = "board.group_access"
 MIND_ACCESS = "board.mind_access"
 
+#: The first access on the hive's list: reading the board. The board's door
+#: (the console's `console_access`) names it; a mind given it, directly or
+#: through a group, reads its owner's board whatever its roles are.
+READ_THE_BOARD = "read-the-board"
+
 #: The accesses on the hive's list. The first and only name is reading the
 #: board; a name not on this list is refused here, in words, and never
 #: reaches the database. Adding a name is this line and nothing else.
-ACCESSES = ("read-the-board",)
+ACCESSES = (READ_THE_BOARD,)
 
 #: The two states a single decision can be in. "None" is not a state a row
 #: holds: no row is the third state, and clearing a decision is the delete.

@@ -920,10 +920,12 @@ def test_a_whole_list_replace_of_a_role_waits_for_whoever_holds_that_roles_lock(
 
 def test_a_mind_without_a_board_role_is_refused_and_a_person_s_key_is_no_mind_s(
         builtin_console):
-    """B15. A mind's own key opens the board only with a board role: a mind
-    holding the operator role alone is refused the board, a key nobody holds is
-    refused, and a person's key presented by a mind is refused. The planner role
-    does everything but delete."""
+    """B15. A mind's own key opens the board with a board role or with the
+    access given to it: a mind holding the operator role alone, given nothing,
+    is refused and told in plain words that it lacks access to read the board
+    (feature 2.52, requirement 6), a key nobody holds is refused, and a
+    person's key presented by a mind is refused the fixed answer. The planner
+    role does everything but delete."""
     import hashlib
     import time
 
@@ -936,7 +938,11 @@ def test_a_mind_without_a_board_role_is_refused_and_a_person_s_key_is_no_mind_s(
         token_sha=hashlib.sha256(b"a-persons-key").hexdigest(), created_at=time.time()))
     client = builtin_console.client()
 
-    for key in ("an-operator-key", "a-persons-key", "nobody-holds-this"):
+    operator = client.get("/api/kanban/data",
+                          headers={"Authorization": "Bearer an-operator-key"})
+    assert operator.status_code == 403, operator.text
+    assert "lacks access to read the board" in operator.json()["detail"]
+    for key in ("a-persons-key", "nobody-holds-this"):
         refused = client.get("/api/kanban/data", headers={"Authorization": f"Bearer {key}"})
         assert refused.status_code == 401, (key, refused.text)
 
@@ -950,3 +956,279 @@ def test_a_mind_without_a_board_role_is_refused_and_a_person_s_key_is_no_mind_s(
     run(core.revoke_credential("planner", time.time()))
     cut = client.get("/api/kanban/data", headers=planner)
     assert cut.status_code == 401, cut.text
+
+
+# ── the board's reads for a mind given the access (feature 2.52) ────────
+
+def _a_mind_with_a_key_only(key, name=None, owner="daniel"):
+    """A mind recorded with `key` as its own key in the one record of keys,
+    holding no roles at all and under no role management. The boundary stood
+    in for is only the hive's own database: recognition is the real one."""
+    import hashlib
+    import time
+
+    from hive_data import core
+
+    name = name or "mind-with-a-key-only"
+    mind_id = f"id-{name}"
+
+    async def _make():
+        await core.upsert_mind(mind_id=mind_id, name=name, gateway_url="http://x:1",
+                               model="m", harness="dsh", registered_at=1.0,
+                               last_seen=1.0, owner=owner)
+        await core.upsert_credential(
+            holder=name, username=owner, role="mind",
+            token_sha=hashlib.sha256(key.encode()).hexdigest(), created_at=time.time())
+
+    run(_make())
+    return name
+
+
+def _a_mind_given_read_the_board(key, name=None, owner="daniel"):
+    """A mind recorded with `key` as its own key, given read the board
+    directly. The boundary stood in for is only the hive's own database:
+    recognition is the real one."""
+    import hashlib
+    import time
+
+    from hive_data import access_grants, core
+
+    name = name or "mind-given-read-the-board"
+    mind_id = f"id-{name}"
+
+    async def _make():
+        await core.upsert_mind(mind_id=mind_id, name=name, gateway_url="http://x:1",
+                               model="m", harness="dsh", registered_at=1.0,
+                               last_seen=1.0, owner=owner)
+        await core.upsert_credential(
+            holder=name, username=owner, role="mind",
+            token_sha=hashlib.sha256(key.encode()).hexdigest(), created_at=time.time())
+        await access_grants.give_access(mind_id, access_grants.READ_THE_BOARD)
+
+    run(_make())
+    return name
+
+
+def test_a_mind_given_read_the_board_reads_its_owner_s_board_and_a_mind_given_nothing_is_told_so(
+        builtin_console):
+    """Protected behaviour 1: a mind given read the board reads its owner's
+    board; a mind given nothing, holding no role that opens the board, is
+    refused and told in plain words that it lacks access to read the board.
+
+    The access opens the reads on the mind's owner's board and nothing else:
+    the item its owner's board carries is there for it, and another person's
+    board is not.
+    """
+    _a_mind_given_read_the_board("a-reader-key", name="reader")
+    _a_mind_given_read_the_board("another-owner-s-reader", name="sloan-reader",
+                                 owner="sloan")
+    _a_mind_holding("operator", "an-operator-key", name="only-operator")
+    client = builtin_console.client()
+    reader = {"Authorization": "Bearer a-reader-key"}
+
+    # The owner's board, through the admin's own sign-in, so the item is on
+    # the board the mind's key names.
+    admin = builtin_console.admin()
+    epic_id = admin.post("/api/kanban/epics",
+                         json={"title": "On daniel's board"}).json()["id"]
+
+    listing = client.get("/api/kanban/data", headers=reader)
+    assert listing.status_code == 200, listing.text
+    assert [row["id"] for row in listing.json()["epics"]] == [epic_id]
+
+    numbers = client.get("/api/kanban/numbers", headers=reader)
+    assert numbers.status_code == 200, numbers.text
+
+    # Another person's board is not the reader's: the same key under another
+    # owner reads that owner's board, which carries none of this.
+    other = {"Authorization": "Bearer another-owner-s-reader"}
+    elsewhere = client.get("/api/kanban/data", headers=other)
+    assert elsewhere.status_code == 200, elsewhere.text
+    assert elsewhere.json()["epics"] == []
+
+    # A mind given nothing, holding no board role, is told it lacks access.
+    refused = client.get("/api/kanban/data",
+                         headers={"Authorization": "Bearer an-operator-key"})
+    assert refused.status_code == 403, refused.text
+    assert "lacks access to read the board" in refused.json()["detail"]
+
+
+def test_a_mind_whose_only_access_is_read_the_board_reads_the_files_and_is_refused_the_writes(
+        builtin_console):
+    """Protected behaviour 4: a mind whose only access is read the board
+    lists the board, reads an item's relations, descendants, numbers and
+    attached files, and is refused creating, updating, moving, attaching to
+    or deleting an item. The writes stay behind the board roles exactly as
+    they were."""
+    _a_mind_given_read_the_board("a-reading-mind", name="the-reader")
+    admin = builtin_console.admin()
+    epic_id = admin.post("/api/kanban/epics",
+                         json={"title": "Read only"}).json()["id"]
+    feature_id = admin.post("/api/kanban/features",
+                            json={"title": "Under it",
+                                  "epic_id": epic_id}).json()["id"]
+    kept = admin.post(f"/api/kanban/items/{feature_id}/attachments",
+                      files={"file": ("note.txt", b"kept", "text/plain")})
+    assert kept.status_code == 200, kept.text
+    attachment_id = kept.json()["id"]
+
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-reading-mind"}
+
+    assert client.get("/api/kanban/data", headers=mind).status_code == 200
+    assert client.get("/api/kanban/numbers", headers=mind).status_code == 200
+    relations = client.get(f"/api/kanban/relations/{feature_id}", headers=mind)
+    assert relations.status_code == 200, relations.text
+    descendants = client.get(f"/api/kanban/epics/{epic_id}/descendants",
+                             headers=mind)
+    assert descendants.status_code == 200, descendants.text
+    files = client.get(f"/api/kanban/items/{feature_id}/attachments",
+                       headers=mind)
+    assert files.status_code == 200, files.text
+    assert [row["id"] for row in files.json()] == [attachment_id]
+    download = client.get(
+        f"/api/kanban/items/{feature_id}/attachments/{attachment_id}",
+        headers=mind)
+    assert download.status_code == 200, download.text
+    assert download.content == b"kept"
+
+    for refused in (
+        client.post("/api/kanban/epics", json={"title": "No"}, headers=mind),
+        client.patch(f"/api/kanban/epics/{epic_id}", json={"title": "No"},
+                     headers=mind),
+        client.post(f"/api/kanban/items/{feature_id}/attachments",
+                    files={"file": ("more.txt", b"no", "text/plain")},
+                    headers=mind),
+        client.delete(f"/api/kanban/epics/{epic_id}", headers=mind),
+    ):
+        assert refused.status_code == 401, refused.text
+
+    after = client.get("/api/kanban/data", headers=mind).json()
+    assert [row["title"] for row in after["epics"]] == ["Read only"]
+    assert [row["title"] for row in after["features"]] == ["Under it"]
+
+
+def test_a_mind_given_read_the_board_through_a_group_has_it_and_loses_it_on_the_next_attempt(
+        builtin_console):
+    """Requirement 3 at the door: a mind in a group that was given an access
+    has it, and loses it on its very next attempt after leaving the group.
+    Nothing is restarted between the two requests."""
+    from hive_data import access_grants
+
+    _a_mind_with_a_key_only("a-group-reader", name="group-reader")
+    group_id = run(access_grants.create_group("Code minds"))["row"]["id"]
+    run(access_grants.give_group_access(group_id,
+                                        access_grants.READ_THE_BOARD))
+    run(access_grants.add_member(group_id, "id-group-reader"))
+
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-group-reader"}
+
+    holding = client.get("/api/kanban/data", headers=mind)
+    assert holding.status_code == 200, holding.text
+
+    run(access_grants.remove_member(group_id, "id-group-reader"))
+    left = client.get("/api/kanban/data", headers=mind)
+    assert left.status_code == 403, left.text
+    assert "lacks access to read the board" in left.json()["detail"]
+
+
+def test_a_single_access_taken_away_from_a_planner_refuses_the_whole_board_while_the_group_mate_keeps_it(
+        builtin_console):
+    """Protected behaviour 6 at the door: a single access taken away from one
+    mind stays refused for that mind even though its role or its group gives
+    it, and the other minds in that group keep it. A planner with the access
+    taken away is refused the reads and the writes alike, because a write
+    answers with the item's content, and is told it was taken away; a mind in
+    the same group with no role of its own keeps the access."""
+    from hive_data import access_grants
+
+    _a_mind_holding("board-planner", "a-taken-planner", name="taken-planner")
+    _a_mind_with_a_key_only("a-group-mate", name="group-mate")
+    group_id = run(access_grants.create_group("Board readers"))["row"]["id"]
+    run(access_grants.give_group_access(group_id,
+                                        access_grants.READ_THE_BOARD))
+    run(access_grants.add_member(group_id, "id-taken-planner"))
+    run(access_grants.add_member(group_id, "id-group-mate"))
+    run(access_grants.take_access_away(
+        "id-taken-planner", access_grants.READ_THE_BOARD))
+
+    client = builtin_console.client()
+    planner = {"Authorization": "Bearer a-taken-planner"}
+    mate = {"Authorization": "Bearer a-group-mate"}
+
+    read = client.get("/api/kanban/data", headers=planner)
+    assert read.status_code == 403, read.text
+    assert "taken away from this mind" in read.json()["detail"]
+
+    write = client.post("/api/kanban/epics", json={"title": "No"},
+                        headers=planner)
+    assert write.status_code == 403, write.text
+    assert "taken away from this mind" in write.json()["detail"]
+
+    kept = client.get("/api/kanban/data", headers=mate)
+    assert kept.status_code == 200, kept.text
+
+
+def test_a_failed_lookup_refuses_every_mind_role_or_not_and_is_recorded(
+        builtin_console, monkeypatch):
+    """Requirement 12: when the hive cannot look up a mind's access or its
+    board roles, the mind is refused on reads and writes alike, told the
+    lookup failed, and the failure is written to the console's log and shown
+    on the hive errors page. It is never let in by default and never refused
+    silently as if it simply had no access — a role or an access does not
+    save a mind whose lookup failed."""
+    import hive_data
+    import hive_logging
+    from hive_data import access_grants
+
+    _a_mind_holding("board-planner", "a-planner-on-failure",
+                    name="failure-planner")
+    _a_mind_given_read_the_board("a-reader-on-failure", name="failure-reader")
+
+    def _lookup_failed(*args, **kwargs):
+        raise hive_data.SchemaMismatch("the record could not be read")
+
+    monkeypatch.setattr(access_grants, "access_of", _lookup_failed)
+    client = builtin_console.client()
+    planner = {"Authorization": "Bearer a-planner-on-failure"}
+    reader = {"Authorization": "Bearer a-reader-on-failure"}
+
+    for headers in (planner, reader):
+        read = client.get("/api/kanban/data", headers=headers)
+        assert read.status_code == 503, read.text
+        assert "could not look up" in read.json()["detail"]
+        write = client.post("/api/kanban/epics", json={"title": "No"},
+                            headers=headers)
+        assert write.status_code == 503, write.text
+        assert "could not look up" in write.json()["detail"]
+
+    # A key that is not a live mind's never reaches the lookup and keeps the
+    # fixed answer.
+    unknown = client.get("/api/kanban/data",
+                         headers={"Authorization": "Bearer nobody-holds-this"})
+    assert unknown.status_code == 401, unknown.text
+
+    errors = hive_logging.recent_errors()["errors"]
+    assert any("board access lookup failed" in item["message"]
+               for item in errors)
+
+
+def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
+    """The board's reads carry the third bearer; no write does. A mind given
+    read the board reaches the reads and nothing else on the board, read off
+    the table itself (feature 2.52, story 1126)."""
+    carrying = {
+        f"{method} {path}"
+        for (method, path), rule in console_access.TABLE.rules.items()
+        if console_access.BOARD_READ in rule.bearers
+    }
+
+    assert carrying == {
+        "GET /api/kanban/data",
+        "GET /api/kanban/numbers",
+        "GET /api/kanban/relations/{record_id}",
+        "GET /api/kanban/{kind}/{record_id}/descendants",
+        "GET /api/kanban/items/{record_id}/attachments",
+        "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
+    }

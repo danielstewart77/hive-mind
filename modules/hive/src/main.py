@@ -996,6 +996,7 @@ async def kanban_backlog_page(request: Request):
 _BEARER_USERS = {
     console_access.BOARD: "board-bearer",
     console_access.BOARD_PLANNER: "board-planner-bearer",
+    console_access.BOARD_READ: "board-read-bearer",
     console_access.ROLES: "roles-bearer",
     console_access.KEY_MIGRATION: "key-migration-operator",
 }

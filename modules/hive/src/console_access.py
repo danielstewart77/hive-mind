@@ -145,11 +145,106 @@ def _holding(*slugs: str):
     return recognise
 
 
+#: The words the board's door gives when it refuses a mind, so the mind is
+#: told what it lacks or what failed. A refusal is never silent (Daniel,
+#: 29 November 2026): the same words go to the console's log and, through
+#: the logger, to the hive errors page.
+BOARD_LOOKUP_FAILED = (
+    "the hive could not look up this mind's board roles and its access, so "
+    "the board is refused; the failure is logged and shown on the hive "
+    "errors page")
+BOARD_TAKEN_AWAY = (
+    "read the board was taken away from this mind, so the whole board is "
+    "refused to it, reading and writing alike")
+BOARD_NO_READ_ACCESS = (
+    "this mind lacks access to read the board")
+
+
+async def _board_door(presented: str, slugs: tuple[str, ...], *,
+                      reads: bool) -> str | None:
+    """The board's door for one presented key, shared by its three bearers.
+
+    The key is recognised from the one record of keys in the hive database,
+    on this request and never remembered. Then the mind's roles and its
+    access to read the board are read from the hive database too: a taken-
+    away decision is checked before roles and groups and beats both, so a
+    mind from which read the board was taken away is refused the whole
+    board, writing included, even where a role or a group gives it. A role
+    opens the door as it always did; a mind with the access and no role
+    opens the reads when `reads` is set, and nothing else.
+
+    A failure to read either is refused loudly: the mind is told the lookup
+    failed and never let in by default, the failure is written to the
+    console's log and to the hive errors page, and it is never turned into
+    "no access". A key that is not a live mind's keeps the table's one
+    fixed answer, which every surface gives word for word.
+    """
+    import hashlib
+    import logging
+
+    from hive_data import access_grants, core, roles
+    from route_access import BearerRefused
+
+    value = str(presented or "").strip()
+    if not value:
+        return None
+    try:
+        row = await core.credential_for_token(
+            hashlib.sha256(value.encode("utf-8")).hexdigest())
+        if row is None or str(row["role"] or "") != "mind":
+            return None
+        mind = await core.get_mind_by_id_or_name(str(row["holder"]))
+        if not mind:
+            return None
+    except Exception:  # noqa: BLE001 - a key that cannot be read admits nobody
+        return None
+    try:
+        held = {r["slug"] for r in await roles.roles_of(mind["mind_id"])}
+        answer = await access_grants.access_of(
+            mind["mind_id"], access_grants.READ_THE_BOARD)
+    except Exception as exc:  # noqa: BLE001 - said, never silent, never "no access"
+        logging.getLogger("hive-control-plane").error(
+            "board access lookup failed for mind %s: %s",
+            mind["name"], exc, exc_info=True)
+        raise BearerRefused(BOARD_LOOKUP_FAILED, status=503) from exc
+    if answer["taken_away"]:
+        raise BearerRefused(BOARD_TAKEN_AWAY, status=403)
+    if held & set(slugs):
+        return str(mind["name"])
+    if reads:
+        # The read bearer, and the mind is not taken away: it has the access
+        # or it does not, and the answer says which in plain words.
+        if answer["has"]:
+            return str(mind["name"])
+        raise BearerRefused(BOARD_NO_READ_ACCESS, status=403)
+    return None
+
+
+def _board_role(*slugs: str):
+    """A board bearer for the roles named: the taken-away and failed-lookup
+    checks in front of the role, the writes and the reads both behind it."""
+    async def recognise(presented: str) -> str | None:
+        return await _board_door(presented, slugs, reads=False)
+    return recognise
+
+
+def _board_read():
+    """The board's read bearer: a mind given read the board, directly or
+    through a group, whatever its roles. Roles are not read here for their
+    own sake — the board bearers above admit role-holders — but the
+    taken-away and failed-lookup checks run here too, because a read is
+    refused whole when either of those is the answer."""
+    async def recognise(presented: str) -> str | None:
+        return await _board_door(presented, (), reads=True)
+    return recognise
+
+
 CANVAS = "canvas"
 KEY_MIGRATION = "key_migration"
 DESIGN = "design"
 BOARD = "board"
 BOARD_PLANNER = "board_planner"
+BOARD_READ = "board_read"
 ROLES = "roles"
 
 async def owner_of_mind_or_pending_rename(key: str) -> str | None:
@@ -188,11 +283,22 @@ TABLE = RouteTable(
         ),
 
         # A mind's own key, recognised from the one record, plus its role.
+        # The board bearers run the taken-away and failed-lookup checks in
+        # front of the role (feature 2.52): a mind from which read the board
+        # was taken away is refused the whole board, and a failed lookup
+        # refuses every mind, role or not.
         BOARD: BearerToken(
-            lambda: "", recognise=_holding(BOARD_PUSH_ROLE),
+            lambda: "", recognise=_board_role(BOARD_PUSH_ROLE),
         ),
         BOARD_PLANNER: BearerToken(
-            lambda: "", recognise=_holding(BOARD_PLANNER_ROLE, BOARD_PUSH_ROLE),
+            lambda: "", recognise=_board_role(BOARD_PLANNER_ROLE,
+                                              BOARD_PUSH_ROLE),
+        ),
+        # The board's reads for a mind that has no board role: one given
+        # read the board, directly or through a group, reads its owner's
+        # board and nothing of it may be written (feature 2.52).
+        BOARD_READ: BearerToken(
+            lambda: "", recognise=_board_read(),
         ),
         ROLES: BearerToken(
             lambda: "", recognise=_holding(OPERATOR_ROLE),
@@ -389,7 +495,7 @@ TABLE.add(
 )
 
 # The board, reached by any signed-in person in a browser, on their own board,
-# and by a Mind with one of the two board bearers, on its owner's board
+# and by a Mind with one of the board bearers, on its owner's board
 # (feature 979). The handler names whose board it is; no route here reads
 # another person's, and only an administrator opens another person's item or
 # its files by id.
@@ -406,24 +512,35 @@ TABLE.add(
 # takes the row and everything under it; `?only_if_empty=true` makes it
 # refuse a row with anything under it, which the board tool sends unless
 # the caller asked for the cascade.
+#
+# The reads also carry the third bearer (feature 2.52): a mind given read
+# the board, directly or through a group, lists the board, reads items,
+# their relations, descendants, numbers and attached files, on its owner's
+# board and nothing else. Every write stays behind the two board bearers:
+# a mind whose only reach is the access is refused it, and a mind from
+# which the access was taken away is refused the whole board, writing
+# included, even where a role gives it.
 TABLE.add(
-    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER, BOARD_READ)),
     "GET /api/kanban/data",
 )
 TABLE.add(
-    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER, BOARD_READ)),
     "GET /api/kanban/numbers",
     "GET /api/kanban/relations/{record_id}",
     "GET /api/kanban/{kind}/{record_id}/descendants",
+    # An item's files: the list and the download are reads.
+    "GET /api/kanban/items/{record_id}/attachments",
+    "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
+)
+TABLE.add(
+    Rule(USER, bearer=(BOARD, BOARD_PLANNER)),
     "POST /api/kanban/epics",
     "POST /api/kanban/features",
     "POST /api/kanban/stories",
     "POST /api/kanban/tasks",
     "PATCH /api/kanban/{kind}/{record_id}",
-    # An item's files.
-    "GET /api/kanban/items/{record_id}/attachments",
     "POST /api/kanban/items/{record_id}/attachments",
-    "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
 )
 TABLE.add(
     Rule(USER, bearer=BOARD),
