@@ -3190,12 +3190,26 @@ class SessionManager:
                                                 resend_dispatched_at=None,
                                             )
                                             if not changed["rows"]:
+                                                # The row count cannot say which
+                                                # of the two it found: a newer
+                                                # message's debt has taken the
+                                                # slot, or the conversation was
+                                                # killed during the restore — a
+                                                # kill takes no turn lock — and
+                                                # the row is gone. What is known
+                                                # is said, not the cause that
+                                                # may be false (PR 501 Nit 4 of
+                                                # the re-review).
                                                 log.warning(
                                                     "the owed re-send for session %s "
-                                                    "was not restored: the row's debt "
-                                                    "slot holds a newer message's, and "
-                                                    "the newer one is what a restart "
-                                                    "sends", session_id)
+                                                    "was not restored: the debt slot "
+                                                    "was not the empty one this "
+                                                    "restore was written against — a "
+                                                    "newer message's debt holds it, "
+                                                    "or the conversation was killed "
+                                                    "and the row is gone — and what "
+                                                    "a restart acts on is the row as "
+                                                    "it stands", session_id)
                                             return
                                         except Exception:
                                             if _attempt == 2:
