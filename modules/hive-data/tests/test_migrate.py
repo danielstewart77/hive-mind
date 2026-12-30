@@ -658,12 +658,16 @@ async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
     follow 28, so no migration path makes the access tables without step
     28, and the missing-tables check runs before the outcome checks and
     wins, so the step 28 refusal never fires there — and that refusal named
-    the five absent tables and said nothing of the repair. A database that
-    is behind on steps must be told the repair beside the naming: run
-    python -m hive_data.migrate apply. Driven on a real step-27 database,
-    applied by the migrator itself as a real pre-28 hive carries it; the
-    test fails on the refusal that names the tables and says nothing of the
-    command, and passes with it."""
+    the five absent tables and said nothing of the repair. The refusal must
+    say the repair beside the naming, in the step 28 message's own words:
+    check, then apply, from the hive-comms container (PR 503 nit, Nagatha).
+    And an absent table is not proof of an unapplied step — a table dropped
+    after its step was recorded is absent the same — so the sentence names
+    both causes rather than claiming the first of them always. Driven on a
+    real step-27 database, applied by the migrator itself as a real pre-28
+    hive carries it; the test fails on the refusal that names the tables
+    without the command, or that claims every absent table is an unapplied
+    step, and passes with it."""
     async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         every = migrate.steps()
         await migrate.apply(dsn, chosen=[s for s in every if s.version <= 27])
@@ -674,14 +678,21 @@ async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
         finally:
             await connection.close()
     said = str(caught.value)
-    # The five access tables are named, and the repair is said beside them.
+    # The five access tables are named, and the repair is said beside them
+    # in the step 28 message's own words.
     for table in ("board.mind_groups", "board.mind_group_members",
                   "board.group_access", "board.mind_access",
                   "board.group_roles"):
         assert table in said, f"the refusal does not name {table}: {said}"
-    assert "python -m hive_data.migrate apply" in said, (
-        f"the refusal names the absent tables and does not say the repair: "
-        f"{said}")
+    assert "python -m hive_data.migrate check, then apply, from the " \
+           "hive-comms container" in said, (
+        f"the refusal names the absent tables and does not say the repair "
+        f"in the step 28 message's words: {said}")
+    # The sentence does not claim every absent table is an unapplied step:
+    # a table dropped after its step was recorded is absent the same, and
+    # the refusal names that cause beside the first.
+    assert "dropped after its step" in said, (
+        f"the refusal claims every absent table is an unapplied step: {said}")
 
 
 async def test_verify_runs_to_completion_on_a_fully_migrated_database():

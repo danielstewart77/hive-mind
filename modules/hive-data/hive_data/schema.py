@@ -876,11 +876,16 @@ def _refuse(missing_tables: list[str], missing_columns: list[str],
             wrong_types: list[str]) -> None:
     """Refuse to open, naming everything that has drifted at once.
 
-    Absent tables name migration steps this database has not had applied —
-    steps 29 and 30 follow step 28, so a database stopped before step 28
+    Steps 29 and 30 follow step 28, so a database stopped before step 28
     refuses here, on the missing access tables, before the outcome checks
-    are ever weighed (PR 503 Minor 1, Bob) — so the refusal says the repair
-    beside the naming: run ``python -m hive_data.migrate apply``."""
+    are ever weighed (PR 503 Minor 1, Bob) — and the refusal says the
+    repair beside the naming, in the step 28 message's own words: check,
+    then apply, from the hive-comms container. An absent table is not
+    proof of an unapplied step — a table dropped after its step was
+    recorded is absent the same — so the sentence names both causes;
+    telling the two apart per table would mean weighing the migration
+    record against each, which is more logic than the sentence owes
+    (PR 503 nits, Nagatha)."""
     from .errors import SchemaMismatch
 
     parts = []
@@ -891,10 +896,10 @@ def _refuse(missing_tables: list[str], missing_columns: list[str],
     if wrong_types:
         parts.append("columns of the wrong type: " + "; ".join(wrong_types))
     repair = (
-        " The absent tables are made by migration steps this database has "
-        "not had applied: run python -m hive_data.migrate apply, which "
-        "applies every step still pending in order, before starting this "
-        "release."
+        " The absent tables are made by migration steps — a step this "
+        "database has not had applied, or a table dropped after its step "
+        "was recorded. Run python -m hive_data.migrate check, then apply, "
+        "from the hive-comms container, before starting this release."
         if missing_tables else "")
     raise SchemaMismatch(
         "the applied schema is not the one these operations were written "
