@@ -449,6 +449,167 @@ async def test_a_second_stop_that_finds_nothing_running_does_not_undo_the_first(
     assert events[-1]["stopped_on_request"] is True
 
 
+async def test_a_second_stop_deferred_after_the_weigh_is_taken_back_with_the_first(
+        gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 1: the drop paths' take re-snapshots the settling list
+    # and re-weighs until no answer is in flight and no deferral stands. A
+    # second nothing_running landing after the first weigh is taken back
+    # with it: cut to one weigh, the first deferral's take-back leaves the
+    # second request standing, and the drop reads as the stop it was not.
+    mind.ends_on_interrupt = False
+    first_answers = asyncio.Event()
+    second_answers = asyncio.Event()
+    mind.scripted = [
+        (first_answers, {"ok": True, "message": "nothing_running"}),
+        (second_answers, {"ok": True, "message": "nothing_running"}),
+    ]
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The first stop is in flight: its answer is held.
+    first = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    # The stream ends with no result: the drop paths' take begins its wait
+    # on the first stop's answer.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.sleep(0.2)
+    # The second stop is asked while the wait runs — the process is still
+    # registered, the first interrupt has not completed — and its answer is
+    # held too. Its settling event joins the list after the take's snapshot.
+    second = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    # The first answer lands nothing_running and defers; the weigh that
+    # follows it takes that deferral back — and the list is re-snapshotted,
+    # because the second answer is still in flight.
+    first_answers.set()
+    await first
+    await asyncio.sleep(0.2)
+    # The second answer lands nothing_running and defers as well; the
+    # re-weigh takes it back with the first.
+    second_answers.set()
+    await second
+
+    # Both requests were taken back: the drop reads as the drop it is, and
+    # no request or deferral stands for a later turn to trip over.
+    events = await asyncio.wait_for(turn, 5)
+    assert events == [PARTIAL]
+    assert gateway._interrupts_asked.get(session["id"]) is None
+    assert gateway._interrupts_unconfirmed.get(session["id"]) is None
+
+
+async def test_a_stop_that_never_settled_discards_its_deferral_count_with_it(gateway):
+    session = await _session(gateway)
+    sid = session["id"]
+    # PR 501 Minor 1: once asked is discarded wholesale at the settle
+    # timeout, the deferrals are stale by definition. A count left standing
+    # would take back a request the next pass never deferred: a stop the
+    # mind carried out, standing alone, would be withdrawn by a later drop.
+    # The mind never answered: the settling event never fires, and the wait
+    # runs out — the transport edge the timeout exists for.
+    stuck = asyncio.Event()
+    gateway._interrupts_asked[sid] = 1
+    gateway._interrupts_unconfirmed[sid] = 1
+    gateway._interrupts_settling[sid] = [stuck]
+
+    assert await asyncio.wait_for(
+        gateway._take_interrupt_request(sid, on_drop=True), 10) is False
+    # Once asked is discarded wholesale, the deferral count goes with it.
+    assert gateway._interrupts_asked.get(sid) is None
+    assert gateway._interrupts_unconfirmed.get(sid) is None
+
+    # The late answer's own bookkeeping has since completed. A stop asked
+    # and carried out ("interrupted", no deferral) stands alone: the drop
+    # that follows reads as the stop it was — a count the timeout left
+    # standing would have taken it back.
+    gateway._interrupts_settling.pop(sid, None)
+    gateway._interrupts_asked[sid] = 1
+    assert await gateway._take_interrupt_request(sid, on_drop=True) is True
+
+
+async def test_a_stop_deferred_on_a_later_pass_is_taken_back_when_that_pass_drops(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 1: each pass's stream opens with this pass's ending
+    # unread. A flag a previous pass left would keep a later pass's stop
+    # standing unconfirmed-free: a nothing_running answer on the re-send
+    # pass would be kept for the boundary instead of deferred, and the
+    # re-send's drop would read as the stop it was not.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_answer = {"ok": True, "message": "nothing_running"}
+
+    async def replaced(replacement, content, images):
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Pass one runs to its overflow and its result is read off the stream:
+    # the flag stands.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    # The re-send pass opens; its stream opens with this pass's ending unread.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls == 2
+    # The stop is asked on the re-send pass, before its ending: the mind's
+    # process is gone — an honest nothing_running — and the request defers
+    # until this pass's stream says which ending it is.
+    await gateway.interrupt_session(session["id"])
+    # The re-send's stream ends with no result: the deferred request is
+    # taken back and the drop reads as the drop it is.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events == [PARTIAL, PARTIAL]
+
+
+async def test_a_rotation_re_send_that_answers_under_a_stop_keeps_its_valid_thread(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 1: the physical ending is captured before any relabelling.
+    # A rotation's re-send that answers under a stop is reported as stopped,
+    # but the turn ran on its thread to completion and the thread is valid.
+    # Recomputed after the relabel, the reported stop would read as a turn
+    # that did not finish and clear the row's thread.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-kept")
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    answer = {"type": "result", "is_error": False, "result": "the whole answer"}
+    mind.final_event = answer
+
+    async def replaced(replacement, content, images):
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls == 2
+    # The stop is asked while the re-send is streaming, before its answer:
+    # the mind kills the re-send and answers interrupted, and the answer
+    # written for it still races in behind the stop.
+    await gateway.interrupt_session(session["id"])
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1].get("stopped_on_request") is True
+    assert answer not in events
+    # The turn ran on its thread to completion: the row keeps the thread.
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-kept"
+
+
 async def test_a_stop_asked_while_a_rotation_is_running_stops_the_turn_and_the_re_send_never_begins(
         gateway, mind, monkeypatch):
     session = await _session(gateway)

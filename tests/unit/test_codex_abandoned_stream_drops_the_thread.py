@@ -8,10 +8,12 @@ cancellation run for real; only the gateway's endpoint is faked.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
 import stat
+import time
 
 import pytest
 
@@ -140,3 +142,73 @@ async def test_a_stream_abandoned_after_the_turn_completed_keeps_its_thread(
     assert codex.THREADS.get("s1") == "thread-under-test"
     assert codex.SESSIONS["s1"]["thread_id"] == "thread-under-test"
     assert codex.SESSIONS["s1"]["in_flight"] is False
+
+
+async def test_an_abandoned_stream_does_not_clear_the_process_a_retry_already_spawned(
+    codex, monkeypatch,
+):
+    """PR 501 Minor 1: the abandoned stream's cleanup clears only this turn's
+    process. A retry that has already spawned owns sess["proc"] now — its
+    thread and the gateway's row are its own — so the cleanup clearing the
+    slot unconditionally would erase the live turn's process: the session's
+    next interrupt would answer nothing_running at a turn that is running,
+    and the live turn's own cleanup would find no process to reap. Only the
+    `codex` process and the gateway's endpoint are faked; the send, the
+    streaming and both cleanups run for real. The report the abandoned turn
+    makes travels a second connection and is held here a moment — the window
+    a retry spawns in."""
+    monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+    sent = []
+
+    class _Answer:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _slow_urlopen(request, timeout=None):
+        sent.append(request.full_url)
+        time.sleep(0.5)
+        return _Answer()
+
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _slow_urlopen)
+
+    response = await codex.send("s1", {"content": "go"})
+    body = response.body_iterator
+    first = await body.__anext__()
+    second = await body.__anext__()
+    assert first.startswith("data: ") and second.startswith("data: ")
+    assert codex.THREADS.get("s1") == "thread-under-test"
+
+    # The client goes away mid-turn: the cleanup starts, and its report —
+    # held here a moment — keeps it open while the retry runs.
+    close1 = asyncio.ensure_future(body.aclose())
+    captured = {}
+
+    async def retry():
+        resp2 = await codex.send("s1", {"content": "again"})
+        body2 = resp2.body_iterator
+        await body2.__anext__()
+        # The retry has spawned: it owns the session's process now.
+        captured["proc"] = codex.SESSIONS["s1"].get("proc")
+        captured["body"] = body2
+        return captured
+
+    retry_task = asyncio.ensure_future(retry())
+    await asyncio.wait_for(close1, 15)
+    await asyncio.wait_for(retry_task, 15)
+
+    try:
+        assert captured["proc"] is not None
+        # The abandoned turn's process is reaped; the retry's process stands.
+        assert codex.SESSIONS["s1"].get("proc") is captured["proc"]
+    finally:
+        body2 = captured.get("body")
+        if body2 is not None:
+            await body2.aclose()
+        # Under a mutation that erases the slot, the live process would have
+        # been orphaned here: reap it whatever the cleanup left behind.
+        await codex._reap_proc(captured.get("proc"))
