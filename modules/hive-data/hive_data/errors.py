@@ -140,6 +140,21 @@ class SchemaMismatch(HiveDataError):
     """
 
 
+class StopOutcomeNarrow(HiveDataError):
+    """The database's stop and wake outcome checks do not allow 'stopped'.
+
+    These operations record a turn cut short by a request to stop as its own
+    outcome: the gateway records the stop and wakes the conversation watching
+    it from that record. Against the checks step 17 wrote — 'ended' and 'died'
+    only — every such insert is refused, the stop is never recorded and the
+    watcher is never woken, so the database refuses at startup rather than
+    starting clean and failing at the first stopped turn. The remedy is
+    migration step 28, applied before this release starts:
+    ``python -m hive_data.migrate check``, then ``apply``, from the
+    hive-comms container.
+    """
+
+
 class UnsettableColumn(HiveDataError):
     """A partial update named a column it is not allowed to set.
 

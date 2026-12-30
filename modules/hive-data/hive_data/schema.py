@@ -18,6 +18,7 @@ whose three states decide whether a permanent session row is kept or retired.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 #: Every column of every `core` table these operations touch, as the applied
@@ -448,6 +449,239 @@ async def _sequences_behind(connection: Any,
     return out
 
 
+def _strip_outer_parens(expr: str) -> str:
+    """Strip the parentheses that wrap the whole expression, and no others."""
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        wraps_whole = True
+        for i, ch in enumerate(expr):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(expr) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole:
+            break
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def _split_top_level(expr: str, keyword: str) -> list[str]:
+    """Split on a SQL keyword at parenthesis depth zero, outside literals."""
+    parts: list[str] = []
+    depth = 0
+    in_string = False
+    current: list[str] = []
+    upper = expr.upper()
+    kw_len = len(keyword)
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if in_string:
+            current.append(ch)
+            if ch == "'":
+                if i + 1 < len(expr) and expr[i + 1] == "'":
+                    current.append("'")
+                    i += 1
+                else:
+                    in_string = False
+            i += 1
+            continue
+        if ch == "'":
+            in_string = True
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif (depth == 0 and upper.startswith(keyword, i)
+              and (i == 0 or not upper[i - 1].isalnum())
+              and (i + kw_len >= len(expr) or not upper[i + kw_len].isalnum())):
+            parts.append("".join(current))
+            current = []
+            i += kw_len
+            continue
+        current.append(ch)
+        i += 1
+    parts.append("".join(current))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _outcome_clause_allows_stopped(clause: str) -> bool:
+    """Whether one clause of a check allows the 'stopped' value."""
+    clause = _strip_outer_parens(clause.strip())
+    negates = re.match(r"NOT\s+", clause, re.IGNORECASE)
+    if negates:
+        # NOT inverts its operand, whatever the operand joins: the check
+        # allows 'stopped' when the negated expression does not.
+        return not _outcome_check_allows_stopped(clause[negates.end():])
+    literals = re.findall(r"'([^']*)'", clause)
+    if not literals:
+        # A clause with no values restricts no outcome — except one that
+        # allows only NULL: on a NOT NULL outcome column that branch is
+        # never true, and it refuses every value, 'stopped' included
+        # (PR 501 Nit 1 of the re-review, the edges pass' completion).
+        if re.search(r"\bIS\s+NULL\b", clause, re.IGNORECASE):
+            return False
+        return True
+    # A clause that negates its values — PostgreSQL renders NOT IN as
+    # `NOT (outcome = ANY (...))`, and `<>` and `!=` exclude a value —
+    # allows 'stopped' when it is not among them. The scan reads the
+    # clause with its string contents masked, so a value that merely
+    # holds the word NOT is not read as a negation of the clause. The
+    # DISTINCT FROM operators are read as what they are first: IS
+    # DISTINCT FROM negates its equality, as <> does, and the NOT of
+    # IS NOT DISTINCT FROM belongs to the operator and negates nothing —
+    # read as a negation of the clause it let a narrow check name a
+    # second column and pass the fallback (PR 501 Nit 5). No stored
+    # check is rendered with the IS NOT DISTINCT FROM operator, though:
+    # PostgreSQL writes `a IS NOT DISTINCT FROM b` as
+    # `NOT (a IS DISTINCT FROM b)`, which the NOT recursion above reads
+    # through the IS DISTINCT FROM reading — the substitution for the
+    # operator as written is for text handed to the pattern judgement
+    # that way, never for database text (PR 501 Nit 8).
+    masked = re.sub(r"'[^']*'", "''", clause)
+    masked = re.sub(r"\bIS\s+NOT\s+DISTINCT\s+FROM\b", "IS", masked,
+                    flags=re.IGNORECASE)
+    masked = re.sub(r"\bIS\s+DISTINCT\s+FROM\b", "<>", masked,
+                    flags=re.IGNORECASE)
+    negated = bool(re.search(r"\bNOT\b|<>|!=", masked, re.IGNORECASE))
+    return ("stopped" not in literals) if negated else ("stopped" in literals)
+
+
+def _outcome_check_allows_stopped(definition: str) -> bool:
+    """Whether a CHECK on the outcome column allows the 'stopped' value.
+
+    What a check allows is the question, not what it is named. A value
+    list — an IN list, which PostgreSQL renders as
+    `= ANY (ARRAY['ended'::text, ...])` — allows 'stopped' only when
+    'stopped' is among its values; a clause that negates its values
+    allows it when 'stopped' is not among the excluded values. A clause
+    with no values in it restricts no outcome — `IS NOT NULL` and the
+    like — and allows it. A compound check is judged clause by clause,
+    each clause by its own operator: a NOT or <> anywhere in the
+    definition does not turn every literal in every clause into an
+    exclusion (PR 501 Nit 1 of the re-review).
+
+    It is the pattern judgement `verify` falls back to when the database
+    cannot weigh a check against the outcome value alone; the database is
+    asked first (PR 501 Nit 2 of the re-review).
+    """
+    body = definition.strip()
+    if body.upper().startswith("CHECK"):
+        body = body[len("CHECK"):].strip()
+    body = _strip_outer_parens(body)
+    # An OR of AND-clauses: the check allows 'stopped' when any branch
+    # allows it, and a branch allows it when every clause in it does.
+    branches = _split_top_level(body, "OR")
+    if len(branches) > 1:
+        return any(all(_outcome_clause_allows_stopped(c)
+                       for c in _split_top_level(b, "AND"))
+                   for b in branches)
+    return all(_outcome_clause_allows_stopped(c)
+               for c in _split_top_level(body, "AND"))
+
+
+def _check_expression(definition: str) -> str:
+    """A check's expression as the database rendered it: the CHECK wrapper
+    and any trailing constraint attributes — NO INHERIT, NOT VALID,
+    DEFERRABLE, NOT DEFERRABLE, INITIALLY DEFERRED or IMMEDIATE — stripped,
+    the expression whole."""
+    expression = definition.strip()
+    if expression.upper().startswith("CHECK"):
+        expression = expression[len("CHECK"):].strip()
+    return re.sub(
+        r"(?:\s+(?:NO\s+INHERIT|NOT\s+VALID|DEFERRABLE|NOT\s+DEFERRABLE"
+        r"|INITIALLY\s+(?:DEFERRED|IMMEDIATE)))+\s*$",
+        "", expression, flags=re.IGNORECASE)
+
+
+async def _database_says_allows_stopped(
+        connection: Any, definition: str) -> bool | None:
+    """Whether the database itself says the check allows 'stopped'.
+
+    The definition is the check's own expression as the database rendered
+    it; it is evaluated here with ``outcome`` set to ``'stopped'`` — the
+    question the refusal answers, answered by the database that owns the
+    answer rather than read off the definition's text. A pattern scan over
+    the text passed checks that refuse 'stopped': the NOT of
+    IS NOT DISTINCT FROM read as a negation of the clause, and a clause
+    with no values taken as allowing everything (PR 501 Nit 2 of the
+    re-review).
+
+    A CHECK refuses only FALSE: an expression weighing NULL for 'stopped'
+    — an OR with a null term, a CASE with no else — accepts the row, and
+    the database's answer is "allows", read as such and not as a refusal.
+
+    None when the database cannot answer it this way — an expression
+    weighing columns beside the outcome one has no place in a probe
+    holding the outcome column alone — and the pattern judgement weighs it
+    then, as it always has. Only that unweighable shape falls back: a
+    cancellation of the probe is not an answer about the check, and it
+    propagates rather than handing the verdict to a scan that passed the
+    very shapes this ask exists to refuse (PR 501 Nit 2, the edges pass).
+
+    Any other database error weighing the check — a cast the outcome value
+    cannot take, a function that does not exist — is not an answer either:
+    it refuses as a StopOutcomeNarrow carrying the driver's error, naming
+    the check and the step that widens it, instead of reaching the operator
+    as the driver's own sentence (PR 501 Minor 3). Cancellations and
+    statement timeouts still propagate as what they are, and so does the
+    server having gone away under us — a restart, an administrative
+    shutdown, a crash, a connection closed mid-statement: nothing was
+    weighed, and the pool's own taxonomy calls those Unreachable rather
+    than a refusal naming a check and a step (PR 501 Minor 3, the edges
+    pass). So do resource failures and transaction rollbacks — out of
+    memory, disk full, a hot standby's recovery conflict cancelling the
+    probe: errors that say nothing about the check, and would point the
+    operator at applying a migration for the server's own problem (PR 501
+    Minor 7).
+    """
+    import asyncpg
+    try:
+        result = await connection.fetchval(
+            f"SELECT ({_check_expression(definition)}) "
+            "FROM (SELECT 'stopped'::text AS outcome) AS probe")
+    except asyncpg.exceptions.UndefinedColumnError:
+        return None
+    except asyncpg.exceptions.QueryCanceledError:
+        # A statement timeout is not an answer about the check, and it is
+        # not a refusal: it propagates as what it is (PR 501 Minor 3).
+        raise
+    except (asyncpg.PostgresConnectionError,
+            asyncpg.OperatorInterventionError,
+            asyncpg.exceptions.InsufficientResourcesError,
+            asyncpg.exceptions.TransactionRollbackError):
+        # The two classes pool.translate names "the server went away under
+        # us", and every connection-death shape lives under one of them.
+        # The conversion below must not swallow them into a refusal naming
+        # a check and a step: a service booting inside a restart window
+        # would be sent to apply step 28 for a server that is simply down.
+        # Resource failures — out of memory, disk full — and transaction
+        # rollbacks, a hot standby's recovery conflict among them (SQLSTATE
+        # 40001), say nothing about the check either: the operator is sent
+        # to the server's own problem, not to a migration (PR 501 Minor 7).
+        raise
+    except asyncpg.PostgresError as exc:
+        from .errors import StopOutcomeNarrow
+        raise StopOutcomeNarrow(
+            "the database refused to weigh the outcome check " + definition +
+            " against 'stopped': " + str(exc) + ". A check the database "
+            "refuses to weigh cannot be shown to allow 'stopped', and a "
+            "turn stopped on request cannot be recorded, its stop is never "
+            "written and its watcher is never woken. Migration step 28 "
+            "widens these checks — apply it before starting this release "
+            "(python -m hive_data.migrate check, then apply, from the "
+            "hive-comms container).") from exc
+    # NULL is no row's refusal: the probe holds one row and the expression
+    # weighed it to NULL, so the check accepts the stopped insert.
+    return True if result is None else bool(result)
+
+
 async def verify(connection: Any) -> None:
     """Check the applied schema against what is declared here.
 
@@ -459,7 +693,7 @@ async def verify(connection: Any) -> None:
     something else is none of this package's business. A column declared
     here and missing there is, because every read names it.
     """
-    from .errors import SchemaMismatch, SequenceBehind
+    from .errors import SchemaMismatch, SequenceBehind, StopOutcomeNarrow
 
     present = await _present_schemas(connection)
     if REQUIRED_SCHEMA not in present:
@@ -521,6 +755,96 @@ async def verify(connection: Any) -> None:
     # the rest of the drift on the next boot.
     if missing_tables or missing_columns or wrong_types:
         _refuse(missing_tables, missing_columns, wrong_types)
+
+    # The outcome checks on the stop and wake records must allow the outcome
+    # these operations write for a turn cut short on request. What a check
+    # allows is the question, not what it is named: step 17's checks were
+    # inline and unnamed, and step 28 widened them whatever their name. A
+    # database without that widening refuses here at startup — every
+    # 'stopped' insert would be refused, the stop never recorded and the
+    # watcher never woken — rather than starting clean and failing at the
+    # first stopped turn (PR 501 Minor 3).
+    outcome_checks = await connection.fetch(
+        "SELECT t.relname AS table_name, c.conname, "
+        "pg_catalog.pg_get_constraintdef(c.oid) AS definition, "
+        "a.attname AS referenced_column "
+        "FROM pg_catalog.pg_constraint c "
+        "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+        "LEFT JOIN pg_catalog.pg_depend d "
+        "ON d.objid = c.oid "
+        "AND d.classid = 'pg_catalog.pg_constraint'::regclass "
+        "AND d.refclassid = 'pg_catalog.pg_class'::regclass "
+        "LEFT JOIN pg_catalog.pg_attribute a "
+        "ON a.attrelid = c.conrelid AND a.attnum = d.refobjsubid "
+        "WHERE n.nspname = 'core' "
+        "AND t.relname IN ('session_stops', 'session_wakes') "
+        "AND c.contype = 'c'")
+    # The checks weighed are the ones on the outcome column itself, and
+    # the ones that reference no column at all: a check allows 'stopped'
+    # when its value list holds it or lists no values at all. A substring
+    # match over every check on the table passed a narrow outcome check
+    # beside another check that merely mentioned the word, and refused a
+    # table carrying no outcome check at all — which allows everything,
+    # 'stopped' included (PR 501 Nit 3).
+    definitions: dict[tuple[str, str], str] = {}
+    touches_outcome: set[tuple[str, str]] = set()
+    touches_any_column: set[tuple[str, str]] = set()
+    for row in outcome_checks:
+        con = (row["table_name"], row["conname"])
+        definitions[con] = row["definition"]
+        if row["referenced_column"] is not None:
+            touches_any_column.add(con)
+        if row["referenced_column"] == "outcome":
+            touches_outcome.add(con)
+    outcome_by_table: dict[str, list[str]] = {}
+    for con, definition in definitions.items():
+        # A constant check — `CHECK (false)` — depends on no column, so
+        # the pg_depend join kept it precisely because it references none,
+        # and it was never weighed: yet it refuses every row the table
+        # would take, 'stopped' included (PR 501 Nit 6). It is weighed
+        # like any other now, the probe answering it against 'stopped'; a
+        # check on a column beside the outcome is still not, for it cannot
+        # refuse the stopped outcome on its own (PR 501 Nit 3).
+        if con in touches_outcome or con not in touches_any_column:
+            outcome_by_table.setdefault(con[0], []).append(definition)
+
+    async def _allows_stopped(definition: str) -> bool:
+        # The database is asked first: the check's own expression,
+        # evaluated with outcome set to 'stopped' (PR 501 Nit 2 of the
+        # re-review). A check the database cannot weigh this way — one
+        # weighing columns beside the outcome — falls back to the pattern
+        # judgement, exactly as it was always weighed before.
+        database_says = await _database_says_allows_stopped(
+            connection, definition)
+        if database_says is not None:
+            return database_says
+        # The definition as the database rendered it, with the trailing
+        # constraint attributes stripped: the clause scan reads the NOT of
+        # a trailing NOT VALID or NOT DEFERRABLE as a negation of the
+        # clause it lands in, which let a narrow second-column check pass
+        # and refused a wide one (PR 501 Minor 6).
+        return _outcome_check_allows_stopped(_check_expression(definition))
+
+    # A plain loop, not a generator expression: an await anywhere inside a
+    # generator expression — its element or its condition — makes the whole
+    # expression an async generator, which `sorted` cannot iterate, and
+    # verify raised TypeError on every database before any check was
+    # weighed, a fully migrated one included (PR 501 Critical 1). The
+    # tables are named in sorted order already.
+    narrow_outcome: list[str] = []
+    for table in ("session_stops", "session_wakes"):
+        if not all([await _allows_stopped(definition)
+                    for definition in outcome_by_table.get(table, ())]):
+            narrow_outcome.append(f"core.{table}")
+    if narrow_outcome:
+        raise StopOutcomeNarrow(
+            "the outcome checks on " + ", ".join(narrow_outcome) +
+            " do not allow 'stopped': a turn stopped on request cannot be "
+            "recorded, its stop is never written and its watcher is never "
+            "woken. Migration step 28 widens these checks — apply it before "
+            "starting this release (python -m hive_data.migrate check, then "
+            "apply, from the hive-comms container).")
 
     behind = await _sequences_behind(connection, declared)
     if behind:

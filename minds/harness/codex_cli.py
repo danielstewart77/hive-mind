@@ -223,6 +223,23 @@ async def _reap_proc(proc: asyncio.subprocess.Process | None) -> None:
         log.warning("codex pid %s did not exit within 5s of SIGKILL", proc.pid)
 
 
+async def _await_stderr_drain(drain: asyncio.Task, name: str,
+                              sid: str) -> None:
+    """Let the stderr drain finish before an ending reads off it.
+
+    The reap leaves the stderr pipe at EOF and the drain holds what it read.
+    The wait is bounded: a child outliving codex on the inherited descriptor
+    would hold the pipe open past the reap, and the ending must not wait on
+    it forever — the tail read so far is the tail (PR 501 Nit 2).
+    """
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(drain, return_exceptions=True), timeout=5.0)
+    except asyncio.TimeoutError:
+        log.warning("%s session %s: the stderr drain outlived the reaped "
+                    "process", name, sid)
+
+
 async def start_session(body: dict) -> Any:
     """Record this session from a gateway spawn payload; turns spawn later.
 
@@ -322,12 +339,26 @@ def _rollout_exists(thread_id: str) -> bool:
 TERMINALS = TmuxTerminals(NAME, PROJECT_DIR)
 
 
-def _report_thread(session_id: str, thread_id: str) -> None:
+def _report_thread(session_id: str, thread_id: str | None,
+                   dropped: str | None = None) -> None:
     """Tell hive-comms which provider-native thread belongs to this session.
 
     The gateway is the durable home for the mapping: THREADS lives in this
     process and dies with the container, while a browser tile reattaching
     after a redeploy is handed ``harness_sid`` from the session row.
+
+    An empty ``thread_id`` clears the gateway's copy, which a turn that did
+    not finish has to report: the thread is dropped here, and the row has to
+    drop it too, or a respawn — an idle eviction, a gateway restart — is
+    handed the dropped thread and resumes it with the unfinished turn still
+    sitting in it. Then the next message is not answered as itself: proved
+    against codex 0.163.0 through the proxy, a thread stopped early has an
+    empty rollout and ``codex exec resume`` dies before saying anything,
+    which reads as a fault on a message that can only have been answered
+    (story 1072). A clear names the thread it drops (``dropped``): the
+    gateway's clear lands only while the row still holds that one, so a drop
+    reported late — the abandoned-stream cleanup racing a retry that has
+    already minted a newer thread — cannot wipe the newer one.
     """
     # The gateway, not NS_URL: that names the retired monolith server, which
     # no container resolves, so every report failed and a codex conversation
@@ -336,12 +367,15 @@ def _report_thread(session_id: str, thread_id: str) -> None:
                 or "").rstrip("/")
     if not base_url:
         log.warning("Cannot report codex thread %s for session %s: COMMS_URL unset",
-                    thread_id, session_id)
+                    thread_id or "(cleared)", session_id)
         return
     token = mind_key.resolve(os.environ, "COMMS_BEARER_TOKEN")
+    body = {"harness_sid": thread_id or ""}
+    if not thread_id:
+        body["expected_thread"] = dropped or ""
     request = urllib.request.Request(
         f"{base_url}/sessions/{session_id}/harness-state",
-        data=json.dumps({"harness_sid": thread_id}).encode(),
+        data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {token}"} if token else {}),
@@ -354,7 +388,7 @@ def _report_thread(session_id: str, thread_id: str) -> None:
                 raise RuntimeError(f"gateway returned HTTP {response.status}")
     except (OSError, urllib.error.URLError, RuntimeError) as exc:
         log.warning("Failed to report codex thread %s for session %s: %s",
-                    thread_id, session_id, exc)
+                    thread_id or "(cleared)", session_id, exc)
 
 
 def _watch_for_new_thread_in_background(session_id: str, before: set[Path]) -> None:
@@ -731,6 +765,10 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         return
 
     state.pop("killed", None)
+    # The outcome this turn ends on, so the streaming cleanup knows whether
+    # the thread may still be dropped (story 1072): set when the turn
+    # completes, false for every other ending.
+    state["turn_completed"] = False
     thread_id = state.get("thread_id")
     try:
         cmd = _exec_argv(state["model"], thread_id, state.get("effort"))
@@ -808,6 +846,31 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     await proc.stdin.drain()
     proc.stdin.close()
 
+    # codex's stderr is a pipe nobody read: a chatty tool could fill it and
+    # block the turn on a full buffer. It is drained here so the death reason
+    # can carry what it said, keeping only the tail — the reason is a
+    # sentence, not a log.
+    stderr_tail = bytearray()
+
+    async def _drain_stderr() -> None:
+        try:
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_tail.extend(chunk)
+                # The tail is a sentence's worth, not a log's: the reason
+                # carries the last of what stderr said — enough to tell a
+                # SIGKILL from a crash — and a chatty tool can neither fill
+                # the pipe nor hand the chat eight kilobytes (PR 501 Nit 1).
+                if len(stderr_tail) > 512:
+                    del stderr_tail[:-128]
+        except (OSError, ValueError):
+            # The pipe closed under us; the tail we hold is the tail.
+            pass
+
+    stderr_drain = asyncio.create_task(_drain_stderr())
+
     current_thread_id = thread_id
 
     # Track whether the model produced any assistant text this turn, plus the
@@ -848,6 +911,12 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
             continue
 
         etype = event.get("type", "")
+        if etype == "turn.completed":
+            # Set before the observer wrapper is yielded: a stream cancelled
+            # at that yield has not run the completed branch yet, and the
+            # turn has answered all the same — its thread may not be dropped
+            # (story 1072).
+            state["turn_completed"] = True
         yield {
             "type": "codex_event",
             "session_id": sid,
@@ -900,6 +969,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
                 yield _empty_turn_frame()
             await _reap_proc(proc)
             state["proc"] = None
+            # The ending is read off the stderr tail: let the drain finish
+            # at the pipe's end of file, bounded (PR 501 Nit 2).
+            await _await_stderr_drain(stderr_drain, NAME, sid)
             yield {
                 "type": "result",
                 "session_id": current_thread_id,
@@ -917,10 +989,19 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
             # turn's response — the user ends up one turn behind).
             state["thread_id"] = None
             THREADS.pop(sid, None)
+            # The gateway holds the durable copy of the mapping; a respawn
+            # is handed whatever the row says, so the drop is reported
+            # there too or the respawn resumes the thread dropped here
+            # (story 1072).
+            await asyncio.to_thread(_report_thread, sid, None,
+                                    current_thread_id)
             if not saw_agent_message:
                 yield _empty_turn_frame()
             await _reap_proc(proc)
             state["proc"] = None
+            # As for the completed ending: the drain finishes at the pipe's
+            # end of file, bounded (PR 501 Nit 2).
+            await _await_stderr_drain(stderr_drain, NAME, sid)
             await _run_rotation_check(state, sid, current_thread_id, env, code)
             yield {"type": "result", "stop_reason": "error", "is_error": True,
                    "error_code": code, "error": error_msg}
@@ -934,8 +1015,16 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         state["thread_id"] = None
         THREADS.pop(sid, None)
         state["proc"] = None
+        # The drop reaches the gateway's durable copy too: a respawn on the
+        # thread the row still held would resume the unfinished turn, and
+        # the message after the stop would not be answered as itself
+        # (story 1072).
+        await asyncio.to_thread(_report_thread, sid, None, current_thread_id)
         # Codex fires no Stop for a turn nobody let finish, so measure it here.
         await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
+        # The interrupt reaped the process, so the stderr pipe is at its end
+        # of file: let the drain finish, bounded (PR 501 Nit 2).
+        await _await_stderr_drain(stderr_drain, NAME, sid)
         yield {"type": "result", "session_id": current_thread_id,
                "stop_reason": "stopped", "is_error": False}
         return
@@ -945,6 +1034,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # dirty or the next turn will resume into a broken thread.
     state["thread_id"] = None
     THREADS.pop(sid, None)
+    # As for every other drop: the gateway's durable copy goes with it, or
+    # a respawn resumes the thread dropped here (story 1072).
+    await asyncio.to_thread(_report_thread, sid, None, current_thread_id)
     if not saw_agent_message:
         yield _empty_turn_frame()
     await _reap_proc(proc)
@@ -953,11 +1045,36 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # is in the conversation all the same.
     await _run_rotation_check(state, sid, current_thread_id, env,
                               _error_code(last_error) if last_error else "TURN_INCOMPLETE")
-    result: dict[str, Any] = {"type": "result", "session_id": current_thread_id,
-                              "is_error": False}
-    if last_error and _error_code(last_error) == CONTEXT_WINDOW_EXCEEDED:
-        result.update(is_error=True, stop_reason="error",
-                      error_code=CONTEXT_WINDOW_EXCEEDED, error=last_error)
+    # The process ended before the turn completed or failed: it died on its
+    # own mid-turn, or the stream was cut without codex saying why. That is a
+    # fault, not a finished answer. Say so with the reason, so the chat shows
+    # a fault and never presents the half answer as whole (story 1071). The
+    # thread is dropped above, so the next message starts fresh.
+    #
+    # The reason carries the exit status and what stderr said: the exit
+    # status is known now the process is reaped, and a SIGKILL from the
+    # out-of-memory killer reads nothing alike from exit 7 — someone reading
+    # the fault has to be able to tell them apart (PR 501 Minor 4). The
+    # reap leaves the stderr pipe at EOF; the drain holds what it read, and
+    # the wait for it is bounded (PR 501 Nit 2).
+    await _await_stderr_drain(stderr_drain, NAME, sid)
+    status = proc.returncode
+    said = bytes(stderr_tail).decode("utf-8", "replace").strip()
+    detail = f"exit status {status}"
+    if said:
+        detail += f"; stderr: {said}"
+    base = (last_error
+            or "The Codex process ended before the turn finished.")
+    error_msg = f"{base} ({detail})"
+    # The code is classified on what codex said, not on the display message:
+    # a stderr tail merely containing an overflow phrase would otherwise
+    # rotate and re-send a message that only died (PR 501 edges).
+    result: dict[str, Any] = {
+        "type": "result", "session_id": current_thread_id,
+        "stop_reason": "error", "is_error": True,
+        "error_code": _error_code(base),
+        "error": error_msg,
+    }
     yield result
 
 
@@ -996,9 +1113,36 @@ async def send(sid: str, body: dict) -> Any:
             # on normal completion, so this only fires when the generator was
             # cancelled mid-stream.
             leftover = sess.get("proc")
+            completed = bool(sess.get("turn_completed"))
+            if leftover is not None and not completed:
+                # A stream abandoned mid-turn leaves the turn unfinished in
+                # the thread exactly as a stop does, so the thread is dropped
+                # and the gateway's durable copy cleared with it — a respawn
+                # would otherwise be handed the dropped thread, resume the
+                # unfinished turn, and the next message would not be answered
+                # as itself (story 1072). A turn that completed keeps its
+                # thread: cancellation landing while its result still travels
+                # must not drop the thread the next message answers on. The
+                # drop and the report come before the reap's await: in_flight
+                # has already cleared, so a retry may start at any await here,
+                # and a turn starting now must read no thread rather than the
+                # abandoned one's. No identity guard is made here: nothing
+                # between the read above and this point can suspend, so
+                # sess["proc"] is still the leftover — the guard after the
+                # reap's await is the one that can see a retry's new process
+                # (PR 501 Nit 1 of the re-review: the guard that was here was
+                # dead code that read as a protection).
+                dropped = sess.get("thread_id") or THREADS.get(sid)
+                sess["thread_id"] = None
+                THREADS.pop(sid, None)
+                await asyncio.to_thread(_report_thread, sid, None, dropped)
             if leftover is not None:
                 await _reap_proc(leftover)
-                sess["proc"] = None
+                # Only this turn's process is cleared: a retry that has
+                # already spawned owns sess["proc"] now, and its thread and
+                # the gateway's row are its own.
+                if sess.get("proc") is leftover:
+                    sess["proc"] = None
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

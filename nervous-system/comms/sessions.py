@@ -820,6 +820,21 @@ class SessionManager:
         #: turn when its stream ends, so a stop asked for is told apart from a
         #: stream that broke. Cleared when the next turn takes the lock.
         self._interrupts_asked: dict[str, int] = {}
+        #: Sessions whose last stop request was answered nothing_running with
+        #: the pass's ending not yet read: the requests stand unconfirmed
+        #: until the stream says which ending it is — a result or a
+        #: replacement consumes them as the stop they were asked for, a
+        #: stream that ends with no result takes them back (story 1058, PR
+        #: 501 Major 1's codex window). Counted, so two deferrals are two
+        #: take-backs. Cleared when the next turn takes the lock.
+        self._interrupts_unconfirmed: dict[str, int] = {}
+        #: Sessions whose turn has had a pass ending read off its stream. A
+        #: stop asked from there is a stop of the turn between its passes —
+        #: the replacement gap, where a per-turn mind runs no process and
+        #: answers nothing_running — and the pass boundary must still hear it
+        #: (PR 501 Major 1). Cleared when the next turn takes the lock, with
+        #: the requests it guards.
+        self._turn_result_seen: dict[str, bool] = {}
         #: Stop requests whose answer from the mind has not come back yet.
         #: A turn whose stream ends meanwhile waits for them, so a mind that
         #: died on its own as somebody pressed stop is not shown as a stop.
@@ -1144,7 +1159,12 @@ class SessionManager:
         """
         lines = []
         for wake in claimed:
-            what = "died" if wake["outcome"] == "died" else "ended its turn"
+            # Plain words for the watcher: a stop somebody asked for is
+            # told as one, never as a turn that merely ended or a mind
+            # that died (story 1068).
+            what = {"died": "died",
+                    "stopped": "was stopped on request"}.get(
+                wake["outcome"], "ended its turn")
             capability = await self._watch_capability(
                 wake["watched_session_id"], wake["sender_session_id"])
             lines.append(
@@ -3036,7 +3056,17 @@ class SessionManager:
                 # turn that finished first, must not make this turn's own
                 # dropped stream read as a stop somebody asked for.
                 self._interrupts_asked.pop(session_id, None)
+                self._interrupts_unconfirmed.pop(session_id, None)
+                self._turn_result_seen.pop(session_id, None)
                 outcome: dict = {}
+                # Story 1067: a rotation — or a goal run continuing into its
+                # next round — is one turn seen from the outside, and a stop
+                # asked at any moment of it stops the turn. A pass dispatched
+                # as a re-send is such a continuation from its first moment —
+                # a gateway restarted between the overflow and the re-send
+                # resumes the debt as exactly this pass — and every pass the
+                # continuation goes on with is told it is one.
+                rotation_pass = bool(resend)
                 try:
                     from comms import mind_maintenance
                     row = await self._get_row(session_id)
@@ -3046,16 +3076,13 @@ class SessionManager:
                         outcome: dict = {}
                         async for event in self._send_locked(
                             session_id, content, images, goal_rounds=goal_rounds,
-                            resend=resend, outcome=outcome, brief_from=brief_from,
-                            wake_ids=_wake_ids,
+                            resend=resend, outcome=outcome, turn=turn,
+                            brief_from=brief_from,
+                            wake_ids=_wake_ids, rotation_pass=rotation_pass,
                         ):
                             if event.get("type") == "result":
                                 turn["result"] = event
                             yield event
-                        # A request to stop belongs to the pass it was asked
-                        # of. A replacement pass (rotation, overflow re-send,
-                        # next goal round) is a different turn and starts clean.
-                        self._interrupts_asked.pop(session_id, None)
                         if outcome.get("started"):
                             turn["user_turn_id"] = outcome.get("user_turn_id")
                             turn["answer_turn_id"] = outcome.get("answer_turn_id")
@@ -3063,8 +3090,166 @@ class SessionManager:
                             turn["content"] = content
                             turn["resend"] = resend
                         follow = outcome.get("next")
+                        # A request to stop belongs to the pass it was asked
+                        # of — unless the pass ended needing a replacement
+                        # (story 1067). A rotation or a goal run's continuation
+                        # is one turn seen from the outside: a stop asked at
+                        # any moment of it, during a pass's stream or while
+                        # the conversation is being replaced beneath the lock,
+                        # stops the turn where it stands, and the re-send
+                        # never begins. Checked here
+                        # and not only inside a stream, because the replacement
+                        # runs between the two: a stop asked while the
+                        # conversation is being replaced is asked of no stream,
+                        # and the pass-boundary clearing below would otherwise
+                        # lose it exactly as it was asked. The request is
+                        # consumed, never left for the next pass to read —
+                        # and it is consumed only after the owed re-send has
+                        # been cleared: the clear is the write that makes the
+                        # stop true on the row, a gateway restarted with the
+                        # debt still there sends the message the operator
+                        # stopped, so spending the request first would leave
+                        # the stop gone and the debt standing should that one
+                        # write fail (PR 501 Minor 2). A clear that fails
+                        # propagates: the turn ends as the failure it is,
+                        # loudly, and the request stands unspent.
+                        if follow and self._interrupts_asked.get(session_id, 0) > 0:
+                            # The clear is retried a few times: it is the
+                            # write that makes the stop true on the row, a
+                            # database that refuses it once may refuse it a
+                            # moment less, and the debt standing on the row
+                            # is what a restart would send. A clear that
+                            # fails every time still propagates — the debt
+                            # standing is named by the failure, not hidden
+                            # by it (PR 501 Minor 2).
+                            for _attempt in range(3):
+                                try:
+                                    await self._clear_resend(session_id)
+                                    break
+                                except Exception:
+                                    if _attempt == 2:
+                                        raise
+                                    log.warning(
+                                        "clear of the owed re-send for "
+                                        "session %s refused (attempt %d); "
+                                        "retrying", session_id, _attempt + 1)
+                                    await asyncio.sleep(0.05 * (_attempt + 1))
+                            if await self._take_interrupt_request(session_id):
+                                stopped = self._stopped_on_request_event(session_id)
+                                await self._publish_session_event(session_id, stopped)
+                                turn["result"] = stopped
+                                yield stopped
+                                break
+                            # The stop did not stand: the mind refused the
+                            # gateway's credential, was unreachable, or never
+                            # answered within the wait, and its request is
+                            # withdrawn or discarded. The turn goes on as the
+                            # re-send it was, and the debt is put back on the
+                            # row before it does: the clear above was the
+                            # write that made the stop true on the row while
+                            # the stop was weighed, and a gateway restarted
+                            # during a re-send whose debt was already off
+                            # sends nothing on resume — the message is never
+                            # answered, with nothing said (PR 501 Minor 2).
+                            # The restore is shielded: a consumer that walks
+                            # away during its write or its backoff sleeps ends
+                            # the turn, and the debt is put back on the row
+                            # anyway — a cancel there used to end the turn
+                            # with the debt off the row, the same silent state
+                            # (PR 501 Minor 5 of the re-review). A restore
+                            # that fails every time still ends as the failure
+                            # it is, loudly: the turn ends on it while its
+                            # consumer is there, and the shielded task reports
+                            # it when the consumer is gone — errors are never
+                            # silent.
+                            if follow.get("resend"):
+                                async def _restore_owed_re_send() -> None:
+                                    for _attempt in range(3):
+                                        try:
+                                            # The write names the state the
+                                            # boundary's clear left the slot
+                                            # in: the debt goes back only
+                                            # while the slot is still empty,
+                                            # so a stalled restore that lands
+                                            # after a newer message has owed
+                                            # its own debt cannot overwrite
+                                            # it — the newer message is the
+                                            # one a restart sends, and the
+                                            # older one's restore is skipped,
+                                            # said not hidden (PR 501 Minor 5
+                                            # of the re-review, the edges'
+                                            # completion).
+                                            changed = await core.update_session_if(
+                                                session_id,
+                                                expected={"resend_content": None},
+                                                resend_content=follow["content"],
+                                                resend_images=(
+                                                    json.dumps(follow["images"])
+                                                    if follow.get("images") else None),
+                                                resend_goal_rounds=follow.get("goal_rounds"),
+                                                resend_dispatched_at=None,
+                                            )
+                                            if not changed["rows"]:
+                                                # The row count cannot say which
+                                                # of the two it found: a newer
+                                                # message's debt has taken the
+                                                # slot, or the conversation was
+                                                # killed during the restore — a
+                                                # kill takes no turn lock — and
+                                                # the row is gone. What is known
+                                                # is said, not the cause that
+                                                # may be false (PR 501 Nit 4 of
+                                                # the re-review).
+                                                log.warning(
+                                                    "the owed re-send for session %s "
+                                                    "was not restored: the debt slot "
+                                                    "was not the empty one this "
+                                                    "restore was written against — a "
+                                                    "newer message's debt holds it, "
+                                                    "or the conversation was killed "
+                                                    "and the row is gone — and what "
+                                                    "a restart acts on is the row as "
+                                                    "it stands", session_id)
+                                            return
+                                        except Exception:
+                                            if _attempt == 2:
+                                                raise
+                                            log.warning(
+                                                "restore of the owed re-send for "
+                                                "session %s refused (attempt %d); "
+                                                "retrying", session_id, _attempt + 1)
+                                            await asyncio.sleep(0.05 * (_attempt + 1))
+
+                                _restore = asyncio.ensure_future(
+                                    _restore_owed_re_send())
+
+                                def _restore_failed(task: asyncio.Future) -> None:
+                                    # The consumer may be gone with the turn
+                                    # that walked away from it; the failure is
+                                    # reported here rather than lost with the
+                                    # generator.
+                                    if (not task.cancelled()
+                                            and task.exception() is not None):
+                                        log.error(
+                                            "restore of the owed re-send for "
+                                            "session %s failed: %s",
+                                            session_id, task.exception())
+
+                                _restore.add_done_callback(_restore_failed)
+                                await asyncio.shield(_restore)
+                        # A request to stop belongs to the pass it was asked
+                        # of. A replacement pass (rotation, overflow re-send,
+                        # next goal round) is a different turn and starts
+                        # clean, so a request left standing after a pass that
+                        # ends without one is cleared here.
+                        self._interrupts_asked.pop(session_id, None)
                         if not follow:
                             break
+                        # From here on every pass is a continuation — a
+                        # rotation's re-send or a goal run's next round — and
+                        # the turn is one the operator's stop can end at any
+                        # moment (story 1067).
+                        rotation_pass = True
                         turn.pop("result", None)
                         content = follow["content"]
                         images = follow.get("images")
@@ -3113,8 +3298,9 @@ class SessionManager:
         reason = result.get("stop_reason") or result.get("outcome")
         return not (
             result.get("is_error") or result.get("error_code")
-            # Cut short by a request to stop: a turn that did not finish, so
-            # its watcher is told it died, as it was for a cut stream.
+            # Cut short by a request to stop: a turn that did not finish,
+            # recorded as its own `stopped` outcome and told to the watcher
+            # as a stop asked for (story 1068); a cut stream is still a death.
             or result.get("stopped_on_request")
             or result.get("subtype") == "error"
             or reason in ("error", "failed", "cancelled", ROTATION_NEEDED))
@@ -3128,24 +3314,50 @@ class SessionManager:
             or event.get("subtype") in ("interrupted", "error_during_execution")
         )
 
-    async def _take_interrupt_request(self, session_id: str) -> bool:
+    async def _take_interrupt_request(self, session_id: str,
+                                      *, on_drop: bool = False) -> bool:
         """Whether somebody asked to stop this session's turn; asking is spent.
 
         A stop still waiting on the mind's answer is waited for first, bounded
         by that call's own five seconds: until the mind has said it stopped
         something, a stream that ended may equally be a mind that fell over.
+
+        `on_drop` — the drop paths' call, a stream that ended with no result
+        or a transport error: the requests a nothing_running answer deferred
+        are weighed after the wait, not before it. An answer landing during
+        the wait defers its request after a weigh-before-pop would have
+        passed, and the drop would read as the stop it was not (PR 501
+        edges): the deferred requests are taken back first — the mind carried
+        nothing out, and the drop that followed is the drop it is (story
+        1058) — and a confirmed request, if one stands beside them, still
+        reads the ending. A stop asked after the wait began is waited for in
+        turn: the settling list is re-snapshot and the weigh runs again until
+        no answer is in flight and no deferral stands, so a second
+        nothing_running landing after the first weigh is taken back with it.
         """
         waiting = list(self._interrupts_settling.get(session_id, ()))
-        if waiting:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*(event.wait() for event in waiting)), timeout=6)
-            except asyncio.TimeoutError:
-                log.error("stop request on session %s never settled; a drop is shown as a fault",
-                          session_id)
-                self._interrupts_asked.pop(session_id, None)
-                return False
-        return self._interrupts_asked.pop(session_id, 0) > 0
+        while True:
+            if waiting:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(event.wait() for event in waiting)), timeout=6)
+                except asyncio.TimeoutError:
+                    log.error("stop request on session %s never settled; a drop is shown as a fault",
+                              session_id)
+                    self._interrupts_asked.pop(session_id, None)
+                    # Once asked is discarded wholesale, the deferrals are
+                    # stale by definition: a count left standing would take
+                    # back a request the next pass never deferred.
+                    self._interrupts_unconfirmed.pop(session_id, None)
+                    return False
+            if not on_drop:
+                return self._interrupts_asked.pop(session_id, 0) > 0
+            for _ in range(self._interrupts_unconfirmed.pop(session_id, 0)):
+                self._withdraw_interrupt_request(session_id)
+            if (not self._interrupts_settling.get(session_id)
+                    and not self._interrupts_unconfirmed.get(session_id)):
+                return self._interrupts_asked.pop(session_id, 0) > 0
+            waiting = list(self._interrupts_settling.get(session_id, ()))
 
     def _withdraw_interrupt_request(self, key: str) -> None:
         """Take back one request that stopped nothing, leaving any other standing.
@@ -3221,22 +3433,66 @@ class SessionManager:
                         session_id, brief_from, f"b{uuid.uuid4().hex}", "died")
                     self._wake([brief_from])
                 return
-            ended = (not turn.get("raised")
-                     and self._turn_succeeded(turn.get("result")))
-            is_wake = wake_ids is not None or await watches.turn_is_wake(session_id)
-            owed = await self._record_stop(
-                session_id, f"t{user_turn}", "ended" if ended else "died",
-                wake=is_wake, turn_id=user_turn,
-                # Named even when the turn died: a reply it stored before
-                # failing is part of this stop, and left unnamed the slow
-                # check would find it and announce it as a stop of its own.
-                answer_turn_id=turn.get("answer_turn_id"))
-            if is_wake:
-                await watches.end_wake_turn(session_id)
-            self._wake(owed)
-            # A sender that was busy goes idle here: what was held for it
-            # arrives now, as one message.
-            self._wake_when_idle(session_id)
+            result = turn.get("result")
+            # A turn cut short by a request to stop says so in its own
+            # result, on every harness: the stop is recorded as `stopped`,
+            # and its watcher is told in plain words it was stopped on
+            # request (story 1068), never folded into "ended" or "died".
+            stopped = bool(result) and bool(result.get("stopped_on_request"))
+            ended = (not stopped and not turn.get("raised")
+                     and self._turn_succeeded(result))
+            # The stop record and the ending's clear are kept apart: a
+            # database error on the stop record is reported here and costs
+            # neither the wake nor the clear. In the shape where the consumer
+            # walked away, the ending's clear is the only clear of the thread
+            # the turn left unfinished, and a clear a failing stop record
+            # skipped leaves the row keeping the dropped thread for a respawn
+            # to resume (PR 501 Minor 4 of the re-review).
+            try:
+                is_wake = (wake_ids is not None
+                           or await watches.turn_is_wake(session_id))
+                owed = await self._record_stop(
+                    session_id, f"t{user_turn}",
+                    "stopped" if stopped else ("ended" if ended else "died"),
+                    wake=is_wake, turn_id=user_turn,
+                    # Named even when the turn died: a reply it stored before
+                    # failing is part of this stop, and left unnamed the slow
+                    # check would find it and announce it as a stop of its own.
+                    answer_turn_id=turn.get("answer_turn_id"))
+                if is_wake:
+                    await watches.end_wake_turn(session_id)
+                self._wake(owed)
+                # A sender that was busy goes idle here: what was held for it
+                # arrives now, as one message.
+                self._wake_when_idle(session_id)
+            except Exception:
+                log.exception("could not record how a turn of %s ended",
+                              session_id)
+            # A turn that ends without reading a result left its thread
+            # unfinished exactly as a stop or a death does. The durable copy
+            # is cleared here — in the shielded ending, which runs even when
+            # the consumer walked away and the stream's own drop paths never
+            # ran — and not by the adapter's report alone: the report travels
+            # a second connection and can be lost, and a row keeping the
+            # dropped thread is the story 1072 failure a respawn then
+            # resumes (PR 501 Minor 3). It runs last, past the turn the mind
+            # never took and the turn that never began — a turn of neither
+            # left a thread of its own unfinished — and past the stop record
+            # and the wake, so a clear that fails cannot cost either; and it
+            # runs whatever the stop record did, a stop record that fails
+            # cannot cost the clear (PR 501 edges; Minor 4 of the re-review).
+            # The thread is this turn's own, on the turn's dictionary: an
+            # ending that outlives its lock after a double cancel pops the
+            # thread of the turn it belongs to, and the expected-thread guard
+            # then refuses a later turn's newer thread (PR 501 Minor 2 of the
+            # re-review).
+            thread = turn.pop("harness_thread", None)
+            if thread and not turn.get("result") and not turn.get("unaccepted"):
+                try:
+                    await self._clear_dropped_thread(session_id, thread)
+                except Exception:
+                    log.exception("could not clear the thread a turn of %s "
+                                  "left unfinished", session_id)
         except Exception:
             log.exception("could not record how a turn of %s ended", session_id)
 
@@ -3249,13 +3505,18 @@ class SessionManager:
         goal_rounds: int | None,
         resend: bool,
         outcome: dict,
+        turn: dict,
         brief_from: str | None = None,
         wake_ids: list[int] | None = None,
+        rotation_pass: bool = False,
     ):
         """One turn of `send_message`, under its lock.
 
         A turn ending in a replacement leaves what to send next in
-        ``outcome["next"]``.
+        ``outcome["next"]``. ``rotation_pass`` says this pass runs inside a
+        rotation whose replacement has already been owed once: a stop asked
+        at any moment of that rotation stops the turn (story 1067), so the
+        result below reads it differently from a first pass's.
         """
         replaced: dict | None = None
         session = await self._get_row(session_id)
@@ -3431,14 +3692,49 @@ class SessionManager:
         if goal_rounds:
             body["goal_rounds"] = int(goal_rounds)
         while True:
+            # Each pass's stream opens with this pass's ending unread: a stop
+            # answered nothing_running mid-pass defers until this pass's
+            # result is read, and a flag a previous pass left must not keep
+            # it standing unconfirmed-free (PR 501 edges).
+            self._turn_result_seen.pop(session_id, None)
+            # The thread this pass opens on is the row's, until the pass
+            # mints one. `_finish_turn` reads it back to clear the durable
+            # copy of a turn that ends without a result (PR 501 Minor 3).
+            # It is held on the turn's own dictionary, never on one keyed by
+            # session: an ending that outlives its lock — a second cancel
+            # while the lock's finally awaits the shielded ending — must pop
+            # the thread of the turn it belongs to, not a later turn's that
+            # has since written the shared key (PR 501 Minor 2 of the
+            # re-review).
+            if _harness_sid:
+                turn["harness_thread"] = _harness_sid
+            else:
+                turn.pop("harness_thread", None)
+            # The credential is resolved before the post, never inside its
+            # arguments: a lookup that fails — the mind's key cut off, the
+            # broker read of it failing — raises before any connection opens,
+            # and the mind never took the turn. Marking it unaccepted keeps
+            # the row's thread, which belongs to the previous completed turn:
+            # a turn the mind never took clears nothing (PR 501 Major 1).
+            # The guard takes BaseException, not only Exception: the lookup
+            # suspends on the broker and key reads, and a cancel landing
+            # there — a websocket or SSE disconnect, a gateway shutdown —
+            # arrives as CancelledError, which is a BaseException. The turn
+            # it ends was never taken by the mind either, and the same
+            # invariant holds for it (PR 501 Major 1, the edges' completion).
+            try:
+                headers = await self._mind_auth_headers_for_session(
+                    session_id, mind_id
+                )
+            except BaseException:
+                outcome["unaccepted"] = True
+                raise
             try:
                 async with aiohttp.ClientSession(read_bufsize=10 * 1024 * 1024) as http:
                     async with http.post(
                         f"{mind_url}/sessions/{session_id}/message",
                         json=body,
-                        headers=await self._mind_auth_headers_for_session(
-                            session_id, mind_id
-                        ),
+                        headers=headers,
                         # Long Claude turns (heavy thinking + tool use) can exceed 10 min.
                         # Cap on no-data-received instead of total elapsed so we don't
                         # truncate legitimate long turns (which the bot then sees as
@@ -3565,6 +3861,14 @@ class SessionManager:
                             _turn_events.append(event)
                             if event.get("type") == "dsh_report":
                                 _answer.expect_report(event.get("report"))
+                            if event.get("type") == "result":
+                                # The pass has an ending on this stream now.
+                                # A stop asked from here is of the turn
+                                # between its passes — the replacement gap —
+                                # and the boundary must still hear it (PR 501
+                                # Major 1), so it is remembered for
+                                # `interrupt_session` to weigh.
+                                self._turn_result_seen[session_id] = True
 
                             ending = self._replacing_ending(event, resend)
                             if ending:
@@ -3586,6 +3890,11 @@ class SessionManager:
                                     if thread_id:
                                         await self.set_harness_sid(session_id, thread_id)
                                         _harness_sid = thread_id
+                                        # The thread this turn is running on,
+                                        # for the ending's own clear (PR 501
+                                        # Minor 3): a turn that ends without
+                                        # a result leaves it unfinished.
+                                        turn["harness_thread"] = thread_id
 
                             # Detect stale --resume
                             if (
@@ -3621,14 +3930,66 @@ class SessionManager:
                                 )
                                 break
 
+                            # The physical ending of the turn, captured
+                            # before any relabelling: a stop asked during a
+                            # rotation's re-send that the pass answers anyway
+                            # is reported as stopped (story 1067), but the
+                            # turn ran on its thread to completion and the
+                            # thread is valid — the clear below follows the
+                            # physical ending, not the reported one. A
+                            # result the mind emitted before it spawned
+                            # anything carries no stop_reason and drops no
+                            # thread, so it clears nothing either.
+                            _turn_did_not_finish = (
+                                event.get("type") == "result"
+                                and event.get("stop_reason")
+                                in ("stopped", "cancelled", "error")
+                            )
+
                             if event.get("type") == "result" and await self._take_interrupt_request(session_id):
                                 # The turn ended on a result of its own. If that
                                 # result says it was cut short, it was cut short
                                 # by the stop somebody asked for; a result that
                                 # says anything else (an error, an answer) is
-                                # reported as it came, never relabelled.
+                                # reported as it came, never relabelled — unless
+                                # the stop was asked during a continuation pass,
+                                # a rotation's re-send or a goal run's next
+                                # round (story 1067). There such a pass is one
+                                # turn seen from the outside and a stop asked
+                                # at any moment of it stops the turn, so an
+                                # answer that raced
+                                # in behind the stop is not an ending the
+                                # operator let happen. The reply the mind wrote
+                                # is still recorded below; it is the ending that
+                                # says what happened. A failing re-send is not
+                                # relabelled: the error is the ending, and an
+                                # error is never silent — replacing it with
+                                # "stopped on request" would drop its code and
+                                # message, and read as a turn that completed
+                                # without error, spending a handover that never
+                                # landed (PR 501 Major 2). A first pass reports
+                                # its error as it came the same way.
                                 if self._result_says_cut_short(event):
                                     event = {**event, "stopped_on_request": True}
+                                elif rotation_pass and not event.get("is_error"):
+                                    event = self._stopped_on_request_event(session_id)
+                            if _turn_did_not_finish:
+                                # A turn that did not finish leaves its thread
+                                # unfinished on the mind, and the adapter
+                                # reports the drop — but that report travels a
+                                # second connection and can be lost. Reading
+                                # the ending here is ordered after every event
+                                # of this turn in this stream, and before the
+                                # consumer can walk away from the result, so
+                                # the row's durable copy is cleared here too:
+                                # a respawn is never handed a thread whose last
+                                # turn did not finish, and the message after
+                                # the stop is answered as itself (story 1072).
+                                # A row gone mid-turn is the ordinary shape of
+                                # an ended conversation, as it is for every
+                                # write in this loop.
+                                await _update_session(session_id,
+                                                      harness_sid=None)
                             await self._publish_session_event(session_id, event)
                             if observer_only:
                                 continue
@@ -3699,8 +4060,25 @@ class SessionManager:
                             # for the stop is the one cause the gateway knows
                             # of, so it says so: without this the surface sees
                             # only a stream that ended, which is what a broken
-                            # connection looks like too.
-                            if await self._take_interrupt_request(session_id):
+                            # connection looks like too. A request deferred by
+                            # a mind that answered nothing_running is taken
+                            # back after the settling wait — the mind carried
+                            # nothing out, and the drop that followed is the
+                            # drop it is (story 1058).
+                            #
+                            # A turn that ran on a thread and ended here left
+                            # that thread unfinished: the durable copy is
+                            # cleared by the gateway that read the drop
+                            # itself, before the settling wait and not by the
+                            # adapter's report alone — the report travels a
+                            # second connection and can be lost, and the row
+                            # keeping the dropped thread is the story 1072
+                            # failure a respawn then resumes (PR 501 Minor 3).
+                            if _harness_sid:
+                                await self._clear_dropped_thread(
+                                    session_id, _harness_sid)
+                            if await self._take_interrupt_request(session_id,
+                                                                  on_drop=True):
                                 stopped = self._stopped_on_request_event(session_id)
                                 if resend:
                                     await self._clear_resend(session_id)
@@ -3715,7 +4093,18 @@ class SessionManager:
                 # beside the first.
                 if not _turn_events and outcome.get("unaccepted") is not False:
                     outcome["unaccepted"] = True
-                if not outcome.get("unaccepted") and await self._take_interrupt_request(session_id):
+                # As above: a turn the mind took and then lost left its
+                # thread unfinished, and the durable copy is cleared here —
+                # not by the adapter's report alone, which can be lost (PR
+                # 501 Minor 3). A turn the mind never took has no thread of
+                # this turn to clear.
+                if _harness_sid and outcome.get("unaccepted") is False:
+                    await self._clear_dropped_thread(session_id, _harness_sid)
+                # A request deferred by a nothing_running answer is taken back
+                # after the settling wait, as above: the transport that
+                # followed it is the drop it is, not the stop (story 1058).
+                if not outcome.get("unaccepted") and await self._take_interrupt_request(
+                        session_id, on_drop=True):
                     # The interrupt closes the mind's end of this stream, and a
                     # closed stream can surface here as a transport error. It is
                     # the stop that was asked for, not a mind that fell over.
@@ -4946,8 +5335,22 @@ class SessionManager:
             raise LookupError(f"Session not found: {session_id}")
         _refuse_pending_creation(session)
 
+        # Keyed by the name the turn took its lock under, which is the one it
+        # will look the flag up by. Only a turn actually in flight is stopped
+        # by it; an idle session's next turn is not made to read as a stop
+        # nobody asked it to have.
+        asked = bool(self._locks.get(session_id) and self._locks[session_id].locked())
         proc_info = self._procs.get(session_id)
         if not proc_info:
+            # Story 1067: no process is registered, but a turn holds the
+            # lock — the gap of a replacement, the old process killed before
+            # the new one spawns. A stop asked there is a stop of that turn:
+            # it is recorded so the pass boundary reads it and the re-send
+            # never begins. The answer stays an honest nothing_running,
+            # because there is no process for a mind to have stopped, and
+            # with no turn in flight nothing is recorded, as before.
+            if asked:
+                self._interrupts_asked[session_id] = self._interrupts_asked.get(session_id, 0) + 1
             return {
                 "ok": True,
                 "session_id": session_id,
@@ -4962,11 +5365,6 @@ class SessionManager:
         import aiohttp
         # Recorded before the mind is asked: the mind's end of the stream may
         # close before this call returns, and the turn reads the flag then.
-        # Only a turn actually in flight is stopped by it; an idle session's
-        # next turn is not made to read as a stop nobody asked it to have.
-        # Keyed by the name the turn took its lock under, which is the one it
-        # will look the flag up by.
-        asked = bool(self._locks.get(session_id) and self._locks[session_id].locked())
         settled = asyncio.Event()
         if asked:
             self._interrupts_asked[session_id] = self._interrupts_asked.get(session_id, 0) + 1
@@ -5013,7 +5411,37 @@ class SessionManager:
             ):
                 # The mind did not stop anything, so a stream that breaks after
                 # this is a fault and must not be told as a stop asked for.
-                self._withdraw_interrupt_request(session_id)
+                # The one answer that is not withdrawn is nothing_running
+                # once the pass's ending has been read off the stream: a
+                # per-turn harness runs no process between a pass ending and
+                # the next one spawning, so mid-replacement it answers
+                # nothing_running to a stop that is the turn's own —
+                # withdrawing it would lose the stop and let the re-send run.
+                # The request stays recorded for the pass boundary to read, as
+                # it does when no process entry is registered at all, and the
+                # answer stays an honest nothing_running.
+                if (isinstance(result, dict)
+                        and result.get("message") == "nothing_running"
+                        and self._turn_result_seen.get(session_id)):
+                    pass  # kept for the pass boundary, above.
+                elif (isinstance(result, dict)
+                        and result.get("message") == "nothing_running"):
+                    # The pass's ending is not known yet, and it may be
+                    # imminent: the codex adapter's own turn-end runs its
+                    # rotation check before the result leaves it, and a stop
+                    # asked in that window finds a mind whose process is
+                    # already gone — an honest nothing_running. The request
+                    # stands unconfirmed until the stream says which ending
+                    # it is: a result or a replacement pass consumes it as
+                    # the stop it was asked for; a stream that ends with no
+                    # result withdraws it, as story 1058 requires, and the
+                    # drop reads as the drop it is. Counted: two stops both
+                    # deferred are two requests both taken back, and neither
+                    # is read as the other's confirmed stop.
+                    self._interrupts_unconfirmed[session_id] = (
+                        self._interrupts_unconfirmed.get(session_id, 0) + 1)
+                else:
+                    self._withdraw_interrupt_request(session_id)
         finally:
             if asked:
                 self._interrupts_settling[session_id].remove(settled)
@@ -5103,13 +5531,26 @@ class SessionManager:
         self._wake([session_id])
         return await self._session_dict(session_id)
 
-    async def set_harness_sid(self, session_id: str, harness_sid: str) -> dict:
-        """Persist a provider-native thread id reported by the owning mind."""
+    async def set_harness_sid(self, session_id: str, harness_sid: str,
+                              expected_thread: str | None = None) -> dict:
+        """Persist a provider-native thread id reported by the owning mind.
+
+        An empty ``harness_sid`` clears the row. Given with an
+        ``expected_thread``, the clear lands only while the row still holds
+        that very thread: a drop reported late — the mind's abandoned-stream
+        cleanup racing a retry that has already minted a newer thread — must
+        not wipe the newer thread (story 1072).
+        """
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
         value = (harness_sid or "").strip()
         if not value:
+            current = (session.get("harness_sid") or "").strip()
+            if expected_thread is not None and current != expected_thread.strip():
+                # The row has moved to another thread since this one was
+                # dropped; the clear is not this drop's to make.
+                return await self._session_dict(session_id)
             await _update_session(session_id, harness_sid=None)
             return await self._session_dict(session_id)
         current = (session.get("harness_sid") or "").strip()
@@ -5119,6 +5560,22 @@ class SessionManager:
             )
         await _update_session(session_id, harness_sid=value)
         return await self._session_dict(session_id)
+
+    async def _clear_dropped_thread(self, session_id: str,
+                                    thread_id: str) -> None:
+        """Clear the durable copy of a thread a turn left unfinished.
+
+        The clear names the thread the turn ran on, so a row that has moved
+        to a newer thread is left alone (story 1072). A row gone mid-turn is
+        the ordinary shape of an ended conversation, as it is for every write
+        in the loop: there is no durable copy left to clear.
+        """
+        try:
+            await self.set_harness_sid(session_id, None,
+                                       expected_thread=thread_id)
+        except ValueError:
+            log.info("the harness thread of session %s was dropped with its "
+                     "turn; the row is gone", session_id)
 
     async def kill_session(self, session_id: str) -> dict:
         """End a conversation: SIGTERM the process, then remove the row.
