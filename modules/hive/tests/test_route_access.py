@@ -1232,3 +1232,40 @@ def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
         "GET /api/kanban/items/{record_id}/attachments",
         "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
     }
+
+
+def test_a_role_given_to_a_group_counts_on_the_board_door(builtin_console):
+    """Story 1131: a role given to a group is held by every mind in it, on
+    the board's door as everywhere else a role is read. A mind with no role
+    of its own, in a group given board-planner, reads and writes the board
+    as a directly-planned mind does — and loses the holding on its very
+    next attempt after leaving the group."""
+    from hive_data import access_grants, roles
+
+    _a_mind_with_a_key_only("a-group-planner", name="group-planner")
+
+    async def _planner_role_id() -> int:
+        role = await roles.role_by_slug("board-planner")
+        if role is None:
+            await roles.create_role("Board Planner", slug="board-planner")
+            role = await roles.role_by_slug("board-planner")
+        return role["id"]
+
+    role_id = run(_planner_role_id())
+    group_id = run(access_grants.create_group("Planning group"))["row"]["id"]
+    run(access_grants.give_group_role(group_id, role_id))
+    run(access_grants.add_member(group_id, "id-group-planner"))
+
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-group-planner"}
+
+    listing = client.get("/api/kanban/data", headers=mind)
+    assert listing.status_code == 200, listing.text
+    made = client.post("/api/kanban/epics",
+                       json={"title": "By a group planner"}, headers=mind)
+    assert made.status_code == 200, made.text
+
+    run(access_grants.remove_member(group_id, "id-group-planner"))
+    after = client.get("/api/kanban/data", headers=mind)
+    assert after.status_code == 403, after.text
+    assert "lacks access to read the board" in after.json()["detail"]

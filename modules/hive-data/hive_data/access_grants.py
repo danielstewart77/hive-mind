@@ -33,6 +33,16 @@ from the hive removes its single decisions and its places in every group in
 the same unit of work as the removal (`broker_ops.delete_mind`), so a mind
 set up again later starts with none.
 
+**Groups of minds and their roles.** The same groups carry what they were
+given in roles (feature 2.52, story 1131): `give_group_role` puts a role
+against the group, every mind in it holds it while it is in it, and a mind
+that gets its first role through a group — by joining a group that holds a
+role, or by the group being given one — comes under role management as it
+would from a direct role, the entry written in the same unit of work as the
+change that causes it. The single-access operations above still write
+nothing to the role tables and read nothing from them; it is the group's
+roles, a record beside access, that do.
+
 Groups of minds are not the `core.groups` of people: a person is not a mind.
 
 Every operation takes an optional `unit` and behaves as the `core` ones do.
@@ -210,6 +220,11 @@ async def add_member(group_id: int, mind_id: str, *,
     database error: the group's hold is taken first, so a delete racing the
     add either completes before it — and the add finds the group gone and is
     refused — or waits for it and the member goes with the group by cascade.
+
+    A group that holds a role puts the mind under role management, exactly
+    as a direct role would, and the entry is written in the same unit of
+    work as the joining (feature 2.52): the mind holds the group's roles
+    from the moment it joins.
     """
     gid = int(group_id)
     mind = _mind_id(mind_id)
@@ -223,6 +238,12 @@ async def add_member(group_id: int, mind_id: str, *,
             f'INSERT INTO {qualified(MEMBERS)} '
             f'("group_id", "mind_id", "joined_at") VALUES ($1, $2, $3) '
             "ON CONFLICT DO NOTHING", gid, mind, now)
+        from . import roles
+        holding = await u.fetch(
+            f'SELECT "role_id" FROM {qualified(roles.GROUP_ROLES)} '
+            'WHERE "group_id" = $1', gid)
+        if holding:
+            await roles.ensure_managed(mind, at=now, unit=u)
 
     if unit is not None:
         await _write(unit)
@@ -337,6 +358,109 @@ async def group_accesses(group_id: int, *, unit: Unit | None = None) -> list[str
         unit, f'SELECT "access" FROM {qualified(GROUP_ACCESS)} '
         'WHERE "group_id" = $1 ORDER BY "access"', int(group_id))
     return [r["access"] for r in rows]
+
+
+# ----------------------------------------------------------- group roles
+
+async def give_group_role(group_id: int, role_id: int, *,
+                          at: float | None = None,
+                          unit: Unit | None = None) -> None:
+    """Give a group of minds a role. Giving one it already has changes
+    nothing.
+
+    Every mind in the group holds the role from this moment, exactly as if
+    each had been given it directly: it counts in what the mind may use, on
+    the board's door, and everywhere a role is read. A mind that gets its
+    first role through the group comes under role management as it would
+    from a direct role, and the entry is written in the same unit of work
+    as the giving (feature 2.52).
+
+    The general role is never stored against a group — every managed mind
+    holds it already — and the operator role is refused in words: it
+    carries host credentials that are prepared per mind, and a group must
+    not hand those out.
+    """
+    from . import roles
+
+    gid = int(group_id)
+    rid = int(role_id)
+    now = time.time() if at is None else at
+
+    async def _write(u: Unit) -> None:
+        await u.hold(f"board:group:{gid}")
+        if not await _group_exists(u, gid):
+            raise _group_gone()
+        role = await u.fetch_one(
+            f'SELECT "slug" FROM {qualified(roles.ROLES)} WHERE "id" = $1',
+            rid)
+        if role is None:
+            raise MissingReference("that role does not exist")
+        if role["slug"] == roles.GENERAL:
+            raise ValueRefused(
+                "the general role is held by every managed mind already, "
+                "and is never given to a group")
+        if role["slug"] == roles.OPERATOR:
+            raise ValueRefused(
+                "the operator role is not given to a group: it carries host "
+                "credentials that are prepared per mind, and a group would "
+                "hand those out")
+        await u.execute(
+            f'INSERT INTO {qualified(roles.GROUP_ROLES)} '
+            f'("group_id", "role_id", "given_at") VALUES ($1, $2, $3) '
+            "ON CONFLICT DO NOTHING", gid, rid, now)
+        members = await u.fetch(
+            f'SELECT "mind_id" FROM {qualified(MEMBERS)} '
+            'WHERE "group_id" = $1 ORDER BY "mind_id"', gid)
+        for member in members:
+            await roles.ensure_managed(member["mind_id"], at=now, unit=u)
+
+    if unit is not None:
+        await _write(unit)
+        return
+    from .unit import transaction
+    async with transaction() as u:
+        await _write(u)
+
+
+async def take_group_role(group_id: int, role_id: int, *,
+                          unit: Unit | None = None) -> None:
+    """Take a role away from a group. Every mind in it loses the role on
+    its next read, unless it holds it directly or through another group;
+    nothing is restarted. The mind is never taken out of role management:
+    a mind under role management stays under it."""
+    from . import roles
+
+    gid = int(group_id)
+    rid = int(role_id)
+
+    async def _write(u: Unit) -> None:
+        await u.hold(f"board:group:{gid}")
+        if not await _group_exists(u, gid):
+            raise _group_gone()
+        await u.execute(
+            f"DELETE FROM {qualified(roles.GROUP_ROLES)} "
+            'WHERE "group_id" = $1 AND "role_id" = $2', gid, rid)
+
+    if unit is not None:
+        await _write(unit)
+        return
+    from .unit import transaction
+    async with transaction() as u:
+        await _write(u)
+
+
+async def group_roles(group_id: int, *, unit: Unit | None = None) -> list[Row]:
+    """Every role a group was given, the role rows themselves."""
+    from . import roles
+
+    rows = await _fetch(
+        unit,
+        f"SELECT {roles._role_columns('r')} "
+        f"FROM {qualified(roles.ROLES)} AS r "
+        f"JOIN {qualified(roles.GROUP_ROLES)} AS gr ON gr.\"role_id\" = r.\"id\" "
+        'WHERE gr."group_id" = $1 ORDER BY lower(r."name"), r."id"',
+        int(group_id))
+    return rows
 
 
 # ------------------------------------------------------- single decisions

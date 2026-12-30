@@ -163,6 +163,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "board.mind_group_members": ("group_id", "mind_id", "joined_at"),
     "board.group_access": ("group_id", "access", "given_at"),
     "board.mind_access": ("mind_id", "access", "state", "decided_at"),
+    #: A role given to a group of minds (step 29): every mind in the group
+    #: holds it while it is in the group.
+    "board.group_roles": ("group_id", "role_id", "given_at"),
     #: The chief of staff's ledger (step 6). Dotted like every schema
     #: after `core`.
     "staff.statuses": ("name",),
