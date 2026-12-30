@@ -342,6 +342,101 @@ async def test_a_stale_clear_does_not_wipe_a_row_that_moved_to_a_newer_thread(
     assert row["harness_sid"] == "thread-newer"
 
 
+async def test_an_ending_that_outlives_its_lock_after_a_double_cancel_cannot_clear_a_later_turns_thread(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2 of the re-review: the ending held the thread it ran on
+    # in a dictionary keyed by session, shared across turns. A second cancel
+    # lands while the lock's finally awaits the shielded ending: it leaves
+    # the await, the lock is released, and the ending keeps running. When it
+    # resumes after a later turn has run, it pops the key that later turn
+    # wrote, and the expected-thread guard — naming that very thread against
+    # that very row — matches, and the ending clears a live thread. The
+    # thread is held on the turn's own dictionary: the ending that outlives
+    # its lock pops the thread of the turn it belongs to, names a thread the
+    # row no longer holds, and the guard refuses.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-first"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    record_hold = asyncio.Event()
+    release = asyncio.Event()
+    real_record_stop = gateway._record_stop
+
+    async def held_record_stop(*args, **kwargs):
+        record_hold.set()
+        await release.wait()
+        return await real_record_stop(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "_record_stop", held_record_stop)
+
+    # The ending's clear is watched, not stubbed: the watch names the moment
+    # the ending that outlived its lock reaches its clear.
+    clear_ran = asyncio.Event()
+    real_clear = gateway._clear_dropped_thread
+
+    async def watched_clear(session_arg, thread_arg):
+        clear_ran.set()
+        return await real_clear(session_arg, thread_arg)
+
+    monkeypatch.setattr(gateway, "_clear_dropped_thread", watched_clear)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-first"
+
+    # The consumer walks away: the shielded ending runs and stalls at the
+    # stop record, provably before its clear. The lock is held across that
+    # await.
+    close = asyncio.ensure_future(agen.aclose())
+    await asyncio.wait_for(record_hold.wait(), 5)
+
+    # A second cancel lands while the turn is in that await: it leaves the
+    # await, the lock is released, and the shielded ending keeps running.
+    close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close
+
+    # The row moves to a later turn's thread, and that turn runs on it: its
+    # pass opens on the row's thread and records it — on the unfixed code,
+    # the shared key is overwritten by the turn that runs now.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-later")
+    mind.mint_events = []
+    later = asyncio.ensure_future(_turn(gateway, session["id"]))
+    for _ in range(100):
+        if mind.calls >= 2:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls >= 2
+
+    # The first ending resumes: it pops the thread — its own, on the fixed
+    # code — and reaches its clear.
+    release.set()
+    await asyncio.wait_for(clear_ran.wait(), 5)
+
+    # The later turn's thread stands: the ending that outlived its lock
+    # named the thread of a turn it no longer belongs to, and the row's live
+    # thread is not that turn's to clear.
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-later"
+
+    # The later turn is ended cleanly: its stream is released and it ends as
+    # a turn that left its thread unfinished — its own clear then, which is
+    # this turn's to make.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(later, 5)
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
 async def test_a_turn_whose_wake_check_fails_still_clears_the_thread_it_left_unfinished(
         gateway, mind, monkeypatch):
     session = await _session(gateway)

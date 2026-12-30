@@ -839,13 +839,6 @@ class SessionManager:
         #: A turn whose stream ends meanwhile waits for them, so a mind that
         #: died on its own as somebody pressed stop is not shown as a stop.
         self._interrupts_settling: dict[str, list[asyncio.Event]] = {}
-        #: The provider thread the session's current turn is running on, set
-        #: each time the pass mints one and at each pass's opening from the
-        #: row. A turn that ends without reading a result leaves the thread
-        #: unfinished, and `_finish_turn` clears the durable copy from this —
-        #: the clear does not rest on the adapter's report alone, which
-        #: travels a second connection and can be lost (PR 501 Minor 3).
-        self._turn_harness_thread: dict[str, str] = {}
         self._observer_queues: dict[str, set[asyncio.Queue]] = {}
         #: The hive-wide live view a dashboard reads. Text only, sequenced,
         #: and with an explicit notion of which conversations are producing —
@@ -3065,7 +3058,6 @@ class SessionManager:
                 self._interrupts_asked.pop(session_id, None)
                 self._interrupts_unconfirmed.pop(session_id, None)
                 self._turn_result_seen.pop(session_id, None)
-                self._turn_harness_thread.pop(session_id, None)
                 outcome: dict = {}
                 # Story 1067: a rotation — or a goal run continuing into its
                 # next round — is one turn seen from the outside, and a stop
@@ -3084,7 +3076,8 @@ class SessionManager:
                         outcome: dict = {}
                         async for event in self._send_locked(
                             session_id, content, images, goal_rounds=goal_rounds,
-                            resend=resend, outcome=outcome, brief_from=brief_from,
+                            resend=resend, outcome=outcome, turn=turn,
+                            brief_from=brief_from,
                             wake_ids=_wake_ids, rotation_pass=rotation_pass,
                         ):
                             if event.get("type") == "result":
@@ -3474,7 +3467,12 @@ class SessionManager:
             # and the wake, so a clear that fails cannot cost either; and it
             # runs whatever the stop record did, a stop record that fails
             # cannot cost the clear (PR 501 edges; Minor 4 of the re-review).
-            thread = self._turn_harness_thread.pop(session_id, None)
+            # The thread is this turn's own, on the turn's dictionary: an
+            # ending that outlives its lock after a double cancel pops the
+            # thread of the turn it belongs to, and the expected-thread guard
+            # then refuses a later turn's newer thread (PR 501 Minor 2 of the
+            # re-review).
+            thread = turn.pop("harness_thread", None)
             if thread and not turn.get("result") and not turn.get("unaccepted"):
                 try:
                     await self._clear_dropped_thread(session_id, thread)
@@ -3493,6 +3491,7 @@ class SessionManager:
         goal_rounds: int | None,
         resend: bool,
         outcome: dict,
+        turn: dict,
         brief_from: str | None = None,
         wake_ids: list[int] | None = None,
         rotation_pass: bool = False,
@@ -3687,10 +3686,16 @@ class SessionManager:
             # The thread this pass opens on is the row's, until the pass
             # mints one. `_finish_turn` reads it back to clear the durable
             # copy of a turn that ends without a result (PR 501 Minor 3).
+            # It is held on the turn's own dictionary, never on one keyed by
+            # session: an ending that outlives its lock — a second cancel
+            # while the lock's finally awaits the shielded ending — must pop
+            # the thread of the turn it belongs to, not a later turn's that
+            # has since written the shared key (PR 501 Minor 2 of the
+            # re-review).
             if _harness_sid:
-                self._turn_harness_thread[session_id] = _harness_sid
+                turn["harness_thread"] = _harness_sid
             else:
-                self._turn_harness_thread.pop(session_id, None)
+                turn.pop("harness_thread", None)
             # The credential is resolved before the post, never inside its
             # arguments: a lookup that fails — the mind's key cut off, the
             # broker read of it failing — raises before any connection opens,
@@ -3875,7 +3880,7 @@ class SessionManager:
                                         # for the ending's own clear (PR 501
                                         # Minor 3): a turn that ends without
                                         # a result leaves it unfinished.
-                                        self._turn_harness_thread[session_id] = thread_id
+                                        turn["harness_thread"] = thread_id
 
                             # Detect stale --resume
                             if (
