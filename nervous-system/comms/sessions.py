@@ -3091,21 +3091,24 @@ class SessionManager:
                         # conversation is being replaced is asked of no stream,
                         # and the pass-boundary clearing below would otherwise
                         # lose it exactly as it was asked. The request is
-                        # consumed, never left for the next pass to read.
-                        if follow and await self._take_interrupt_request(session_id):
-                            stopped = self._stopped_on_request_event(session_id)
-                            # Nothing is owed a re-send after this: the turn
-                            # ends as stopped on request. Cleared whether or
-                            # not this pass was itself the re-send, because
-                            # the overflow that led here wrote the debt,
-                            # undispatched, before the stop was asked, and a
-                            # gateway that restarts here must not send a
-                            # message the operator stopped.
+                        # consumed, never left for the next pass to read —
+                        # and it is consumed only after the owed re-send has
+                        # been cleared: the clear is the write that makes the
+                        # stop true on the row, a gateway restarted with the
+                        # debt still there sends the message the operator
+                        # stopped, so spending the request first would leave
+                        # the stop gone and the debt standing should that one
+                        # write fail (PR 501 Minor 2). A clear that fails
+                        # propagates: the turn ends as the failure it is,
+                        # loudly, and the request stands unspent.
+                        if follow and self._interrupts_asked.get(session_id, 0) > 0:
                             await self._clear_resend(session_id)
-                            await self._publish_session_event(session_id, stopped)
-                            turn["result"] = stopped
-                            yield stopped
-                            break
+                            if await self._take_interrupt_request(session_id):
+                                stopped = self._stopped_on_request_event(session_id)
+                                await self._publish_session_event(session_id, stopped)
+                                turn["result"] = stopped
+                                yield stopped
+                                break
                         # A request to stop belongs to the pass it was asked
                         # of. A replacement pass (rotation, overflow re-send,
                         # next goal round) is a different turn and starts

@@ -633,3 +633,50 @@ async def test_a_rotation_re_send_that_fails_under_a_stop_reports_the_error_and_
     # The handover that never landed is not spent: the next spawn carries it.
     row = await gateway._get_row(session["id"])
     assert row["carry_forward"] == "the handover that never landed"
+
+
+async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2: the owed re-send is cleared before the stop request is
+    # spent, because the clear is the write that makes the stop true on the
+    # row. When that one write fails, the request stands unspent — the stop
+    # is not consumed by a turn whose clear failed — and the failure
+    # propagates: the turn ends as the failure it is, not as a stop.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+
+    settling = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        return {"next": {"content": content, "images": images, "resend": False}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked while the conversation is being replaced; the mind
+    # answers nothing_running, as a real per-turn harness does, and the
+    # request is kept for the pass boundary (PR 501 Major 1).
+    await gateway.interrupt_session(session["id"])
+
+    async def failing_clear(*args, **kwargs):
+        raise RuntimeError("the database refused the write")
+
+    monkeypatch.setattr(gateway, "_clear_resend", failing_clear)
+
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(turn, 5)
+
+    # The request stands unspent: the stop was not consumed by a turn whose
+    # clear failed.
+    assert gateway._interrupts_asked.get(session["id"], 0) == 1
+    # The debt is still on the row — the clear never landed.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is not None
