@@ -561,8 +561,9 @@ async def verify(connection: Any) -> None:
         "LEFT JOIN pg_catalog.pg_depend d "
         "ON d.objid = c.oid "
         "AND d.classid = 'pg_catalog.pg_constraint'::regclass "
+        "AND d.refclassid = 'pg_catalog.pg_class'::regclass "
         "LEFT JOIN pg_catalog.pg_attribute a "
-        "ON a.attrelid = c.conrelid AND a.attnum = d.objsubid "
+        "ON a.attrelid = c.conrelid AND a.attnum = d.refobjsubid "
         "WHERE n.nspname = 'core' "
         "AND t.relname IN ('session_stops', 'session_wakes') "
         "AND c.contype = 'c'")
@@ -575,14 +576,14 @@ async def verify(connection: Any) -> None:
     definitions: dict[tuple[str, str], str] = {}
     touches_outcome: set[tuple[str, str]] = set()
     for row in outcome_checks:
-        key = (row["table_name"], row["conname"])
-        definitions[key] = row["definition"]
+        con = (row["table_name"], row["conname"])
+        definitions[con] = row["definition"]
         if row["referenced_column"] == "outcome":
-            touches_outcome.add(key)
+            touches_outcome.add(con)
     outcome_by_table: dict[str, list[str]] = {}
-    for key, definition in definitions.items():
-        if key in touches_outcome:
-            outcome_by_table.setdefault(key[0], []).append(definition)
+    for con, definition in definitions.items():
+        if con in touches_outcome:
+            outcome_by_table.setdefault(con[0], []).append(definition)
     narrow_outcome = sorted(
         f"core.{table}" for table in ("session_stops", "session_wakes")
         if not all(_outcome_check_allows_stopped(definition)
