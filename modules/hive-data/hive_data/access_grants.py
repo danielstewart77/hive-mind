@@ -192,15 +192,32 @@ async def delete_group(group_id: int, *, unit: Unit | None = None) -> Row:
 
     Both hang on the group by foreign key with cascade, so a deleted group
     is lost by every mind that was in it and holds nothing of its own.
+
+    It answers with the members it took and whether the group held any
+    role, read under the group's hold in the same unit of work as the
+    deletion, so the console brings exactly those minds' skills folders
+    into line and cannot reconcile against a member list a second
+    administrator changed in between.
     """
+    from . import roles
+
     gid = int(group_id)
 
     async def _write(u: Unit) -> Row:
         await u.hold(f"board:group:{gid}")
         if not await _group_exists(u, gid):
             raise _group_gone()
-        return await u.execute(
+        members = await u.fetch(
+            f'SELECT "mind_id" FROM {qualified(MEMBERS)} '
+            'WHERE "group_id" = $1 ORDER BY "mind_id"', gid)
+        holding = await u.fetch(
+            f'SELECT "role_id" FROM {qualified(roles.GROUP_ROLES)} '
+            'WHERE "group_id" = $1', gid)
+        written = await u.execute(
             f"DELETE FROM {qualified(GROUPS)} WHERE \"id\" = $1", gid)
+        written["members"] = [m["mind_id"] for m in members]
+        written["held_roles"] = bool(holding)
+        return written
 
     if unit is not None:
         return await _write(unit)
@@ -379,6 +396,11 @@ async def give_group_role(group_id: int, role_id: int, *,
     holds it already — and the operator role is refused in words: it
     carries host credentials that are prepared per mind, and a group must
     not hand those out.
+
+    It answers with the minds in the group, read under the group's hold in
+    the same unit of work as the giving, so the console brings exactly
+    those minds' skills folders into line and cannot reconcile against a
+    member list a second administrator changed in between.
     """
     from . import roles
 
@@ -386,7 +408,7 @@ async def give_group_role(group_id: int, role_id: int, *,
     rid = int(role_id)
     now = time.time() if at is None else at
 
-    async def _write(u: Unit) -> None:
+    async def _write(u: Unit) -> list[str]:
         await u.hold(f"board:group:{gid}")
         if not await _group_exists(u, gid):
             raise _group_gone()
@@ -413,40 +435,49 @@ async def give_group_role(group_id: int, role_id: int, *,
             'WHERE "group_id" = $1 ORDER BY "mind_id"', gid)
         for member in members:
             await roles.ensure_managed(member["mind_id"], at=now, unit=u)
+        return [m["mind_id"] for m in members]
 
     if unit is not None:
-        await _write(unit)
-        return
+        return await _write(unit)
     from .unit import transaction
     async with transaction() as u:
-        await _write(u)
+        return await _write(u)
 
 
 async def take_group_role(group_id: int, role_id: int, *,
-                          unit: Unit | None = None) -> None:
+                          unit: Unit | None = None) -> list[str]:
     """Take a role away from a group. Every mind in it loses the role on
     its next read, unless it holds it directly or through another group;
     nothing is restarted. The mind is never taken out of role management:
-    a mind under role management stays under it."""
+    a mind under role management stays under it.
+
+    It answers with the minds in the group, read under the group's hold in
+    the same unit of work as the taking, so the console brings exactly
+    those minds' skills folders into line and cannot reconcile against a
+    member list a second administrator changed in between.
+    """
     from . import roles
 
     gid = int(group_id)
     rid = int(role_id)
 
-    async def _write(u: Unit) -> None:
+    async def _write(u: Unit) -> list[str]:
         await u.hold(f"board:group:{gid}")
         if not await _group_exists(u, gid):
             raise _group_gone()
+        members = await u.fetch(
+            f'SELECT "mind_id" FROM {qualified(MEMBERS)} '
+            'WHERE "group_id" = $1 ORDER BY "mind_id"', gid)
         await u.execute(
             f"DELETE FROM {qualified(roles.GROUP_ROLES)} "
             'WHERE "group_id" = $1 AND "role_id" = $2', gid, rid)
+        return [m["mind_id"] for m in members]
 
     if unit is not None:
-        await _write(unit)
-        return
+        return await _write(unit)
     from .unit import transaction
     async with transaction() as u:
-        await _write(u)
+        return await _write(u)
 
 
 async def group_roles(group_id: int, *, unit: Unit | None = None) -> list[Row]:

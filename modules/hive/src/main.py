@@ -5996,15 +5996,17 @@ async def api_delete_access_group(group_id: str,
     member it held roles is brought into line as a direct role change
     does, and reported if it could not be."""
     gid = _group_id(group_id)
-    members = await store.access_members_of(gid)
-    held_roles = await store.access_group_roles(gid)
     try:
-        await store.access_delete_group(gid)
+        # The members and the held roles are read under the group's hold in
+        # the same unit of work as the deletion, so the folders are brought
+        # into line for exactly the minds the deletion took the roles from.
+        removed = await store.access_delete_group(gid)
     except MissingReference as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     answer: dict = {"ok": True}
-    if held_roles and members:
-        answer["attachments"] = await _attach_for_group_role_change(members, actor)
+    if removed["held_roles"] and removed["members"]:
+        answer["attachments"] = await _attach_for_group_role_change(
+            removed["members"], actor)
     log_event(log, "access.group.deleted", **_access_actor_fields(actor),
               group_id=gid)
     return answer
@@ -6115,9 +6117,12 @@ async def api_give_group_role(group_id: str, body: dict,
     if not isinstance(role_id, int) or isinstance(role_id, bool):
         raise HTTPException(status_code=400,
                             detail="role_id must be a role id")
-    members = await store.access_members_of(gid)
     try:
-        await store.access_give_group_role(gid, role_id)
+        # The members are the ones the giving read under the group's hold,
+        # so the folders are brought into line for exactly the minds that
+        # now hold the role — not a list a second administrator may have
+        # changed between a read here and the write.
+        members = await store.access_give_group_role(gid, role_id)
     except ValueRefused as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except MissingReference as exc:
@@ -6142,9 +6147,11 @@ async def api_take_group_role(group_id: str, role_id: str,
     except (TypeError, ValueError):
         raise HTTPException(status_code=400,
                             detail="role_id must be a role id") from None
-    members = await store.access_members_of(gid)
     try:
-        await store.access_take_group_role(gid, rid)
+        # The members are the ones the taking read under the group's hold,
+        # so the folders are brought into line for exactly the minds that
+        # no longer hold the role through it.
+        members = await store.access_take_group_role(gid, rid)
     except MissingReference as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     answer: dict = {"ok": True, "group_id": gid, "role_id": rid}

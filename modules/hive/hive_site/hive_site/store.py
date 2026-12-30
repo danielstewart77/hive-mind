@@ -652,9 +652,12 @@ async def access_rename_group(group_id: int, name: str) -> Row:
                                                       unit=_live())
 
 
-async def access_delete_group(group_id: int) -> int:
+async def access_delete_group(group_id: int) -> dict:
+    """Delete a group; answers its row count, the members it took and
+    whether it held any role, so the console reconciles exactly those."""
     written = await hive_data.access_grants.delete_group(group_id, unit=_live())
-    return int(written["rows"])
+    return {"rows": int(written["rows"]), "members": written["members"],
+            "held_roles": written["held_roles"]}
 
 
 async def access_add_member(group_id: int, mind_id: str) -> None:
@@ -687,14 +690,18 @@ async def access_group_accesses(group_id: int) -> list[str]:
     return await hive_data.access_grants.group_accesses(group_id, unit=_live())
 
 
-async def access_give_group_role(group_id: int, role_id: int) -> None:
-    await hive_data.access_grants.give_group_role(group_id, role_id,
-                                                  unit=_live())
+async def access_give_group_role(group_id: int, role_id: int) -> list:
+    """Give a group a role; answers the minds in it, read under the
+    group's hold, so the console reconciles exactly those."""
+    return await hive_data.access_grants.give_group_role(group_id, role_id,
+                                                         unit=_live())
 
 
-async def access_take_group_role(group_id: int, role_id: int) -> None:
-    await hive_data.access_grants.take_group_role(group_id, role_id,
-                                                  unit=_live())
+async def access_take_group_role(group_id: int, role_id: int) -> list:
+    """Take a role from a group; answers the minds in it, read under the
+    group's hold, so the console reconciles exactly those."""
+    return await hive_data.access_grants.take_group_role(group_id, role_id,
+                                                         unit=_live())
 
 
 async def access_group_roles(group_id: int) -> list[Row]:

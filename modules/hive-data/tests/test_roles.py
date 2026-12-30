@@ -421,3 +421,36 @@ async def test_joining_a_group_and_giving_it_a_role_cannot_slip_past_each_other(
         assert await roles.is_managed(mind) is True
         slugs = {r["slug"] for r in await roles.roles_of(mind)}
         assert any(slug.startswith(f"race-{attempt}-") for slug in slugs), slugs
+
+
+async def test_the_group_role_operations_report_the_minds_they_touched(connected):
+    """The console reconciles the skills folders of exactly the minds a
+    group-role change touched, read under the group's hold in the same unit
+    of work as the change, so a second administrator cannot change the
+    membership between a read of the members and the write (feature 2.52,
+    the reconcile race). The operations answer with the members: giving and
+    taking a role name the minds in the group, and a deletion names the
+    minds it took and whether the group held a role."""
+    from hive_data import access_grants
+
+    await _general()
+    writer = await _role("Reported Writer", skills=["remember"])
+    group = await access_grants.create_group(f"Reported {_tag()}")
+    gid = group["row"]["id"]
+    first = f"mind-{_tag()}"
+    second = f"mind-{_tag()}"
+    await access_grants.add_member(gid, first)
+    await access_grants.add_member(gid, second)
+
+    given = await access_grants.give_group_role(gid, writer)
+    assert given == sorted([first, second])
+
+    taken = await access_grants.take_group_role(gid, writer)
+    assert taken == sorted([first, second])
+
+    # A group that still holds a role reports it, so the console knows the
+    # deletion takes roles from the minds it names.
+    await access_grants.give_group_role(gid, writer)
+    removed = await access_grants.delete_group(gid)
+    assert removed["members"] == sorted([first, second])
+    assert removed["held_roles"] is True
