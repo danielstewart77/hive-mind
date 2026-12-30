@@ -112,3 +112,40 @@ async def test_a_stopped_codex_turn_runs_the_mind_rotation_check_as_killed_for_i
     assert len(payloads) == 1
     assert payloads[0]["error_code"] == "TURN_KILLED"
     assert payloads[0]["session_id"] == "thread-under-test"
+
+
+async def test_a_stopped_codex_turn_reports_its_dropped_thread_to_the_gateway(
+    codex, monkeypatch, tmp_path,
+):
+    """Story 1072: a stop drops the thread in this process, but the gateway's
+    row is the durable copy every respawn is handed — so the drop is reported
+    there too. Without the report the row still holds the thread with the
+    unfinished turn sitting in it, and the message after the stop is not
+    answered as itself: proved against codex 0.163.0 through the proxy, a
+    thread stopped early has an empty rollout and `codex exec resume` dies
+    before saying anything. The fake has minted a thread, so there is a
+    thread to drop; only the `codex` process and the gateway's endpoint are
+    faked — the turn, the interrupt and the report all run."""
+    (tmp_path / "codex").write_text(THREAD_SCRIPT)
+    monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+    sent = []
+
+    class _Answer:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _urlopen(request, timeout=None):
+        sent.append((request.full_url, json.loads(request.data.decode())))
+        return _Answer()
+
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _urlopen)
+
+    await _stopped_turn(codex)
+
+    assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
+                     {"harness_sid": ""})]

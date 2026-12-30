@@ -8,6 +8,7 @@ process that dies mid-turn does. The harness's own turn loop runs for real.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import stat
 
@@ -50,3 +51,47 @@ async def test_a_codex_turn_whose_process_dies_before_finishing_ends_on_a_fault_
     assert result["is_error"] is True
     assert result["stop_reason"] == "error"
     assert result["error"]
+
+
+async def test_a_codex_turn_whose_process_died_reports_its_dropped_thread_to_the_gateway(
+    codex, monkeypatch, tmp_path,
+):
+    """Story 1072: a turn that died mid-turn leaves the unfinished turn in
+    its thread, and the gateway's row is the durable copy every respawn is
+    handed — so the drop is reported there too, or the respawn resumes the
+    dead thread and the next message is not answered as itself. The fake has
+    minted a thread before it dies, so there is a thread to drop; only the
+    `codex` process and the gateway's endpoint are faked."""
+    thread_then_dies = """#!/bin/sh
+cat > /dev/null
+echo '{"type":"thread.started","thread_id":"thread-under-test"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Half an answ"}}'
+exit 7
+"""
+    (tmp_path / "codex").write_text(thread_then_dies)
+    monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+    sent = []
+
+    class _Answer:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _urlopen(request, timeout=None):
+        sent.append((request.full_url, json.loads(request.data.decode())))
+        return _Answer()
+
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _urlopen)
+
+    events = [event async for event in codex._run_codex_turn("s1", "go", None)]
+
+    # The story 1071 ending still holds — the fault is what tells us the
+    # turn died on the branch this guards.
+    assert events[-1]["type"] == "result"
+    assert events[-1]["is_error"] is True
+    assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
+                     {"harness_sid": ""})]
