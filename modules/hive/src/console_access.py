@@ -8,6 +8,7 @@ Enforcement lives in route_access.AccessMiddleware.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import time
 
@@ -164,28 +165,35 @@ BOARD_NO_READ_ACCESS = (
     "this mind lacks access to read the board")
 
 
-async def _board_door(presented: str, slugs: tuple[str, ...], *,
-                      reads: bool) -> str | None:
-    """The board's door for one presented key, shared by its three bearers.
+#: The board's door runs once per bearer a route names — up to three on a
+#: read — and all of them present the one key of the one request. The key,
+#: the mind's roles and its access are the same for all three, so the
+#: lookup is read once and memoised here, in a context variable the
+#: request's task owns. A task copies the context it is spawned from and
+#: every set stays inside the task, so the memo dies with the request and
+#: is never carried to the next: a taken-away decision is still refused on
+#: the very next attempt (requirement 7), because the next request is a new
+#: task whose memo starts empty. Nothing is cached between requests.
+_DOOR_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "hive_board_door_memo", default=None)
 
-    The key is recognised from the one record of keys in the hive database,
-    on this request and never remembered. Then the mind's roles and its
-    access to read the board are read from the hive database too: a taken-
-    away decision is checked before roles and groups and beats both, so a
-    mind from which read the board was taken away is refused the whole
-    board, writing included, even where a role or a group gives it. A role
-    opens the door as it always did; a mind with the access and no role
-    opens the reads when `reads` is set, and nothing else.
 
-    A failure to read either is refused loudly: the mind is told the lookup
-    failed and never let in by default, the failure is written to the
-    console's log and to the hive errors page, and it is never turned into
-    "no access". That holds at the first read too — a key that cannot be
-    read because the hive cannot answer refuses every key with the same
-    saying, never the fixed 401 that reads as "your key is wrong" while
-    nothing is wrong with it. A key that is not a live mind's — answered
-    from a record the hive did read — keeps the table's one fixed answer,
-    which every surface gives word for word.
+def _door_memo() -> dict:
+    memo = _DOOR_MEMO.get()
+    if memo is None:
+        memo = {}
+        _DOOR_MEMO.set(memo)
+    return memo
+
+
+async def _board_lookup(value: str):
+    """The mind, its role slugs and its access to read the board, read once
+    per request for one presented key.
+
+    Answers `(mind, held, answer)`, or None for a key that is not a live
+    mind's. A read that fails is logged, refused loudly and memoised as the
+    refusal, so the bearer that runs next is told the same without reading
+    again or logging the same failure twice.
     """
     import hashlib
     import logging
@@ -193,31 +201,74 @@ async def _board_door(presented: str, slugs: tuple[str, ...], *,
     from hive_data import access_grants, core, roles
     from route_access import BearerRefused
 
-    value = str(presented or "").strip()
-    if not value:
-        return None
+    memo = _door_memo()
+    if value in memo:
+        cached = memo[value]
+        if isinstance(cached, BearerRefused):
+            raise cached
+        return cached
     try:
         row = await core.credential_for_token(
             hashlib.sha256(value.encode("utf-8")).hexdigest())
-        if row is None or str(row["role"] or "") != "mind":
-            return None
-        mind = await core.get_mind_by_id_or_name(str(row["holder"]))
-        if not mind:
-            return None
     except Exception as exc:  # noqa: BLE001 - said, never silent
         logging.getLogger("hive-control-plane").error(
             "board credential lookup failed: %s", exc, exc_info=True)
-        raise BearerRefused(BOARD_CREDENTIAL_LOOKUP_FAILED,
-                            status=503) from exc
+        refused = BearerRefused(BOARD_CREDENTIAL_LOOKUP_FAILED, status=503)
+        memo[value] = refused
+        raise refused from exc
+    if row is None or str(row["role"] or "") != "mind":
+        memo[value] = None
+        return None
+    holder = str(row["holder"])
     try:
+        mind = await core.get_mind_by_id_or_name(holder)
+        if not mind:
+            memo[value] = None
+            return None
         held = {r["slug"] for r in await roles.roles_of(mind["mind_id"])}
         answer = await access_grants.access_of(
             mind["mind_id"], access_grants.READ_THE_BOARD)
     except Exception as exc:  # noqa: BLE001 - said, never silent, never "no access"
         logging.getLogger("hive-control-plane").error(
-            "board access lookup failed for mind %s: %s",
-            mind["name"], exc, exc_info=True)
-        raise BearerRefused(BOARD_LOOKUP_FAILED, status=503) from exc
+            "board access lookup failed for mind %s: %s", holder, exc,
+            exc_info=True)
+        refused = BearerRefused(BOARD_LOOKUP_FAILED, status=503)
+        memo[value] = refused
+        raise refused from exc
+    result = (mind, held, answer)
+    memo[value] = result
+    return result
+
+
+async def _board_door(presented: str, slugs: tuple[str, ...], *,
+                      reads: bool) -> str | None:
+    """The board's door for one presented key, shared by its three bearers.
+
+    The lookup — the key, the mind's roles and its access — is read once
+    per request (``_board_lookup``); the decision is applied here per
+    bearer. A taken-away decision is checked before roles and groups and
+    beats both, so a mind from which read the board was taken away is
+    refused the whole board, writing included, even where a role or a group
+    gives it. A role opens the door as it always did; a mind with the
+    access and no role opens the reads when `reads` is set, and nothing
+    else.
+
+    A failure to read is refused loudly by the lookup — the mind is told
+    the lookup failed and never let in by default, the failure is written
+    to the console's log and to the hive errors page, and it is never
+    turned into "no access". A key that is not a live mind's — answered
+    from a record the hive did read — keeps the table's one fixed answer,
+    which every surface gives word for word.
+    """
+    from route_access import BearerRefused
+
+    value = str(presented or "").strip()
+    if not value:
+        return None
+    looked = await _board_lookup(value)
+    if looked is None:
+        return None
+    mind, held, answer = looked
     if answer["taken_away"]:
         raise BearerRefused(BOARD_TAKEN_AWAY, status=403)
     if held & set(slugs):

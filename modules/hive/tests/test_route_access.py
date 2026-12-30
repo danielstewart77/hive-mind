@@ -1251,6 +1251,39 @@ def test_a_failed_credential_lookup_is_refused_loudly_and_recorded(
                for item in errors)
 
 
+def test_the_board_door_reads_fresh_on_every_request_not_once_per_key(builtin_console):
+    """Requirement 7: an access given or taken away is the answer on the
+    very next attempt, nothing being restarted. The board's door reads the
+    lookup once per request however many of its bearers run, and the memo
+    dies with the request: a second request reads the record afresh, so an
+    access given between the two is held and one taken away is refused on
+    the very next attempt."""
+    from hive_data import access_grants
+
+    _a_mind_with_a_key_only("a-fresh-reader", name="fresh-reader")
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-fresh-reader"}
+
+    # The first request: no access, refused.
+    first = client.get("/api/kanban/data", headers=mind)
+    assert first.status_code == 403, first.text
+
+    # The access is given between the two requests.
+    run(access_grants.give_access("id-fresh-reader", "read-the-board"))
+
+    # The second request holds it: the memo did not carry the first
+    # request's "no access" across into this one.
+    second = client.get("/api/kanban/data", headers=mind)
+    assert second.status_code == 200, second.text
+
+    # Taken away again: refused on the very next attempt, and told so.
+    run(access_grants.take_access_away(
+        "id-fresh-reader", "read-the-board"))
+    third = client.get("/api/kanban/data", headers=mind)
+    assert third.status_code == 403, third.text
+    assert "taken away from this mind" in third.json()["detail"]
+
+
 def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
     """The board's reads carry the third bearer; no write does. A mind given
     read the board reaches the reads and nothing else on the board, read off
