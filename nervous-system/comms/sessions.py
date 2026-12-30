@@ -820,6 +820,13 @@ class SessionManager:
         #: turn when its stream ends, so a stop asked for is told apart from a
         #: stream that broke. Cleared when the next turn takes the lock.
         self._interrupts_asked: dict[str, int] = {}
+        #: Sessions whose last stop request was answered nothing_running with
+        #: the pass's ending not yet read: the request stands unconfirmed
+        #: until the stream says which ending it is — a result or a
+        #: replacement consumes it as the stop it was asked for, a stream
+        #: that ends with no result takes it back (story 1058, PR 501 Major
+        #: 1's codex window). Cleared when the next turn takes the lock.
+        self._interrupts_unconfirmed: dict[str, bool] = {}
         #: Sessions whose turn has had a pass ending read off its stream. A
         #: stop asked from there is a stop of the turn between its passes —
         #: the replacement gap, where a per-turn mind runs no process and
@@ -3048,6 +3055,7 @@ class SessionManager:
                 # turn that finished first, must not make this turn's own
                 # dropped stream read as a stop somebody asked for.
                 self._interrupts_asked.pop(session_id, None)
+                self._interrupts_unconfirmed.pop(session_id, None)
                 self._turn_result_seen.pop(session_id, None)
                 outcome: dict = {}
                 # Story 1067: a rotation — or a goal run continuing into its
@@ -3104,7 +3112,26 @@ class SessionManager:
                         # propagates: the turn ends as the failure it is,
                         # loudly, and the request stands unspent.
                         if follow and self._interrupts_asked.get(session_id, 0) > 0:
-                            await self._clear_resend(session_id)
+                            # The clear is retried a few times: it is the
+                            # write that makes the stop true on the row, a
+                            # database that refuses it once may refuse it a
+                            # moment less, and the debt standing on the row
+                            # is what a restart would send. A clear that
+                            # fails every time still propagates — the debt
+                            # standing is named by the failure, not hidden
+                            # by it (PR 501 Minor 2).
+                            for _attempt in range(3):
+                                try:
+                                    await self._clear_resend(session_id)
+                                    break
+                                except Exception:
+                                    if _attempt == 2:
+                                        raise
+                                    log.warning(
+                                        "clear of the owed re-send for "
+                                        "session %s refused (attempt %d); "
+                                        "retrying", session_id, _attempt + 1)
+                                    await asyncio.sleep(0.05 * (_attempt + 1))
                             if await self._take_interrupt_request(session_id):
                                 stopped = self._stopped_on_request_event(session_id)
                                 await self._publish_session_event(session_id, stopped)
@@ -3831,6 +3858,14 @@ class SessionManager:
                             # of, so it says so: without this the surface sees
                             # only a stream that ended, which is what a broken
                             # connection looks like too.
+                            # A request left unconfirmed by a mind that
+                            # answered nothing_running is taken back first:
+                            # the mind did not carry the stop out, and the
+                            # drop that followed it is the drop it is (story
+                            # 1058) — a confirmed request, if one stands
+                            # beside it, still reads the ending.
+                            if self._interrupts_unconfirmed.pop(session_id, False):
+                                self._withdraw_interrupt_request(session_id)
                             if await self._take_interrupt_request(session_id):
                                 stopped = self._stopped_on_request_event(session_id)
                                 if resend:
@@ -3846,6 +3881,11 @@ class SessionManager:
                 # beside the first.
                 if not _turn_events and outcome.get("unaccepted") is not False:
                     outcome["unaccepted"] = True
+                if self._interrupts_unconfirmed.pop(session_id, False):
+                    # As above: the mind answered nothing_running to a stop,
+                    # and the transport that followed it is the drop it is,
+                    # not the stop (story 1058).
+                    self._withdraw_interrupt_request(session_id)
                 if not outcome.get("unaccepted") and await self._take_interrupt_request(session_id):
                     # The interrupt closes the mind's end of this stream, and a
                     # closed stream can surface here as a transport error. It is
@@ -5161,13 +5201,25 @@ class SessionManager:
                 # withdrawing it would lose the stop and let the re-send run.
                 # The request stays recorded for the pass boundary to read, as
                 # it does when no process entry is registered at all, and the
-                # answer stays an honest nothing_running. While the stream is
-                # still open the same answer is withdrawn as before: the mind
-                # did not carry the stop out, and a drop that follows one must
-                # not read as it (story 1058).
-                if not (isinstance(result, dict)
+                # answer stays an honest nothing_running.
+                if (isinstance(result, dict)
                         and result.get("message") == "nothing_running"
                         and self._turn_result_seen.get(session_id)):
+                    pass  # kept for the pass boundary, above.
+                elif (isinstance(result, dict)
+                        and result.get("message") == "nothing_running"):
+                    # The pass's ending is not known yet, and it may be
+                    # imminent: the codex adapter's own turn-end runs its
+                    # rotation check before the result leaves it, and a stop
+                    # asked in that window finds a mind whose process is
+                    # already gone — an honest nothing_running. The request
+                    # stands unconfirmed until the stream says which ending
+                    # it is: a result or a replacement pass consumes it as
+                    # the stop it was asked for; a stream that ends with no
+                    # result withdraws it here, as story 1058 requires, and
+                    # the drop reads as the drop it is.
+                    self._interrupts_unconfirmed[session_id] = True
+                else:
                     self._withdraw_interrupt_request(session_id)
         finally:
             if asked:

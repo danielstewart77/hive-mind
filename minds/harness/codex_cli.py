@@ -1016,8 +1016,16 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # status is known now the process is reaped, and a SIGKILL from the
     # out-of-memory killer reads nothing alike from exit 7 — someone reading
     # the fault has to be able to tell them apart (PR 501 Minor 4). The
-    # reap leaves the stderr pipe at EOF; the drain holds what it read.
-    await asyncio.gather(stderr_drain, return_exceptions=True)
+    # reap leaves the stderr pipe at EOF; the drain holds what it read. The
+    # wait is bounded: a child outliving codex on the inherited descriptor
+    # would hold the pipe open past the reap, and the fault must not wait on
+    # it forever — the tail read so far is the tail.
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(stderr_drain, return_exceptions=True), timeout=5.0)
+    except asyncio.TimeoutError:
+        log.warning("%s session %s: the stderr drain outlived the reaped "
+                    "process", NAME, sid)
     status = proc.returncode
     said = bytes(stderr_tail).decode("utf-8", "replace").strip()
     detail = f"exit status {status}"

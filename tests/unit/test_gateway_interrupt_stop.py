@@ -646,6 +646,7 @@ async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monk
         "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
 
     settling = asyncio.Event()
+    release = asyncio.Event()
 
     async def replaced(replacement, content, images):
         # The overflow wrote the re-send it owes, undispatched, the way the
@@ -653,6 +654,10 @@ async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monk
         await sessions_module._update_session(
             session["id"], resend_content=content, resend_dispatched_at=None)
         settling.set()
+        # The boundary holds here: it runs the moment this returns, in the
+        # same task step, before the coroutine below is ever scheduled — the
+        # stop and the failing clear are set up before the hold lifts.
+        await release.wait()
         return {"next": {"content": content, "images": images, "resend": False}}
 
     monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
@@ -670,6 +675,7 @@ async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monk
         raise RuntimeError("the database refused the write")
 
     monkeypatch.setattr(gateway, "_clear_resend", failing_clear)
+    release.set()
 
     with pytest.raises(RuntimeError):
         await asyncio.wait_for(turn, 5)
@@ -680,3 +686,50 @@ async def test_a_stop_whose_re_send_clear_fails_is_not_spent(gateway, mind, monk
     # The debt is still on the row — the clear never landed.
     row = await gateway._get_row(session["id"])
     assert row["resend_content"] is not None
+
+
+async def test_a_stop_asked_before_the_overflow_result_is_read_stops_the_turn_at_the_boundary(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 1's codex window: the mind's process is gone — its
+    # adapter is running its turn-end, the rotation check, before the result
+    # leaves it — and a stop asked there answers an honest nothing_running
+    # with the pass's ending not yet read off the stream. The request stands
+    # unconfirmed; the overflow result then arrives and the boundary reads
+    # the stop: the re-send never begins.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.scripted = [(None, {"ok": True, "message": "nothing_running"})]
+    mind.ends_on_interrupt = False
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": False}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # The stream is open and the pass's ending not yet read: the stop is
+    # asked, and the mind — its process already gone — answers nothing.
+    await gateway.interrupt_session(session["id"])
+    # The pass then ends on the overflow: the result the stop was asked
+    # before was read.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    release.set()
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1]["type"] == "result"
+    assert events[-1].get("stopped_on_request") is True
+    assert events[-1]["is_error"] is False
+    # The re-send never began.
+    assert mind.calls == 1
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is None
