@@ -214,6 +214,23 @@ async def _reap_proc(proc: asyncio.subprocess.Process | None) -> None:
         log.warning("codex pid %s did not exit within 5s of SIGKILL", proc.pid)
 
 
+async def _await_stderr_drain(drain: asyncio.Task, name: str,
+                              sid: str) -> None:
+    """Let the stderr drain finish before an ending reads off it.
+
+    The reap leaves the stderr pipe at EOF and the drain holds what it read.
+    The wait is bounded: a child outliving codex on the inherited descriptor
+    would hold the pipe open past the reap, and the ending must not wait on
+    it forever — the tail read so far is the tail (PR 501 Nit 2).
+    """
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(drain, return_exceptions=True), timeout=5.0)
+    except asyncio.TimeoutError:
+        log.warning("%s session %s: the stderr drain outlived the reaped "
+                    "process", name, sid)
+
+
 async def start_session(body: dict) -> Any:
     """Record this session from a gateway spawn payload; turns spawn later.
 
@@ -833,8 +850,12 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
                 if not chunk:
                     break
                 stderr_tail.extend(chunk)
-                if len(stderr_tail) > 8192:
-                    del stderr_tail[:-2048]
+                # The tail is a sentence's worth, not a log's: the reason
+                # carries the last of what stderr said — enough to tell a
+                # SIGKILL from a crash — and a chatty tool can neither fill
+                # the pipe nor hand the chat eight kilobytes (PR 501 Nit 1).
+                if len(stderr_tail) > 512:
+                    del stderr_tail[:-128]
         except (OSError, ValueError):
             # The pipe closed under us; the tail we hold is the tail.
             pass
@@ -939,6 +960,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
                 yield _empty_turn_frame()
             await _reap_proc(proc)
             state["proc"] = None
+            # The ending is read off the stderr tail: let the drain finish
+            # at the pipe's end of file, bounded (PR 501 Nit 2).
+            await _await_stderr_drain(stderr_drain, NAME, sid)
             yield {
                 "type": "result",
                 "session_id": current_thread_id,
@@ -966,6 +990,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
                 yield _empty_turn_frame()
             await _reap_proc(proc)
             state["proc"] = None
+            # As for the completed ending: the drain finishes at the pipe's
+            # end of file, bounded (PR 501 Nit 2).
+            await _await_stderr_drain(stderr_drain, NAME, sid)
             await _run_rotation_check(state, sid, current_thread_id, env, code)
             yield {"type": "result", "stop_reason": "error", "is_error": True,
                    "error_code": code, "error": error_msg}
@@ -986,6 +1013,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         await asyncio.to_thread(_report_thread, sid, None, current_thread_id)
         # Codex fires no Stop for a turn nobody let finish, so measure it here.
         await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
+        # The interrupt reaped the process, so the stderr pipe is at its end
+        # of file: let the drain finish, bounded (PR 501 Nit 2).
+        await _await_stderr_drain(stderr_drain, NAME, sid)
         yield {"type": "result", "session_id": current_thread_id,
                "stop_reason": "stopped", "is_error": False}
         return
@@ -1016,16 +1046,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # status is known now the process is reaped, and a SIGKILL from the
     # out-of-memory killer reads nothing alike from exit 7 — someone reading
     # the fault has to be able to tell them apart (PR 501 Minor 4). The
-    # reap leaves the stderr pipe at EOF; the drain holds what it read. The
-    # wait is bounded: a child outliving codex on the inherited descriptor
-    # would hold the pipe open past the reap, and the fault must not wait on
-    # it forever — the tail read so far is the tail.
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(stderr_drain, return_exceptions=True), timeout=5.0)
-    except asyncio.TimeoutError:
-        log.warning("%s session %s: the stderr drain outlived the reaped "
-                    "process", NAME, sid)
+    # reap leaves the stderr pipe at EOF; the drain holds what it read, and
+    # the wait for it is bounded (PR 501 Nit 2).
+    await _await_stderr_drain(stderr_drain, NAME, sid)
     status = proc.returncode
     said = bytes(stderr_tail).decode("utf-8", "replace").strip()
     detail = f"exit status {status}"
