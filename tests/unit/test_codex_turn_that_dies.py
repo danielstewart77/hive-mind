@@ -94,7 +94,7 @@ exit 7
     assert events[-1]["type"] == "result"
     assert events[-1]["is_error"] is True
     assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
-                     {"harness_sid": ""})]
+                     {"harness_sid": "", "expected_thread": "thread-under-test"})]
 
 
 async def test_a_codex_turn_that_failed_reports_its_dropped_thread_to_the_gateway(
@@ -139,4 +139,4 @@ exit 3
     assert events[-1]["stop_reason"] == "error"
     assert events[-1]["is_error"] is True
     assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
-                     {"harness_sid": ""})]
+                     {"harness_sid": "", "expected_thread": "thread-under-test"})]

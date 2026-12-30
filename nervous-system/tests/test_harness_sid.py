@@ -62,6 +62,32 @@ def test_empty_harness_sid_clears_a_failed_codex_thread(comms_db) -> None:
     _run(scenario())
 
 
+def test_a_clear_naming_another_thread_leaves_the_row_alone(comms_db) -> None:
+    """Story 1072: a drop reported late names the thread it drops, and the
+    clear lands only while the row still holds that one — a retry that has
+    already minted a newer thread keeps it, and the clear that matches
+    clears."""
+
+    async def scenario() -> None:
+        mgr = await _manager()
+        try:
+            await seed_session(
+                "s4", conversation_id="gateway-conversation",
+                harness_sid="newer-thread", surface="web", surface_id="u1",
+                model="gpt", status="idle", mind_id="m1",
+            )
+            row = await mgr.set_harness_sid(
+                "s4", "", expected_thread="dropped-thread")
+            assert row["harness_sid"] == "newer-thread"
+            row = await mgr.set_harness_sid(
+                "s4", "", expected_thread="newer-thread")
+            assert row["harness_sid"] is None
+        finally:
+            await close_manager(mgr)
+
+    _run(scenario())
+
+
 def test_codex_thread_started_event_is_persisted(comms_db) -> None:
     class Response:
         status = 200

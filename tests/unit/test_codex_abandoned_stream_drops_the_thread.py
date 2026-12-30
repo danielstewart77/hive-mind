@@ -83,7 +83,7 @@ async def test_an_abandoned_codex_stream_drops_its_thread_and_reports_the_drop(
     await body.aclose()
 
     assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
-                     {"harness_sid": ""})]
+                     {"harness_sid": "", "expected_thread": "thread-under-test"})]
     assert codex.THREADS.get("s1") is None
     assert codex.SESSIONS["s1"]["thread_id"] is None
     assert codex.SESSIONS["s1"]["in_flight"] is False

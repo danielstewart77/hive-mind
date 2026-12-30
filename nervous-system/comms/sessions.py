@@ -3678,6 +3678,22 @@ class SessionManager:
                                 )
                                 break
 
+                            # The physical ending of the turn, captured
+                            # before any relabelling: a stop asked during a
+                            # rotation's re-send that the pass answers anyway
+                            # is reported as stopped (story 1067), but the
+                            # turn ran on its thread to completion and the
+                            # thread is valid — the clear below follows the
+                            # physical ending, not the reported one. A
+                            # result the mind emitted before it spawned
+                            # anything carries no stop_reason and drops no
+                            # thread, so it clears nothing either.
+                            _turn_did_not_finish = (
+                                event.get("type") == "result"
+                                and event.get("stop_reason")
+                                in ("stopped", "cancelled", "error")
+                            )
+
                             if event.get("type") == "result" and await self._take_interrupt_request(session_id):
                                 # The turn ended on a result of its own. If that
                                 # result says it was cut short, it was cut short
@@ -3696,6 +3712,23 @@ class SessionManager:
                                     event = {**event, "stopped_on_request": True}
                                 elif rotation_pass:
                                     event = self._stopped_on_request_event(session_id)
+                            if _turn_did_not_finish:
+                                # A turn that did not finish leaves its thread
+                                # unfinished on the mind, and the adapter
+                                # reports the drop — but that report travels a
+                                # second connection and can be lost. Reading
+                                # the ending here is ordered after every event
+                                # of this turn in this stream, and before the
+                                # consumer can walk away from the result, so
+                                # the row's durable copy is cleared here too:
+                                # a respawn is never handed a thread whose last
+                                # turn did not finish, and the message after
+                                # the stop is answered as itself (story 1072).
+                                # A row gone mid-turn is the ordinary shape of
+                                # an ended conversation, as it is for every
+                                # write in this loop.
+                                await _update_session(session_id,
+                                                      harness_sid=None)
                             await self._publish_session_event(session_id, event)
                             if observer_only:
                                 continue
@@ -3731,30 +3764,6 @@ class SessionManager:
                                 )
 
                             if event.get("type") == "result":
-                                # A turn that did not finish leaves its
-                                # thread unfinished on the mind, and the
-                                # adapter reports the drop — but that
-                                # report travels a second connection and
-                                # can be lost, and this gateway's own
-                                # thread.started write for the turn can
-                                # still be settling when it lands. Reading
-                                # the ending here is ordered after every
-                                # event of this turn in this stream, so
-                                # the row's durable copy is cleared here
-                                # too: a respawn is never handed a thread
-                                # whose last turn did not finish, and the
-                                # message after the stop is answered as
-                                # itself (story 1072). A result that
-                                # completed leaves the thread alone. A row
-                                # gone mid-turn is the ordinary shape of an
-                                # ended conversation, as it is for every
-                                # write in this loop.
-                                if (event.get("is_error")
-                                        or event.get("stopped_on_request")
-                                        or event.get("stop_reason")
-                                        in ("stopped", "cancelled")):
-                                    await _update_session(session_id,
-                                                          harness_sid=None)
                                 if resend:
                                     # The re-send got its answer, or its
                                     # error: either way it is not owed.
@@ -5203,13 +5212,26 @@ class SessionManager:
         self._wake([session_id])
         return await self._session_dict(session_id)
 
-    async def set_harness_sid(self, session_id: str, harness_sid: str) -> dict:
-        """Persist a provider-native thread id reported by the owning mind."""
+    async def set_harness_sid(self, session_id: str, harness_sid: str,
+                              expected_thread: str | None = None) -> dict:
+        """Persist a provider-native thread id reported by the owning mind.
+
+        An empty ``harness_sid`` clears the row. Given with an
+        ``expected_thread``, the clear lands only while the row still holds
+        that very thread: a drop reported late — the mind's abandoned-stream
+        cleanup racing a retry that has already minted a newer thread — must
+        not wipe the newer thread (story 1072).
+        """
         session = await self._get_row(session_id)
         if not session:
             raise ValueError(f"Session not found: {session_id}")
         value = (harness_sid or "").strip()
         if not value:
+            current = (session.get("harness_sid") or "").strip()
+            if expected_thread is not None and current != expected_thread.strip():
+                # The row has moved to another thread since this one was
+                # dropped; the clear is not this drop's to make.
+                return await self._session_dict(session_id)
             await _update_session(session_id, harness_sid=None)
             return await self._session_dict(session_id)
         current = (session.get("harness_sid") or "").strip()

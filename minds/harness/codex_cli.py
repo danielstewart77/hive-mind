@@ -313,7 +313,8 @@ def _rollout_exists(thread_id: str) -> bool:
 TERMINALS = TmuxTerminals(NAME, PROJECT_DIR)
 
 
-def _report_thread(session_id: str, thread_id: str | None) -> None:
+def _report_thread(session_id: str, thread_id: str | None,
+                   dropped: str | None = None) -> None:
     """Tell hive-comms which provider-native thread belongs to this session.
 
     The gateway is the durable home for the mapping: THREADS lives in this
@@ -328,7 +329,10 @@ def _report_thread(session_id: str, thread_id: str | None) -> None:
     against codex 0.163.0 through the proxy, a thread stopped early has an
     empty rollout and ``codex exec resume`` dies before saying anything,
     which reads as a fault on a message that can only have been answered
-    (story 1072).
+    (story 1072). A clear names the thread it drops (``dropped``): the
+    gateway's clear lands only while the row still holds that one, so a drop
+    reported late — the abandoned-stream cleanup racing a retry that has
+    already minted a newer thread — cannot wipe the newer one.
     """
     # The gateway, not NS_URL: that names the retired monolith server, which
     # no container resolves, so every report failed and a codex conversation
@@ -340,9 +344,12 @@ def _report_thread(session_id: str, thread_id: str | None) -> None:
                     thread_id or "(cleared)", session_id)
         return
     token = mind_key.resolve(os.environ, "COMMS_BEARER_TOKEN")
+    body = {"harness_sid": thread_id or ""}
+    if not thread_id:
+        body["expected_thread"] = dropped or ""
     request = urllib.request.Request(
         f"{base_url}/sessions/{session_id}/harness-state",
-        data=json.dumps({"harness_sid": thread_id or ""}).encode(),
+        data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {token}"} if token else {}),
@@ -932,7 +939,8 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
             # is handed whatever the row says, so the drop is reported
             # there too or the respawn resumes the thread dropped here
             # (story 1072).
-            await asyncio.to_thread(_report_thread, sid, None)
+            await asyncio.to_thread(_report_thread, sid, None,
+                                    current_thread_id)
             if not saw_agent_message:
                 yield _empty_turn_frame()
             await _reap_proc(proc)
@@ -954,7 +962,7 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         # thread the row still held would resume the unfinished turn, and
         # the message after the stop would not be answered as itself
         # (story 1072).
-        await asyncio.to_thread(_report_thread, sid, None)
+        await asyncio.to_thread(_report_thread, sid, None, current_thread_id)
         # Codex fires no Stop for a turn nobody let finish, so measure it here.
         await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
         yield {"type": "result", "session_id": current_thread_id,
@@ -968,7 +976,7 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     THREADS.pop(sid, None)
     # As for every other drop: the gateway's durable copy goes with it, or
     # a respawn resumes the thread dropped here (story 1072).
-    await asyncio.to_thread(_report_thread, sid, None)
+    await asyncio.to_thread(_report_thread, sid, None, current_thread_id)
     if not saw_agent_message:
         yield _empty_turn_frame()
     await _reap_proc(proc)
@@ -1042,9 +1050,10 @@ async def send(sid: str, body: dict) -> Any:
                 # and a turn starting now must read no thread rather than the
                 # abandoned one's.
                 if sess.get("proc") is leftover:
+                    dropped = sess.get("thread_id") or THREADS.get(sid)
                     sess["thread_id"] = None
                     THREADS.pop(sid, None)
-                    await asyncio.to_thread(_report_thread, sid, None)
+                    await asyncio.to_thread(_report_thread, sid, None, dropped)
             if leftover is not None:
                 await _reap_proc(leftover)
                 # Only this turn's process is cleared: a retry that has

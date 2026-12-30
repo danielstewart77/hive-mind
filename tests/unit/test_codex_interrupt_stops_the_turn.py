@@ -167,5 +167,5 @@ async def test_a_stopped_codex_turn_reports_its_dropped_thread_to_the_gateway(
     assert events[-1]["type"] == "result"
     assert events[-1]["stop_reason"] == "stopped"
     assert clear_at_result == [("http://hive-comms:8424/sessions/s1/harness-state",
-                                {"harness_sid": ""})]
+                                {"harness_sid": "", "expected_thread": "thread-under-test"})]
     assert sent == clear_at_result
