@@ -629,7 +629,11 @@ async def _database_says_allows_stopped(
     shutdown, a crash, a connection closed mid-statement: nothing was
     weighed, and the pool's own taxonomy calls those Unreachable rather
     than a refusal naming a check and a step (PR 501 Minor 3, the edges
-    pass).
+    pass). So do resource failures and transaction rollbacks — out of
+    memory, disk full, a hot standby's recovery conflict cancelling the
+    probe: errors that say nothing about the check, and would point the
+    operator at applying a migration for the server's own problem (PR 501
+    Minor 7).
     """
     import asyncpg
     try:
@@ -643,12 +647,18 @@ async def _database_says_allows_stopped(
         # not a refusal: it propagates as what it is (PR 501 Minor 3).
         raise
     except (asyncpg.PostgresConnectionError,
-            asyncpg.OperatorInterventionError):
+            asyncpg.OperatorInterventionError,
+            asyncpg.exceptions.InsufficientResourcesError,
+            asyncpg.exceptions.TransactionRollbackError):
         # The two classes pool.translate names "the server went away under
         # us", and every connection-death shape lives under one of them.
         # The conversion below must not swallow them into a refusal naming
         # a check and a step: a service booting inside a restart window
         # would be sent to apply step 28 for a server that is simply down.
+        # Resource failures — out of memory, disk full — and transaction
+        # rollbacks, a hot standby's recovery conflict among them (SQLSTATE
+        # 40001), say nothing about the check either: the operator is sent
+        # to the server's own problem, not to a migration (PR 501 Minor 7).
         raise
     except asyncpg.PostgresError as exc:
         from .errors import StopOutcomeNarrow

@@ -871,6 +871,59 @@ async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
             await connection.close()
 
 
+async def test_a_resource_failure_or_recovery_conflict_while_weighing_propagates_rather_than_naming_step_28():
+    """PR 501 Minor 7: the conversion labelled every error it had not been
+    told to spare as a narrow outcome check — "apply step 28" — and errors
+    that say nothing about the check went out wearing that label. A check
+    calling a function that raises out of memory (SQLSTATE 53200) refused
+    startup with the driver's "out of memory" inside a sentence pointing
+    at migration step 28, and a hot standby's recovery-conflict cancel
+    (SQLSTATE 40001) did the same: the operator was sent to apply a
+    migration for the server's own problem. Resource failures and
+    transaction rollbacks propagate as what they are now, beside the
+    cancellations and the server-gone classes. The test fails without the
+    re-raises — both errors arrive as StopOutcomeNarrow — and passes with
+    them, each raised by a real function on a real scratch database."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "CREATE FUNCTION core.weigh_out_of_memory() "
+                "RETURNS boolean LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION 'out of memory' "
+                "USING ERRCODE = '53200'; END $$")
+            await connection.execute(
+                "CREATE FUNCTION core.weigh_recovery_conflict() "
+                "RETURNS boolean LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION 'canceling statement due to "
+                "conflict with recovery' USING ERRCODE = '40001'; "
+                "END $$")
+            # Out of memory, disk full: the server's own problem, carried
+            # in the driver's own sentence, and not a refusal naming a
+            # check and a step.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (core.weigh_out_of_memory() OR outcome = 'ended')")
+            with pytest.raises(
+                    asyncpg.exceptions.InsufficientResourcesError) as caught:
+                await schema.verify(connection)
+            assert "out of memory" in str(caught.value)
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            # A hot standby's recovery conflict cancels the probe: a
+            # transaction rollback, and not a sentence about the check.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (core.weigh_recovery_conflict() OR outcome = 'ended')")
+            with pytest.raises(
+                    asyncpg.exceptions.TransactionRollbackError) as caught:
+                await schema.verify(connection)
+            assert "recovery" in str(caught.value)
+        finally:
+            await connection.close()
+
+
 async def test_a_constant_check_that_refuses_every_row_is_weighed_and_refused():
     """PR 501 Nit 6: a bare `CHECK (false)` passed verify — the pg_depend
     join keeps only checks with a dependency on the outcome column, and a
