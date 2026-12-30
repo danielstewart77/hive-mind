@@ -73,7 +73,8 @@ const MIND_STUBS = [
     groups: [{id: 5, name: 'Code minds'}],
     accesses: [{access: 'read-the-board', has: true, given: false,
                 taken_away: false, decision: null,
-                groups: [{id: 5, name: 'Code minds'}]}],
+                groups: [{id: 5, name: 'Code minds'}],
+                roles: [{id: 7, slug: 'board-planner', name: 'Board Planner'}]}],
   })],
 ];
 
@@ -107,6 +108,11 @@ const GROUPS_STUBS = [
   assert.match(accessText, /read-the-board/);
   assert.match(accessText, /has it/);
   assert.match(accessText, /through the group Code minds/);
+  // The read names the role as a source of the access beside the group
+  // (requirement 16): a mind reading through board-planner is told it has
+  // read the board and through which role. The stub answers as the API
+  // does for this mind, role and all.
+  assert.match(accessText, /through the role Board Planner/);
   assert.match(accessText, /does not put it under role management/);
   const buttons = Array.from(access.querySelectorAll('button[data-access-action]'))
     .map(button => button.dataset.accessAction);
