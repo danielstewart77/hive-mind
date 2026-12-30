@@ -13,7 +13,7 @@ import importlib
 import json
 import os
 import stat
-import time
+import threading
 
 import pytest
 
@@ -155,10 +155,13 @@ async def test_an_abandoned_stream_does_not_clear_the_process_a_retry_already_sp
     and the live turn's own cleanup would find no process to reap. Only the
     `codex` process and the gateway's endpoint are faked; the send, the
     streaming and both cleanups run for real. The report the abandoned turn
-    makes travels a second connection and is held here a moment — the window
-    a retry spawns in."""
+    makes travels a second connection and is held here until the test lifts
+    it — the window a retry spawns in, held open rather than raced, so the
+    overlap is proved and not hoped for."""
     monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
     sent = []
+    report_hold = threading.Event()
+    reported = threading.Event()
 
     class _Answer:
         status = 200
@@ -169,12 +172,13 @@ async def test_an_abandoned_stream_does_not_clear_the_process_a_retry_already_sp
         def __exit__(self, *exc):
             return False
 
-    def _slow_urlopen(request, timeout=None):
+    def _held_urlopen(request, timeout=None):
         sent.append(request.full_url)
-        time.sleep(0.5)
+        reported.set()
+        report_hold.wait(10)
         return _Answer()
 
-    monkeypatch.setattr(codex.urllib.request, "urlopen", _slow_urlopen)
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _held_urlopen)
 
     response = await codex.send("s1", {"content": "go"})
     body = response.body_iterator
@@ -183,26 +187,34 @@ async def test_an_abandoned_stream_does_not_clear_the_process_a_retry_already_sp
     assert first.startswith("data: ") and second.startswith("data: ")
     assert codex.THREADS.get("s1") == "thread-under-test"
 
-    # The client goes away mid-turn: the cleanup starts, and its report —
-    # held here a moment — keeps it open while the retry runs.
+    # The client goes away mid-turn: the cleanup starts and is held at its
+    # report — provably before the reap and before the slot is cleared.
     close1 = asyncio.ensure_future(body.aclose())
+    for _ in range(200):
+        if reported.is_set():
+            break
+        await asyncio.sleep(0.05)
+    assert reported.is_set()
+
+    # The retry runs now, inside the held window: it spawns its own process
+    # and owns sess["proc"] while the abandoned turn's cleanup waits.
     captured = {}
 
     async def retry():
         resp2 = await codex.send("s1", {"content": "again"})
         body2 = resp2.body_iterator
         await body2.__anext__()
-        # The retry has spawned: it owns the session's process now.
         captured["proc"] = codex.SESSIONS["s1"].get("proc")
         captured["body"] = body2
-        return captured
 
     retry_task = asyncio.ensure_future(retry())
-    await asyncio.wait_for(close1, 15)
     await asyncio.wait_for(retry_task, 15)
+    assert captured["proc"] is not None
+    # The window lifts: the cleanup finishes — the reap and the slot decision.
+    report_hold.set()
+    await asyncio.wait_for(close1, 15)
 
     try:
-        assert captured["proc"] is not None
         # The abandoned turn's process is reaped; the retry's process stands.
         assert codex.SESSIONS["s1"].get("proc") is captured["proc"]
     finally:
