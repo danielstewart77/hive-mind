@@ -2,7 +2,7 @@
 
 Feature 2.52. The record lives in `hive_data.access_grants` (module
 `modules/hive-data/hive_data/access_grants.py`), in four tables added by
-schema step `0028_access_grants.sql`: `board.mind_groups`,
+schema step `0029_access_grants.sql`: `board.mind_groups`,
 `board.mind_group_members`, `board.group_access` and `board.mind_access`.
 
 ## What an access is

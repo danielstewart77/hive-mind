@@ -306,7 +306,7 @@ async def test_a_group_deleted_while_a_member_is_added_ends_plainly(connected):
 
 async def test_a_failed_read_of_the_record_is_raised_not_answered_as_no_access(connected, inspector):
     step = (Path(hive_data.__file__).parent / "schema" / "steps"
-            / "0028_access_grants.sql").read_text()
+            / "0029_access_grants.sql").read_text()
     await inspector.execute("DROP TABLE board.mind_access")
     try:
         with pytest.raises(HiveDataError):

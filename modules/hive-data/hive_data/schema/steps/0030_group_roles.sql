@@ -1,5 +1,5 @@
 --
--- Step 29: a role given to a group of minds (feature 2.52, story 1131).
+-- Step 30: a role given to a group of minds (feature 2.52, story 1131).
 --
 -- A role can be given to a group as well as to a single mind. Every mind
 -- in the group holds that role from the moment it joins until the moment

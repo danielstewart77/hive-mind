@@ -47,7 +47,7 @@ ROLES = "board.roles"
 MANAGED = "board.managed_minds"
 MIND_ROLES = "board.mind_roles"
 SUBMISSIONS = "board.skill_submissions"
-#: A role given to a group of minds (step 29). The groups and their members
+#: A role given to a group of minds (step 30). The groups and their members
 #: are the access record's own tables; this one holds what each group was
 #: given in roles.
 GROUP_ROLES = "board.group_roles"

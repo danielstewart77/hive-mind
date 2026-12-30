@@ -1,5 +1,5 @@
 --
--- Step 28: access, a record apart from roles (feature 2.52, story 1125).
+-- Step 29: access, a record apart from roles (feature 2.52, story 1125).
 --
 -- An access is one named thing a mind may reach. The list of names lives in
 -- `hive_data.access_grants`, not here: the first and only name is reading
