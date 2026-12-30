@@ -51,6 +51,19 @@ from hive_data import schema
     # A value that merely holds the word NOT is not a negation of the
     # clause: the value list is the clause's own, and it is the narrow one.
     ("CHECK ((outcome = ANY (ARRAY['NOT'::text, 'ended'::text])))", False),
+    # One branch allowing 'stopped' beside one that excludes it: the OR is
+    # split and any branch suffices — and read whole instead, the <> in the
+    # other branch would turn this branch's 'stopped' into an exclusion,
+    # which is the wrong answer (PR 501 Nit 3 of the re-review: the case
+    # that tells the OR branch from the clause path).
+    ("CHECK ((outcome = ANY (ARRAY['stopped'::text])) OR "
+     "(outcome <> 'ended'::text))", True),
+    # A value holding the word OR, at the top level: the split skips it
+    # inside the literal and the check is one clause refusing 'stopped' —
+    # read unquoted, the literal's OR would split the clause into two with
+    # no values, which allow everything (PR 501 Nit 3 of the re-review:
+    # the case that tells quoted splitting from unquoted).
+    ("CHECK ((outcome = 'x OR y'::text))", False),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):
