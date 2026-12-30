@@ -415,21 +415,22 @@ async def test_a_consumer_that_walks_away_from_the_restore_still_puts_the_debt_b
     hold_release = asyncio.Event()
     restore_started = asyncio.Event()
     restore_written = asyncio.Event()
-    real_update = sessions_module._update_session
+    real_restore = sessions_module.core.update_session_if
 
-    async def held_update(session_arg, **kwargs):
+    async def held_restore(session_arg, **kwargs):
         restore_write = (hold_enabled.is_set()
-                         and kwargs.get("resend_content") is not None
-                         and kwargs.get("resend_dispatched_at") is None)
+                         and kwargs.get("expected") == {"resend_content": None}
+                         and kwargs.get("resend_content") is not None)
         if restore_write:
             restore_started.set()
             await hold_release.wait()
-        written = await real_update(session_arg, **kwargs)
+        written = await real_restore(session_arg, **kwargs)
         if restore_write:
             restore_written.set()
         return written
 
-    monkeypatch.setattr(sessions_module, "_update_session", held_update)
+    monkeypatch.setattr(sessions_module.core, "update_session_if",
+                        held_restore)
 
     turn = asyncio.ensure_future(_turn(gateway, session["id"]))
     await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
@@ -461,6 +462,91 @@ async def test_a_consumer_that_walks_away_from_the_restore_still_puts_the_debt_b
         pass  # the restore never landed; the assertion below names it
     row = await gateway._get_row(session["id"])
     assert row["resend_content"] is not None
+
+
+async def test_a_stalled_restore_does_not_overwrite_a_newer_debt(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 5, the edges pass' completion: the restore outlives the
+    # turn that started it, and an unconditional write landing after a
+    # newer message has owed its own debt overwrites it — a restart then
+    # re-sends the older message while the newer one's debt stands gone,
+    # with nothing said. The write names the state the boundary's clear
+    # left the slot in: it lands only while the slot is still empty, and a
+    # newer debt standing is left standing, said not hidden.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_status = 401
+    refuse = asyncio.Event()
+    mind.scripted = [(refuse, {"error": "unauthorized"})]
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    hold_enabled = asyncio.Event()
+    hold_release = asyncio.Event()
+    restore_started = asyncio.Event()
+    restore_written = asyncio.Event()
+    real_restore = sessions_module.core.update_session_if
+
+    async def held_restore(session_arg, **kwargs):
+        restore_write = (hold_enabled.is_set()
+                         and kwargs.get("expected") == {"resend_content": None}
+                         and kwargs.get("resend_content") is not None)
+        if restore_write:
+            restore_started.set()
+            await hold_release.wait()
+        written = await real_restore(session_arg, **kwargs)
+        if restore_write:
+            restore_written.set()
+        return written
+
+    monkeypatch.setattr(sessions_module.core, "update_session_if",
+                        held_restore)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    release.set()
+    hold_enabled.set()
+    refuse.set()
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await asyncio.wait_for(stop, 5)
+    # The boundary ran: the debt is cleared, the stop did not stand, and
+    # the restore is held at its write. The consumer walks away.
+    await asyncio.wait_for(restore_started.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    # A newer message owes its own debt while the restore waits — the way
+    # a second turn's overflow leaves it on the row.
+    await sessions_module._update_session(
+        session["id"], resend_content="the newer message",
+        resend_dispatched_at=None)
+    hold_release.set()
+    try:
+        await asyncio.wait_for(restore_written.wait(), 5)
+    except asyncio.TimeoutError:
+        pass  # the restore never wrote; the assertion below names it
+    # The restore found the slot taken and left the newer debt standing:
+    # a restart sends the newer message, not the older one.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] == "the newer message"
 
 
 async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):

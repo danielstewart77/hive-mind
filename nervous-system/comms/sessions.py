@@ -3173,8 +3173,22 @@ class SessionManager:
                                 async def _restore_owed_re_send() -> None:
                                     for _attempt in range(3):
                                         try:
-                                            await _update_session(
+                                            # The write names the state the
+                                            # boundary's clear left the slot
+                                            # in: the debt goes back only
+                                            # while the slot is still empty,
+                                            # so a stalled restore that lands
+                                            # after a newer message has owed
+                                            # its own debt cannot overwrite
+                                            # it — the newer message is the
+                                            # one a restart sends, and the
+                                            # older one's restore is skipped,
+                                            # said not hidden (PR 501 Minor 5
+                                            # of the re-review, the edges'
+                                            # completion).
+                                            changed = await core.update_session_if(
                                                 session_id,
+                                                expected={"resend_content": None},
                                                 resend_content=follow["content"],
                                                 resend_images=(
                                                     json.dumps(follow["images"])
@@ -3182,6 +3196,13 @@ class SessionManager:
                                                 resend_goal_rounds=follow.get("goal_rounds"),
                                                 resend_dispatched_at=None,
                                             )
+                                            if not changed["rows"]:
+                                                log.warning(
+                                                    "the owed re-send for session %s "
+                                                    "was not restored: the row's debt "
+                                                    "slot holds a newer message's, and "
+                                                    "the newer one is what a restart "
+                                                    "sends", session_id)
                                             return
                                         except Exception:
                                             if _attempt == 2:
