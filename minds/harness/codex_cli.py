@@ -313,12 +313,22 @@ def _rollout_exists(thread_id: str) -> bool:
 TERMINALS = TmuxTerminals(NAME, PROJECT_DIR)
 
 
-def _report_thread(session_id: str, thread_id: str) -> None:
+def _report_thread(session_id: str, thread_id: str | None) -> None:
     """Tell hive-comms which provider-native thread belongs to this session.
 
     The gateway is the durable home for the mapping: THREADS lives in this
     process and dies with the container, while a browser tile reattaching
     after a redeploy is handed ``harness_sid`` from the session row.
+
+    An empty ``thread_id`` clears the gateway's copy, which a turn that did
+    not finish has to report: the thread is dropped here, and the row has to
+    drop it too, or a respawn — an idle eviction, a gateway restart — is
+    handed the dropped thread and resumes it with the unfinished turn still
+    sitting in it. Then the next message is not answered as itself: proved
+    against codex 0.163.0 through the proxy, a thread stopped early has an
+    empty rollout and ``codex exec resume`` dies before saying anything,
+    which reads as a fault on a message that can only have been answered
+    (story 1072).
     """
     # The gateway, not NS_URL: that names the retired monolith server, which
     # no container resolves, so every report failed and a codex conversation
@@ -327,12 +337,12 @@ def _report_thread(session_id: str, thread_id: str) -> None:
                 or "").rstrip("/")
     if not base_url:
         log.warning("Cannot report codex thread %s for session %s: COMMS_URL unset",
-                    thread_id, session_id)
+                    thread_id or "(cleared)", session_id)
         return
     token = mind_key.resolve(os.environ, "COMMS_BEARER_TOKEN")
     request = urllib.request.Request(
         f"{base_url}/sessions/{session_id}/harness-state",
-        data=json.dumps({"harness_sid": thread_id}).encode(),
+        data=json.dumps({"harness_sid": thread_id or ""}).encode(),
         headers={
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {token}"} if token else {}),
@@ -345,7 +355,7 @@ def _report_thread(session_id: str, thread_id: str) -> None:
                 raise RuntimeError(f"gateway returned HTTP {response.status}")
     except (OSError, urllib.error.URLError, RuntimeError) as exc:
         log.warning("Failed to report codex thread %s for session %s: %s",
-                    thread_id, session_id, exc)
+                    thread_id or "(cleared)", session_id, exc)
 
 
 def _watch_for_new_thread_in_background(session_id: str, before: set[Path]) -> None:
@@ -908,6 +918,11 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
             # turn's response — the user ends up one turn behind).
             state["thread_id"] = None
             THREADS.pop(sid, None)
+            # The gateway holds the durable copy of the mapping; a respawn
+            # is handed whatever the row says, so the drop is reported
+            # there too or the respawn resumes the thread dropped here
+            # (story 1072).
+            await asyncio.to_thread(_report_thread, sid, None)
             if not saw_agent_message:
                 yield _empty_turn_frame()
             await _reap_proc(proc)
@@ -925,6 +940,11 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         state["thread_id"] = None
         THREADS.pop(sid, None)
         state["proc"] = None
+        # The drop reaches the gateway's durable copy too: a respawn on the
+        # thread the row still held would resume the unfinished turn, and
+        # the message after the stop would not be answered as itself
+        # (story 1072).
+        await asyncio.to_thread(_report_thread, sid, None)
         # Codex fires no Stop for a turn nobody let finish, so measure it here.
         await _run_rotation_check(state, sid, current_thread_id, env, "TURN_KILLED")
         yield {"type": "result", "session_id": current_thread_id,
@@ -936,6 +956,9 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
     # dirty or the next turn will resume into a broken thread.
     state["thread_id"] = None
     THREADS.pop(sid, None)
+    # As for every other drop: the gateway's durable copy goes with it, or
+    # a respawn resumes the thread dropped here (story 1072).
+    await asyncio.to_thread(_report_thread, sid, None)
     if not saw_agent_message:
         yield _empty_turn_frame()
     await _reap_proc(proc)
@@ -997,6 +1020,15 @@ async def send(sid: str, body: dict) -> Any:
             if leftover is not None:
                 await _reap_proc(leftover)
                 sess["proc"] = None
+                # A stream abandoned mid-turn leaves the turn unfinished in
+                # the thread exactly as a stop does, so the thread is dropped
+                # and the gateway's durable copy cleared with it — a respawn
+                # would otherwise be handed the dropped thread, resume the
+                # unfinished turn, and the next message would not be answered
+                # as itself (story 1072).
+                sess["thread_id"] = None
+                THREADS.pop(sid, None)
+                await asyncio.to_thread(_report_thread, sid, None)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
