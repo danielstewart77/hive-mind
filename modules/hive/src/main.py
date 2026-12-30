@@ -273,7 +273,8 @@ app = FastAPI(
 # of every route and websocket; a route the table does not name is admin-only.
 app.add_middleware(mind_runtime.PersonScope, after_click=lambda *args: _pick_up_waiting_work(*args))
 app.add_middleware(mind_rename.EditGate)
-app.add_middleware(route_access.AccessMiddleware, table=console_access.TABLE)
+app.add_middleware(route_access.AccessMiddleware, table=console_access.TABLE,
+                   resets=(console_access.reset_door_memo,))
 
 
 # The registry is read for the signed-in person, with the key that came with

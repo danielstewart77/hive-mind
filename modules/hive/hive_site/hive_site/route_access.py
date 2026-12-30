@@ -460,9 +460,16 @@ async def _close_socket(scope, receive, send, code: int) -> None:
 
 
 class AccessMiddleware:
-    def __init__(self, app, table: RouteTable):
+    def __init__(self, app, table: RouteTable, *,
+                 resets: Iterable[Callable[[], None]] = ()):
         self.app = app
         self.table = table
+        #: Callables the app hands the middleware to clear at the start of
+        #: every request and again at its end — per-request state the app
+        #: owns and this module knows nothing of, the console's board-door
+        #: memo among them. A server that serves several requests in one
+        #: task would otherwise carry one request's state into the next.
+        self.resets = tuple(resets)
 
     def _match(self, scope) -> tuple[BaseRoute | None, dict]:
         router_app = scope.get("app")
@@ -479,11 +486,15 @@ class AccessMiddleware:
             return
         acting = _ACTING.set(None)
         acting_key_token = _ACTING_KEY.set(None)
+        for reset in self.resets:
+            reset()
         try:
             await self._serve(scope, receive, send)
         finally:
             _ACTING_KEY.reset(acting_key_token)
             _ACTING.reset(acting)
+            for reset in self.resets:
+                reset()
 
     async def _serve(self, scope, receive, send):
         route, params = self._match(scope)
