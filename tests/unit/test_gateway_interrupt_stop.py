@@ -379,6 +379,90 @@ async def test_a_turn_whose_stop_record_fails_still_clears_the_thread_it_left_un
     assert row["harness_sid"] is None
 
 
+async def test_a_consumer_that_walks_away_from_the_restore_still_puts_the_debt_back_on_the_row(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 5 of the re-review, Bob's window: the restore was not
+    # shielded — a consumer that walked away during its write or its
+    # backoff sleeps ended the turn with the debt off the row, and a
+    # gateway restarted then sends nothing on resume: the message is never
+    # answered, with nothing said. The restore is shielded: the turn ends
+    # and the debt lands anyway.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_status = 401
+    refuse = asyncio.Event()
+    mind.scripted = [(refuse, {"error": "unauthorized"})]
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    # The restore's write is held while the consumer walks away from it:
+    # the hold lifts only after the turn is gone, and the write lands then.
+    hold_enabled = asyncio.Event()
+    hold_release = asyncio.Event()
+    restore_started = asyncio.Event()
+    restore_written = asyncio.Event()
+    real_update = sessions_module._update_session
+
+    async def held_update(session_arg, **kwargs):
+        restore_write = (hold_enabled.is_set()
+                         and kwargs.get("resend_content") is not None
+                         and kwargs.get("resend_dispatched_at") is None)
+        if restore_write:
+            restore_started.set()
+            await hold_release.wait()
+        written = await real_update(session_arg, **kwargs)
+        if restore_write:
+            restore_written.set()
+        return written
+
+    monkeypatch.setattr(sessions_module, "_update_session", held_update)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Pass one runs to its overflow; the replacement holds with the debt owed.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked while the conversation is being replaced; the mind
+    # refuses the credential, so the stop does not stand and the restore
+    # opens.
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    release.set()
+    hold_enabled.set()
+    refuse.set()
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await asyncio.wait_for(stop, 5)
+    # The boundary ran: it cleared the debt, the stop did not stand, and
+    # the restore is held at its write. The consumer walks away from it.
+    await asyncio.wait_for(restore_started.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    # The hold lifts: the shielded restore still writes. The debt is back
+    # on the row, and a gateway restarted sends the message it owes.
+    hold_release.set()
+    try:
+        await asyncio.wait_for(restore_written.wait(), 5)
+    except asyncio.TimeoutError:
+        pass  # the restore never landed; the assertion below names it
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is not None
+
+
 async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):
     session = await _session(gateway)
     # PR 501 Minor 3, the other half: the mind is down, the turn never took,

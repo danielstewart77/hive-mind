@@ -3157,30 +3157,58 @@ class SessionManager:
                             # the stop was weighed, and a gateway restarted
                             # during a re-send whose debt was already off
                             # sends nothing on resume — the message is never
-                            # answered, with nothing said (PR 501 Minor 2). A
-                            # restore that fails every time still propagates:
-                            # the turn ends as the failure it is, loudly.
+                            # answered, with nothing said (PR 501 Minor 2).
+                            # The restore is shielded: a consumer that walks
+                            # away during its write or its backoff sleeps ends
+                            # the turn, and the debt is put back on the row
+                            # anyway — a cancel there used to end the turn
+                            # with the debt off the row, the same silent state
+                            # (PR 501 Minor 5 of the re-review). A restore
+                            # that fails every time still ends as the failure
+                            # it is, loudly: the turn ends on it while its
+                            # consumer is there, and the shielded task reports
+                            # it when the consumer is gone — errors are never
+                            # silent.
                             if follow.get("resend"):
-                                for _attempt in range(3):
-                                    try:
-                                        await _update_session(
-                                            session_id,
-                                            resend_content=follow["content"],
-                                            resend_images=(
-                                                json.dumps(follow["images"])
-                                                if follow.get("images") else None),
-                                            resend_goal_rounds=follow.get("goal_rounds"),
-                                            resend_dispatched_at=None,
-                                        )
-                                        break
-                                    except Exception:
-                                        if _attempt == 2:
-                                            raise
-                                        log.warning(
+                                async def _restore_owed_re_send() -> None:
+                                    for _attempt in range(3):
+                                        try:
+                                            await _update_session(
+                                                session_id,
+                                                resend_content=follow["content"],
+                                                resend_images=(
+                                                    json.dumps(follow["images"])
+                                                    if follow.get("images") else None),
+                                                resend_goal_rounds=follow.get("goal_rounds"),
+                                                resend_dispatched_at=None,
+                                            )
+                                            return
+                                        except Exception:
+                                            if _attempt == 2:
+                                                raise
+                                            log.warning(
+                                                "restore of the owed re-send for "
+                                                "session %s refused (attempt %d); "
+                                                "retrying", session_id, _attempt + 1)
+                                            await asyncio.sleep(0.05 * (_attempt + 1))
+
+                                _restore = asyncio.ensure_future(
+                                    _restore_owed_re_send())
+
+                                def _restore_failed(task: asyncio.Future) -> None:
+                                    # The consumer may be gone with the turn
+                                    # that walked away from it; the failure is
+                                    # reported here rather than lost with the
+                                    # generator.
+                                    if (not task.cancelled()
+                                            and task.exception() is not None):
+                                        log.error(
                                             "restore of the owed re-send for "
-                                            "session %s refused (attempt %d); "
-                                            "retrying", session_id, _attempt + 1)
-                                        await asyncio.sleep(0.05 * (_attempt + 1))
+                                            "session %s failed: %s",
+                                            session_id, task.exception())
+
+                                _restore.add_done_callback(_restore_failed)
+                                await asyncio.shield(_restore)
                         # A request to stop belongs to the pass it was asked
                         # of. A replacement pass (rotation, overflow re-send,
                         # next goal round) is a different turn and starts
