@@ -1184,6 +1184,10 @@ class RecordTurnRequest(BaseModel):
 
 class HarnessStateRequest(BaseModel):
     harness_sid: str
+    # With an empty harness_sid, the thread this report drops: the clear
+    # lands only while the row still holds that one, so a drop reported
+    # late cannot wipe a thread a retry has already minted (story 1072).
+    expected_thread: str | None = None
 
 
 @app.post("/sessions/arm-rotation", dependencies=[refuse_renamed("claude_sid")])
@@ -1420,7 +1424,8 @@ async def set_session_harness_state(
     """Record the provider-native thread id discovered by a mind terminal."""
     await _refuse_foreign_session(request, session_id)
     try:
-        return await session_mgr.set_harness_sid(session_id, body.harness_sid)
+        return await session_mgr.set_harness_sid(
+            session_id, body.harness_sid, expected_thread=body.expected_thread)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
 

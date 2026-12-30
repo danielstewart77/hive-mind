@@ -18,6 +18,7 @@ whose three states decide whether a permanent session row is kept or retired.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 #: Every column of every `core` table these operations touch, as the applied
@@ -459,6 +460,26 @@ async def _sequences_behind(connection: Any,
     return out
 
 
+def _outcome_check_allows_stopped(definition: str) -> bool:
+    """Whether a CHECK on the outcome column allows the 'stopped' value.
+
+    What a check allows is the question, not what it is named. A value
+    list — an IN list, which PostgreSQL renders as
+    `= ANY (ARRAY['ended'::text, ...])` — allows 'stopped' only when
+    'stopped' is among its values; a negated list allows it when
+    'stopped' is not among the excluded values. A check with no values in
+    it restricts no outcome — `IS NOT NULL` and the like — and allows it.
+    """
+    literals = re.findall(r"'([^']*)'", definition)
+    if not literals:
+        return True
+    # A check with values in it and a NOT in it excludes those values —
+    # PostgreSQL renders NOT IN as `NOT (outcome = ANY (...))` — so
+    # 'stopped' is allowed when it is not among them.
+    negated = bool(re.search(r"\bNOT\b|<>|!=", definition, re.IGNORECASE))
+    return ("stopped" not in literals) if negated else ("stopped" in literals)
+
+
 async def verify(connection: Any) -> None:
     """Check the applied schema against what is declared here.
 
@@ -470,7 +491,7 @@ async def verify(connection: Any) -> None:
     something else is none of this package's business. A column declared
     here and missing there is, because every read names it.
     """
-    from .errors import SchemaMismatch, SequenceBehind
+    from .errors import SchemaMismatch, SequenceBehind, StopOutcomeNarrow
 
     present = await _present_schemas(connection)
     if REQUIRED_SCHEMA not in present:
@@ -532,6 +553,60 @@ async def verify(connection: Any) -> None:
     # the rest of the drift on the next boot.
     if missing_tables or missing_columns or wrong_types:
         _refuse(missing_tables, missing_columns, wrong_types)
+
+    # The outcome checks on the stop and wake records must allow the outcome
+    # these operations write for a turn cut short on request. What a check
+    # allows is the question, not what it is named: step 17's checks were
+    # inline and unnamed, and step 28 widened them whatever their name. A
+    # database without that widening refuses here at startup — every
+    # 'stopped' insert would be refused, the stop never recorded and the
+    # watcher never woken — rather than starting clean and failing at the
+    # first stopped turn (PR 501 Minor 3).
+    outcome_checks = await connection.fetch(
+        "SELECT t.relname AS table_name, c.conname, "
+        "pg_catalog.pg_get_constraintdef(c.oid) AS definition, "
+        "a.attname AS referenced_column "
+        "FROM pg_catalog.pg_constraint c "
+        "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+        "LEFT JOIN pg_catalog.pg_depend d "
+        "ON d.objid = c.oid "
+        "AND d.classid = 'pg_catalog.pg_constraint'::regclass "
+        "AND d.refclassid = 'pg_catalog.pg_class'::regclass "
+        "LEFT JOIN pg_catalog.pg_attribute a "
+        "ON a.attrelid = c.conrelid AND a.attnum = d.refobjsubid "
+        "WHERE n.nspname = 'core' "
+        "AND t.relname IN ('session_stops', 'session_wakes') "
+        "AND c.contype = 'c'")
+    # Only the checks on the outcome column itself are weighed, and a check
+    # allows 'stopped' when its value list holds it or lists no values at
+    # all. A substring match over every check on the table passed a narrow
+    # outcome check beside another check that merely mentioned the word,
+    # and refused a table carrying no outcome check at all — which allows
+    # everything, 'stopped' included (PR 501 Nit 3).
+    definitions: dict[tuple[str, str], str] = {}
+    touches_outcome: set[tuple[str, str]] = set()
+    for row in outcome_checks:
+        con = (row["table_name"], row["conname"])
+        definitions[con] = row["definition"]
+        if row["referenced_column"] == "outcome":
+            touches_outcome.add(con)
+    outcome_by_table: dict[str, list[str]] = {}
+    for con, definition in definitions.items():
+        if con in touches_outcome:
+            outcome_by_table.setdefault(con[0], []).append(definition)
+    narrow_outcome = sorted(
+        f"core.{table}" for table in ("session_stops", "session_wakes")
+        if not all(_outcome_check_allows_stopped(definition)
+                   for definition in outcome_by_table.get(table, ())))
+    if narrow_outcome:
+        raise StopOutcomeNarrow(
+            "the outcome checks on " + ", ".join(narrow_outcome) +
+            " do not allow 'stopped': a turn stopped on request cannot be "
+            "recorded, its stop is never written and its watcher is never "
+            "woken. Migration step 28 widens these checks — apply it before "
+            "starting this release (python -m hive_data.migrate check, then "
+            "apply, from the hive-comms container).")
 
     behind = await _sequences_behind(connection, declared)
     if behind:

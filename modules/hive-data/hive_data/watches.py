@@ -136,7 +136,8 @@ async def record_stop(session_id: str, stop_key: str, outcome: str, *,
                       unit: Unit | None = None) -> list[str]:
     """Record that a turn of this session ended, and owe its watchers a wake.
 
-    `outcome` is `ended` or `died`. `wake` marks a turn that was itself a
+    `outcome` is `ended`, `died` or `stopped` — a stop somebody asked for.
+    `wake` marks a turn that was itself a
     wake: it is recorded, so the answer can still be fetched, and wakes nobody. A stop key already recorded is the
     same stop found a second way: it changes nothing and returns []. The
     returned senders are the conversations newly owed a wake. A watch that is

@@ -17,7 +17,7 @@ import asyncpg
 import pytest
 
 from hive_data import migrate, schema
-from hive_data.errors import MigrationFailed, MigrationRefused
+from hive_data.errors import MigrationFailed, MigrationRefused, StopOutcomeNarrow
 from hive_data.schema import COLUMNS, bare, schema_of
 
 from tests._scratch import claimed_database
@@ -577,3 +577,109 @@ async def test_a_mind_with_no_row_in_the_record_loses_its_old_keys_when_given_a_
             assert await access.key_for("tools-old-gone", service="tools") is None
         finally:
             await hive_data.close(drain_timeout=5.0)
+
+
+async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_clean():
+    """PR 501 Minor 3: the current operations record a turn stopped on
+    request as its own outcome, and the gateway records the stop and wakes
+    its watcher from that record. Against a database whose outcome checks
+    still allow only 'ended' and 'died' — step 28 not applied — every such
+    insert is refused, the stop is never recorded and the watcher is never
+    woken. `verify` checks what the checks allow, not just the columns: the
+    database refuses at startup, naming the step, instead of starting clean
+    and failing at the first stopped turn.
+
+    The baseline now carries the widened checks (PR 501 Major 1), so the
+    narrow state is built by applying every step but 28 and then narrowing
+    both checks back to what step 17 wrote. Every step but 28, for two
+    reasons: the access steps 0029 and 0030 must be in the database, or
+    verify refuses the missing tables before it ever weighs the outcome
+    checks; and step 28 left pending, so the test's second apply — the one
+    below — is the apply that widens the checks, exactly as it is for a
+    hive that has not taken step 28 yet. The test fails without the refusal
+    in `verify` and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn, chosen=[s for s in every if s.version != 28])
+        connection = await asyncpg.connect(dsn)
+        try:
+            # The pre-step-28 state, narrowed back: the checks step 17
+            # wrote, unnamed, allowing only 'ended' and 'died'.
+            await connection.execute(
+                "ALTER TABLE core.session_stops "
+                "DROP CONSTRAINT session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops "
+                "ADD CHECK (outcome IN ('ended', 'died'))")
+            await connection.execute(
+                "ALTER TABLE core.session_wakes "
+                "DROP CONSTRAINT session_wakes_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_wakes "
+                "ADD CHECK (outcome IN ('ended', 'died'))")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "step 28" in str(caught.value)
+            assert "core.session_stops" in str(caught.value)
+            assert "core.session_wakes" in str(caught.value)
+        finally:
+            await connection.close()
+
+        # The step, applied, drops the narrow checks and puts the widened
+        # ones in their place; the database verifies and records a stop.
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await schema.verify(connection)
+            await connection.execute(
+                "INSERT INTO core.sessions (id, surface, surface_id, "
+                "created_at, last_active) VALUES ('s-28', 'web', 'u-28', 1, 1)")
+            await connection.execute(
+                "INSERT INTO core.session_stops (session_id, stop_key, "
+                "outcome, stopped_at) VALUES ('s-28', 't-28', 'stopped', 1)")
+            assert await connection.fetchval(
+                "SELECT count(*) FROM core.session_stops "
+                "WHERE outcome = 'stopped'") == 1
+            # A bogus outcome is still refused: the widening added one value.
+            with pytest.raises(asyncpg.PostgresError):
+                await connection.execute(
+                    "INSERT INTO core.session_stops (session_id, stop_key, "
+                    "outcome, stopped_at) VALUES ('s-28', 't-29', 'exploded', 1)")
+        finally:
+            await connection.close()
+
+
+async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
+    """PR 501 Nit 3: a substring match over every check on the table passed
+    a narrow outcome check beside another check that merely mentioned the
+    word, and refused a table carrying no outcome check at all — which
+    allows everything, 'stopped' included. Only the checks on the outcome
+    column itself decide the refusal."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # A narrow outcome check beside a check on another column that
+            # mentions the word: the refusal stands.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                "session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT "
+                "narrow_outcome CHECK (outcome IN ('ended', 'died'))")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT "
+                "mentions_stopped CHECK (stop_key <> 'stopped')")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+
+            # A table with no outcome check at all: nothing refuses a
+            # 'stopped' insert, and verify passes it.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT narrow_outcome")
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT mentions_stopped")
+            await schema.verify(connection)
+        finally:
+            await connection.close()
