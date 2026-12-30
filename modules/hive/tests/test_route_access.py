@@ -1409,15 +1409,24 @@ async def test_the_board_owner_lookup_failure_is_said_not_a_bare_500(monkeypatch
     a mind works on — after the door has already admitted it — is the
     lookup-failed saying, written to the console's log and the hive errors
     page, not a bare 500 (Daniel's standing rule, 29 November 2026: errors
-    are never silent)."""
+    are never silent).
+
+    The record read back is this run's alone: the failure carries a token
+    no other run makes, and the retained record's detail carries it, so a
+    second run in the same process cannot be satisfied by the first run's
+    record and a logging that stopped would fail."""
+    import uuid
+
     import hive_logging
     from fastapi import HTTPException
 
     from hive_data import core
     import main as main_mod
 
+    token = uuid.uuid4().hex
+
     async def _db_down(name, **kwargs):
-        raise RuntimeError("the database is not answering")
+        raise RuntimeError(f"the database is not answering {token}")
 
     monkeypatch.setattr(core, "get_mind_by_id_or_name", _db_down)
 
@@ -1426,9 +1435,10 @@ async def test_the_board_owner_lookup_failure_is_said_not_a_bare_500(monkeypatch
 
     assert caught.value.status_code == 503
     assert "could not look up who owns this mind" in caught.value.detail
-    # The failure reached the console's log and the hive errors page. The
-    # saying is this test's alone, so its presence is the record; the list
-    # is newest first and shared with the suite, so it is not sliced.
+    # The failure reached the console's log and the hive errors page: a
+    # record whose detail carries this run's token. The list is shared and
+    # kept for an hour, so the token — not position, not the saying alone —
+    # is what makes the record this run's.
     errors = hive_logging.recent_errors()["errors"]
     assert any("board.owner_lookup_failed" in item["message"]
-               for item in errors)
+               and token in item["detail"] for item in errors)
