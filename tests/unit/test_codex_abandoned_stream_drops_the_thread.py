@@ -87,3 +87,56 @@ async def test_an_abandoned_codex_stream_drops_its_thread_and_reports_the_drop(
     assert codex.THREADS.get("s1") is None
     assert codex.SESSIONS["s1"]["thread_id"] is None
     assert codex.SESSIONS["s1"]["in_flight"] is False
+
+
+COMPLETED_SCRIPT = """#!/bin/sh
+cat > /dev/null
+echo '{"type":"thread.started","thread_id":"thread-under-test"}'
+echo '{"type":"turn.completed"}'
+"""
+
+
+async def test_a_stream_abandoned_after_the_turn_completed_keeps_its_thread(
+    codex, monkeypatch, tmp_path,
+):
+    """Story 1072, the edges' other half: a cancellation landing while a
+    completed turn's ending is still travelling must not drop the thread —
+    the turn answered, and the next message answers on this thread. The fake
+    answers and completes without an agent message, so the turn sits in its
+    completed branch when the stream is abandoned; only the `codex` process
+    and the gateway's endpoint are faked."""
+    (tmp_path / "codex").write_text(COMPLETED_SCRIPT)
+    monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+    sent = []
+
+    class _Answer:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _urlopen(request, timeout=None):
+        sent.append((request.full_url, json.loads(request.data.decode())))
+        return _Answer()
+
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _urlopen)
+
+    response = await codex.send("s1", {"content": "go"})
+    body = response.body_iterator
+    # Two events: the thread mint, then the completed turn's empty frame —
+    # by the second chunk the turn has completed and the generator sits in
+    # its completed branch with the result still to come.
+    first = await body.__anext__()
+    second = await body.__anext__()
+    assert first.startswith("data: ") and second.startswith("data: ")
+    assert codex.THREADS.get("s1") == "thread-under-test"
+    # The client goes away now: the cleanup runs, and the thread stays.
+    await body.aclose()
+
+    assert sent == []
+    assert codex.THREADS.get("s1") == "thread-under-test"
+    assert codex.SESSIONS["s1"]["thread_id"] == "thread-under-test"
+    assert codex.SESSIONS["s1"]["in_flight"] is False

@@ -732,6 +732,10 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
         return
 
     state.pop("killed", None)
+    # The outcome this turn ends on, so the streaming cleanup knows whether
+    # the thread may still be dropped (story 1072): set when the turn
+    # completes, false for every other ending.
+    state["turn_completed"] = False
     thread_id = state.get("thread_id")
     try:
         cmd = _exec_argv(state["model"], thread_id, state.get("effort"))
@@ -849,6 +853,12 @@ async def _run_codex_turn(sid: str, content: str, images: list[dict] | None) -> 
             continue
 
         etype = event.get("type", "")
+        if etype == "turn.completed":
+            # Set before the observer wrapper is yielded: a stream cancelled
+            # at that yield has not run the completed branch yet, and the
+            # turn has answered all the same — its thread may not be dropped
+            # (story 1072).
+            state["turn_completed"] = True
         yield {
             "type": "codex_event",
             "session_id": sid,
@@ -1017,18 +1027,31 @@ async def send(sid: str, body: dict) -> Any:
             # on normal completion, so this only fires when the generator was
             # cancelled mid-stream.
             leftover = sess.get("proc")
-            if leftover is not None:
-                await _reap_proc(leftover)
-                sess["proc"] = None
+            completed = bool(sess.get("turn_completed"))
+            if leftover is not None and not completed:
                 # A stream abandoned mid-turn leaves the turn unfinished in
                 # the thread exactly as a stop does, so the thread is dropped
                 # and the gateway's durable copy cleared with it — a respawn
                 # would otherwise be handed the dropped thread, resume the
                 # unfinished turn, and the next message would not be answered
-                # as itself (story 1072).
-                sess["thread_id"] = None
-                THREADS.pop(sid, None)
-                await asyncio.to_thread(_report_thread, sid, None)
+                # as itself (story 1072). A turn that completed keeps its
+                # thread: cancellation landing while its result still travels
+                # must not drop the thread the next message answers on. The
+                # drop and the report come before the reap's await: in_flight
+                # has already cleared, so a retry may start at any await here,
+                # and a turn starting now must read no thread rather than the
+                # abandoned one's.
+                if sess.get("proc") is leftover:
+                    sess["thread_id"] = None
+                    THREADS.pop(sid, None)
+                    await asyncio.to_thread(_report_thread, sid, None)
+            if leftover is not None:
+                await _reap_proc(leftover)
+                # Only this turn's process is cleared: a retry that has
+                # already spawned owns sess["proc"] now, and its thread and
+                # the gateway's row are its own.
+                if sess.get("proc") is leftover:
+                    sess["proc"] = None
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

@@ -95,3 +95,48 @@ exit 7
     assert events[-1]["is_error"] is True
     assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
                      {"harness_sid": ""})]
+
+
+async def test_a_codex_turn_that_failed_reports_its_dropped_thread_to_the_gateway(
+    codex, monkeypatch, tmp_path,
+):
+    """Story 1072: a turn Codex failed itself leaves an unanswered turn
+    sitting in its thread — the adapter's own comment names the one-turn-behind
+    consequence of resuming it — so the turn.failed branch drops the thread
+    and reports the drop to the gateway, where the row is the durable copy
+    every respawn is handed. Without the report the respawn resumes the
+    thread the failed turn left behind and the next message is not answered
+    as itself. The fake mints a thread and then fails the turn; only the
+    `codex` process and the gateway's endpoint are faked."""
+    thread_then_fails = """#!/bin/sh
+cat > /dev/null
+echo '{"type":"thread.started","thread_id":"thread-under-test"}'
+echo '{"type":"turn.failed","error":{"message":"the stream broke"}}'
+exit 3
+"""
+    (tmp_path / "codex").write_text(thread_then_fails)
+    monkeypatch.setenv("COMMS_URL", "http://hive-comms:8424")
+    sent = []
+
+    class _Answer:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _urlopen(request, timeout=None):
+        sent.append((request.full_url, json.loads(request.data.decode())))
+        return _Answer()
+
+    monkeypatch.setattr(codex.urllib.request, "urlopen", _urlopen)
+
+    events = [event async for event in codex._run_codex_turn("s1", "go", None)]
+
+    assert events[-1]["type"] == "result"
+    assert events[-1]["stop_reason"] == "error"
+    assert events[-1]["is_error"] is True
+    assert sent == [("http://hive-comms:8424/sessions/s1/harness-state",
+                     {"harness_sid": ""})]

@@ -3731,6 +3731,30 @@ class SessionManager:
                                 )
 
                             if event.get("type") == "result":
+                                # A turn that did not finish leaves its
+                                # thread unfinished on the mind, and the
+                                # adapter reports the drop — but that
+                                # report travels a second connection and
+                                # can be lost, and this gateway's own
+                                # thread.started write for the turn can
+                                # still be settling when it lands. Reading
+                                # the ending here is ordered after every
+                                # event of this turn in this stream, so
+                                # the row's durable copy is cleared here
+                                # too: a respawn is never handed a thread
+                                # whose last turn did not finish, and the
+                                # message after the stop is answered as
+                                # itself (story 1072). A result that
+                                # completed leaves the thread alone. A row
+                                # gone mid-turn is the ordinary shape of an
+                                # ended conversation, as it is for every
+                                # write in this loop.
+                                if (event.get("is_error")
+                                        or event.get("stopped_on_request")
+                                        or event.get("stop_reason")
+                                        in ("stopped", "cancelled")):
+                                    await _update_session(session_id,
+                                                          harness_sid=None)
                                 if resend:
                                     # The re-send got its answer, or its
                                     # error: either way it is not owed.
