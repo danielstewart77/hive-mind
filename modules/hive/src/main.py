@@ -1028,11 +1028,24 @@ async def _board_owner_of_mind(name: str) -> str:
 
     A mind with no owner has no board to write to and is never handed a
     shared one: it is refused, and the reason says why, so the mind can tell
-    its user.
+    its user. A database that cannot be read here — after the door has
+    already admitted the mind — is not a bare 500: the failure is written to
+    the console's log and the hive errors page, and the mind is refused with
+    the saying that the lookup failed (Daniel's standing rule, 29 November
+    2026: errors are never silent).
     """
     from hive_data import core
 
-    mind = await core.get_mind_by_id_or_name(name)
+    try:
+        mind = await core.get_mind_by_id_or_name(name)
+    except Exception as exc:  # noqa: BLE001 - said, never silent
+        log_event(log, "board.owner_lookup_failed", level=logging.ERROR,
+                  exc_info=True, mind_name=name, error=str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail=("the hive could not look up who owns this mind, so the "
+                    "board is refused; the failure is logged and shown on "
+                    "the hive errors page")) from exc
     owner = auth.normalize_username(str((mind or {}).get("owner") or ""))
     if not owner:
         raise HTTPException(

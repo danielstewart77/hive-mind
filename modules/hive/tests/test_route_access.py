@@ -1402,3 +1402,31 @@ def test_the_access_bearer_is_on_the_access_routes_and_no_others():
         "POST /api/access/groups/{group_id}/roles",
         "DELETE /api/access/groups/{group_id}/roles/{role_id}",
     }
+
+
+async def test_the_board_owner_lookup_failure_is_said_not_a_bare_500(monkeypatch):
+    """Nit: a database that cannot be read when the board names whose board
+    a mind works on — after the door has already admitted it — is the
+    lookup-failed saying, written to the console's log and the hive errors
+    page, not a bare 500 (Daniel's standing rule, 29 November 2026: errors
+    are never silent)."""
+    import hive_logging
+    from fastapi import HTTPException
+
+    from hive_data import core
+    import main as main_mod
+
+    async def _db_down(name, **kwargs):
+        raise RuntimeError("the database is not answering")
+
+    monkeypatch.setattr(core, "get_mind_by_id_or_name", _db_down)
+    before = len(hive_logging.recent_errors()["errors"])
+
+    with pytest.raises(HTTPException) as caught:
+        await main_mod._board_owner_of_mind("some-mind")
+
+    assert caught.value.status_code == 503
+    assert "could not look up who owns this mind" in caught.value.detail
+    fresh = hive_logging.recent_errors()["errors"][before:]
+    assert any("board.owner_lookup_failed" in item["message"]
+               for item in fresh)
