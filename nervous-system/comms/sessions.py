@@ -839,13 +839,6 @@ class SessionManager:
         #: A turn whose stream ends meanwhile waits for them, so a mind that
         #: died on its own as somebody pressed stop is not shown as a stop.
         self._interrupts_settling: dict[str, list[asyncio.Event]] = {}
-        #: The provider thread the session's current turn is running on, set
-        #: each time the pass mints one and at each pass's opening from the
-        #: row. A turn that ends without reading a result leaves the thread
-        #: unfinished, and `_finish_turn` clears the durable copy from this —
-        #: the clear does not rest on the adapter's report alone, which
-        #: travels a second connection and can be lost (PR 501 Minor 3).
-        self._turn_harness_thread: dict[str, str] = {}
         self._observer_queues: dict[str, set[asyncio.Queue]] = {}
         #: The hive-wide live view a dashboard reads. Text only, sequenced,
         #: and with an explicit notion of which conversations are producing —
@@ -3065,7 +3058,6 @@ class SessionManager:
                 self._interrupts_asked.pop(session_id, None)
                 self._interrupts_unconfirmed.pop(session_id, None)
                 self._turn_result_seen.pop(session_id, None)
-                self._turn_harness_thread.pop(session_id, None)
                 outcome: dict = {}
                 # Story 1067: a rotation — or a goal run continuing into its
                 # next round — is one turn seen from the outside, and a stop
@@ -3084,7 +3076,8 @@ class SessionManager:
                         outcome: dict = {}
                         async for event in self._send_locked(
                             session_id, content, images, goal_rounds=goal_rounds,
-                            resend=resend, outcome=outcome, brief_from=brief_from,
+                            resend=resend, outcome=outcome, turn=turn,
+                            brief_from=brief_from,
                             wake_ids=_wake_ids, rotation_pass=rotation_pass,
                         ):
                             if event.get("type") == "result":
@@ -3157,30 +3150,93 @@ class SessionManager:
                             # the stop was weighed, and a gateway restarted
                             # during a re-send whose debt was already off
                             # sends nothing on resume — the message is never
-                            # answered, with nothing said (PR 501 Minor 2). A
-                            # restore that fails every time still propagates:
-                            # the turn ends as the failure it is, loudly.
+                            # answered, with nothing said (PR 501 Minor 2).
+                            # The restore is shielded: a consumer that walks
+                            # away during its write or its backoff sleeps ends
+                            # the turn, and the debt is put back on the row
+                            # anyway — a cancel there used to end the turn
+                            # with the debt off the row, the same silent state
+                            # (PR 501 Minor 5 of the re-review). A restore
+                            # that fails every time still ends as the failure
+                            # it is, loudly: the turn ends on it while its
+                            # consumer is there, and the shielded task reports
+                            # it when the consumer is gone — errors are never
+                            # silent.
                             if follow.get("resend"):
-                                for _attempt in range(3):
-                                    try:
-                                        await _update_session(
-                                            session_id,
-                                            resend_content=follow["content"],
-                                            resend_images=(
-                                                json.dumps(follow["images"])
-                                                if follow.get("images") else None),
-                                            resend_goal_rounds=follow.get("goal_rounds"),
-                                            resend_dispatched_at=None,
-                                        )
-                                        break
-                                    except Exception:
-                                        if _attempt == 2:
-                                            raise
-                                        log.warning(
+                                async def _restore_owed_re_send() -> None:
+                                    for _attempt in range(3):
+                                        try:
+                                            # The write names the state the
+                                            # boundary's clear left the slot
+                                            # in: the debt goes back only
+                                            # while the slot is still empty,
+                                            # so a stalled restore that lands
+                                            # after a newer message has owed
+                                            # its own debt cannot overwrite
+                                            # it — the newer message is the
+                                            # one a restart sends, and the
+                                            # older one's restore is skipped,
+                                            # said not hidden (PR 501 Minor 5
+                                            # of the re-review, the edges'
+                                            # completion).
+                                            changed = await core.update_session_if(
+                                                session_id,
+                                                expected={"resend_content": None},
+                                                resend_content=follow["content"],
+                                                resend_images=(
+                                                    json.dumps(follow["images"])
+                                                    if follow.get("images") else None),
+                                                resend_goal_rounds=follow.get("goal_rounds"),
+                                                resend_dispatched_at=None,
+                                            )
+                                            if not changed["rows"]:
+                                                # The row count cannot say which
+                                                # of the two it found: a newer
+                                                # message's debt has taken the
+                                                # slot, or the conversation was
+                                                # killed during the restore — a
+                                                # kill takes no turn lock — and
+                                                # the row is gone. What is known
+                                                # is said, not the cause that
+                                                # may be false (PR 501 Nit 4 of
+                                                # the re-review).
+                                                log.warning(
+                                                    "the owed re-send for session %s "
+                                                    "was not restored: the debt slot "
+                                                    "was not the empty one this "
+                                                    "restore was written against — a "
+                                                    "newer message's debt holds it, "
+                                                    "or the conversation was killed "
+                                                    "and the row is gone — and what "
+                                                    "a restart acts on is the row as "
+                                                    "it stands", session_id)
+                                            return
+                                        except Exception:
+                                            if _attempt == 2:
+                                                raise
+                                            log.warning(
+                                                "restore of the owed re-send for "
+                                                "session %s refused (attempt %d); "
+                                                "retrying", session_id, _attempt + 1)
+                                            await asyncio.sleep(0.05 * (_attempt + 1))
+
+                                _restore = asyncio.ensure_future(
+                                    _restore_owed_re_send())
+
+                                def _restore_failed(task: asyncio.Future) -> None:
+                                    # The consumer may be gone with the turn
+                                    # that walked away from it; the failure is
+                                    # reported here rather than lost with the
+                                    # generator.
+                                    if (not task.cancelled()
+                                            and task.exception() is not None):
+                                        log.error(
                                             "restore of the owed re-send for "
-                                            "session %s refused (attempt %d); "
-                                            "retrying", session_id, _attempt + 1)
-                                        await asyncio.sleep(0.05 * (_attempt + 1))
+                                            "session %s failed: %s",
+                                            session_id, task.exception())
+
+                                _restore.add_done_callback(_restore_failed)
+                                await asyncio.shield(_restore)
                         # A request to stop belongs to the pass it was asked
                         # of. A replacement pass (rotation, overflow re-send,
                         # next goal round) is a different turn and starts
@@ -3385,21 +3441,33 @@ class SessionManager:
             stopped = bool(result) and bool(result.get("stopped_on_request"))
             ended = (not stopped and not turn.get("raised")
                      and self._turn_succeeded(result))
-            is_wake = wake_ids is not None or await watches.turn_is_wake(session_id)
-            owed = await self._record_stop(
-                session_id, f"t{user_turn}",
-                "stopped" if stopped else ("ended" if ended else "died"),
-                wake=is_wake, turn_id=user_turn,
-                # Named even when the turn died: a reply it stored before
-                # failing is part of this stop, and left unnamed the slow
-                # check would find it and announce it as a stop of its own.
-                answer_turn_id=turn.get("answer_turn_id"))
-            if is_wake:
-                await watches.end_wake_turn(session_id)
-            self._wake(owed)
-            # A sender that was busy goes idle here: what was held for it
-            # arrives now, as one message.
-            self._wake_when_idle(session_id)
+            # The stop record and the ending's clear are kept apart: a
+            # database error on the stop record is reported here and costs
+            # neither the wake nor the clear. In the shape where the consumer
+            # walked away, the ending's clear is the only clear of the thread
+            # the turn left unfinished, and a clear a failing stop record
+            # skipped leaves the row keeping the dropped thread for a respawn
+            # to resume (PR 501 Minor 4 of the re-review).
+            try:
+                is_wake = (wake_ids is not None
+                           or await watches.turn_is_wake(session_id))
+                owed = await self._record_stop(
+                    session_id, f"t{user_turn}",
+                    "stopped" if stopped else ("ended" if ended else "died"),
+                    wake=is_wake, turn_id=user_turn,
+                    # Named even when the turn died: a reply it stored before
+                    # failing is part of this stop, and left unnamed the slow
+                    # check would find it and announce it as a stop of its own.
+                    answer_turn_id=turn.get("answer_turn_id"))
+                if is_wake:
+                    await watches.end_wake_turn(session_id)
+                self._wake(owed)
+                # A sender that was busy goes idle here: what was held for it
+                # arrives now, as one message.
+                self._wake_when_idle(session_id)
+            except Exception:
+                log.exception("could not record how a turn of %s ended",
+                              session_id)
             # A turn that ends without reading a result left its thread
             # unfinished exactly as a stop or a death does. The durable copy
             # is cleared here — in the shielded ending, which runs even when
@@ -3410,11 +3478,21 @@ class SessionManager:
             # resumes (PR 501 Minor 3). It runs last, past the turn the mind
             # never took and the turn that never began — a turn of neither
             # left a thread of its own unfinished — and past the stop record
-            # and the wake, so a clear that fails cannot cost either (PR 501
-            # edges).
-            thread = self._turn_harness_thread.pop(session_id, None)
+            # and the wake, so a clear that fails cannot cost either; and it
+            # runs whatever the stop record did, a stop record that fails
+            # cannot cost the clear (PR 501 edges; Minor 4 of the re-review).
+            # The thread is this turn's own, on the turn's dictionary: an
+            # ending that outlives its lock after a double cancel pops the
+            # thread of the turn it belongs to, and the expected-thread guard
+            # then refuses a later turn's newer thread (PR 501 Minor 2 of the
+            # re-review).
+            thread = turn.pop("harness_thread", None)
             if thread and not turn.get("result") and not turn.get("unaccepted"):
-                await self._clear_dropped_thread(session_id, thread)
+                try:
+                    await self._clear_dropped_thread(session_id, thread)
+                except Exception:
+                    log.exception("could not clear the thread a turn of %s "
+                                  "left unfinished", session_id)
         except Exception:
             log.exception("could not record how a turn of %s ended", session_id)
 
@@ -3427,6 +3505,7 @@ class SessionManager:
         goal_rounds: int | None,
         resend: bool,
         outcome: dict,
+        turn: dict,
         brief_from: str | None = None,
         wake_ids: list[int] | None = None,
         rotation_pass: bool = False,
@@ -3621,18 +3700,41 @@ class SessionManager:
             # The thread this pass opens on is the row's, until the pass
             # mints one. `_finish_turn` reads it back to clear the durable
             # copy of a turn that ends without a result (PR 501 Minor 3).
+            # It is held on the turn's own dictionary, never on one keyed by
+            # session: an ending that outlives its lock — a second cancel
+            # while the lock's finally awaits the shielded ending — must pop
+            # the thread of the turn it belongs to, not a later turn's that
+            # has since written the shared key (PR 501 Minor 2 of the
+            # re-review).
             if _harness_sid:
-                self._turn_harness_thread[session_id] = _harness_sid
+                turn["harness_thread"] = _harness_sid
             else:
-                self._turn_harness_thread.pop(session_id, None)
+                turn.pop("harness_thread", None)
+            # The credential is resolved before the post, never inside its
+            # arguments: a lookup that fails — the mind's key cut off, the
+            # broker read of it failing — raises before any connection opens,
+            # and the mind never took the turn. Marking it unaccepted keeps
+            # the row's thread, which belongs to the previous completed turn:
+            # a turn the mind never took clears nothing (PR 501 Major 1).
+            # The guard takes BaseException, not only Exception: the lookup
+            # suspends on the broker and key reads, and a cancel landing
+            # there — a websocket or SSE disconnect, a gateway shutdown —
+            # arrives as CancelledError, which is a BaseException. The turn
+            # it ends was never taken by the mind either, and the same
+            # invariant holds for it (PR 501 Major 1, the edges' completion).
+            try:
+                headers = await self._mind_auth_headers_for_session(
+                    session_id, mind_id
+                )
+            except BaseException:
+                outcome["unaccepted"] = True
+                raise
             try:
                 async with aiohttp.ClientSession(read_bufsize=10 * 1024 * 1024) as http:
                     async with http.post(
                         f"{mind_url}/sessions/{session_id}/message",
                         json=body,
-                        headers=await self._mind_auth_headers_for_session(
-                            session_id, mind_id
-                        ),
+                        headers=headers,
                         # Long Claude turns (heavy thinking + tool use) can exceed 10 min.
                         # Cap on no-data-received instead of total elapsed so we don't
                         # truncate legitimate long turns (which the bot then sees as
@@ -3792,7 +3894,7 @@ class SessionManager:
                                         # for the ending's own clear (PR 501
                                         # Minor 3): a turn that ends without
                                         # a result leaves it unfinished.
-                                        self._turn_harness_thread[session_id] = thread_id
+                                        turn["harness_thread"] = thread_id
 
                             # Detect stale --resume
                             if (

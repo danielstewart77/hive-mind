@@ -265,6 +265,401 @@ async def test_a_turn_whose_consumer_walked_away_clears_the_thread_it_left_unfin
     assert row["harness_sid"] is None
 
 
+async def test_a_turn_that_minted_nothing_clears_the_rows_own_thread_when_the_consumer_walks_away(
+        gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 2, the re-review: the pass records the row's thread when
+    # it opens, and the ending's clear names it. A turn that runs on the
+    # row's existing thread — a resumed one — mints none of its own, and
+    # ends without a result left that thread unfinished exactly as a stop
+    # does. Without the pass-opening record the ending's clear finds no
+    # thread of this turn's and the row keeps the dropped one, which a
+    # respawn then resumes (story 1072).
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-resumed")
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    # No mint events: the turn runs on the row's thread and mints none.
+    # The consumer goes away: the generator is closed mid-stream and the
+    # stream's own drop paths never run — the ending's clear is the only
+    # clear, and it names the thread the pass opened on.
+    await agen.aclose()
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_stale_clear_does_not_wipe_a_row_that_moved_to_a_newer_thread(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2, the re-review: the gateway's own clear names the
+    # thread the turn ran on, so a row that moved to a newer thread before
+    # the stale clear lands is left alone — a drop reported late cannot
+    # wipe a retry's newer thread. The ending is held at the stop record,
+    # which runs before the clear, while the row moves; the clear that then
+    # lands names the dropped thread and skips.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-dropped"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    record_hold = asyncio.Event()
+    release = asyncio.Event()
+    real_record_stop = gateway._record_stop
+
+    async def held_record_stop(*args, **kwargs):
+        record_hold.set()
+        await release.wait()
+        return await real_record_stop(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "_record_stop", held_record_stop)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-dropped"
+    # The consumer goes away mid-turn: the shielded ending runs and is held
+    # at the stop record — provably before the ending's clear.
+    close = asyncio.ensure_future(agen.aclose())
+    await asyncio.wait_for(record_hold.wait(), 5)
+    # The row moves to a newer thread while the stale clear waits: the way
+    # a retry's thread replaces a dropped one on the row.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-newer")
+    release.set()
+    await asyncio.wait_for(close, 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    # The clear named the dropped thread, the row holds a newer one: the
+    # clear is not this drop's to make, and the newer thread stands.
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-newer"
+
+
+async def test_an_ending_that_outlives_its_lock_after_a_double_cancel_cannot_clear_a_later_turns_thread(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2 of the re-review: the ending held the thread it ran on
+    # in a dictionary keyed by session, shared across turns. A second cancel
+    # lands while the lock's finally awaits the shielded ending: it leaves
+    # the await, the lock is released, and the ending keeps running. When it
+    # resumes after a later turn has run, it pops the key that later turn
+    # wrote, and the expected-thread guard — naming that very thread against
+    # that very row — matches, and the ending clears a live thread. The
+    # thread is held on the turn's own dictionary: the ending that outlives
+    # its lock pops the thread of the turn it belongs to, names a thread the
+    # row no longer holds, and the guard refuses. The same-thread shape — a
+    # later turn running on the very thread the cancelled turn held, where
+    # the guard cannot tell them apart — is narrow but reachable: the
+    # adapter's drop report travels a second connection and can be lost, as
+    # the report paths in sessions.py say of themselves, and a turn that
+    # completed on the mind's side keeps its thread there, so a later turn
+    # can resume the very thread a stalled ending then clears. What this
+    # fix closes is the different-thread shape, the one Minor 2 named.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-first"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    record_hold = asyncio.Event()
+    release = asyncio.Event()
+    real_record_stop = gateway._record_stop
+
+    async def held_record_stop(*args, **kwargs):
+        record_hold.set()
+        await release.wait()
+        return await real_record_stop(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "_record_stop", held_record_stop)
+
+    # The ending's clear is watched, not stubbed: the watch sets its event
+    # only once the clear has landed, so the row read below reads the row
+    # after the clear and never before it — a wrong clear landing after the
+    # read could not pass for a caught one (PR 501 Minor 5).
+    clear_ran = asyncio.Event()
+    real_clear = gateway._clear_dropped_thread
+
+    async def watched_clear(session_arg, thread_arg):
+        cleared = await real_clear(session_arg, thread_arg)
+        clear_ran.set()
+        return cleared
+
+    monkeypatch.setattr(gateway, "_clear_dropped_thread", watched_clear)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-first"
+
+    # The consumer walks away: the shielded ending runs and stalls at the
+    # stop record, provably before its clear. The lock is held across that
+    # await.
+    close = asyncio.ensure_future(agen.aclose())
+    await asyncio.wait_for(record_hold.wait(), 5)
+
+    # A second cancel lands while the turn is in that await: it leaves the
+    # await, the lock is released, and the shielded ending keeps running.
+    close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close
+
+    # The row moves to a later turn's thread, and that turn runs on it: its
+    # pass opens on the row's thread and records it — on the unfixed code,
+    # the shared key is overwritten by the turn that runs now.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-later")
+    mind.mint_events = []
+    later = asyncio.ensure_future(_turn(gateway, session["id"]))
+    for _ in range(100):
+        if mind.calls >= 2:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls >= 2
+
+    # The first ending resumes: it pops the thread — its own, on the fixed
+    # code — and reaches its clear.
+    release.set()
+    await asyncio.wait_for(clear_ran.wait(), 5)
+
+    # The later turn's thread stands: the ending that outlived its lock
+    # named the thread of a turn it no longer belongs to, and the row's live
+    # thread is not that turn's to clear.
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-later"
+
+    # The later turn is ended cleanly: its stream is released and it ends as
+    # a turn that left its thread unfinished — its own clear then, which is
+    # this turn's to make.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(later, 5)
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_turn_whose_wake_check_fails_still_clears_the_thread_it_left_unfinished(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 4, the re-review, retargeted by the edges pass: the
+    # ending's clear and the stop-record cluster shared one try — a failure
+    # anywhere in the cluster skipped the clear whole, and in the shape
+    # where the consumer walked away the clear is the only clear: the row
+    # keeps the dropped thread, the adapter's report is the only thing left
+    # to clear it, and a respawn then resumes the dropped thread. The stop
+    # record itself never raises — it swallows and reports by design, a stop
+    # it cannot record the slow check finds again — so the reachable
+    # failures in the cluster are the watches calls around it; this drives
+    # the wake check's. The clear runs whatever the cluster did; the failure
+    # is reported, not silent.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-dropped"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    async def failing_turn_is_wake(session_arg):
+        raise RuntimeError("the database refused the read")
+
+    monkeypatch.setattr(sessions_module.watches, "turn_is_wake",
+                        failing_turn_is_wake)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-dropped"
+    # The consumer goes away: the ending runs, the cluster fails at its
+    # first watches call, and the clear still runs — it is the only clear
+    # of the dropped thread.
+    await agen.aclose()
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_consumer_that_walks_away_from_the_restore_still_puts_the_debt_back_on_the_row(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 5 of the re-review, Bob's window: the restore was not
+    # shielded — a consumer that walked away during its write or its
+    # backoff sleeps ended the turn with the debt off the row, and a
+    # gateway restarted then sends nothing on resume: the message is never
+    # answered, with nothing said. The restore is shielded: the turn ends
+    # and the debt lands anyway.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_status = 401
+    refuse = asyncio.Event()
+    mind.scripted = [(refuse, {"error": "unauthorized"})]
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    # The restore's write is held while the consumer walks away from it:
+    # the hold lifts only after the turn is gone, and the write lands then.
+    hold_enabled = asyncio.Event()
+    hold_release = asyncio.Event()
+    restore_started = asyncio.Event()
+    restore_written = asyncio.Event()
+    real_restore = sessions_module.core.update_session_if
+
+    async def held_restore(session_arg, **kwargs):
+        restore_write = (hold_enabled.is_set()
+                         and kwargs.get("expected") == {"resend_content": None}
+                         and kwargs.get("resend_content") is not None)
+        if restore_write:
+            restore_started.set()
+            await hold_release.wait()
+        written = await real_restore(session_arg, **kwargs)
+        if restore_write:
+            restore_written.set()
+        return written
+
+    monkeypatch.setattr(sessions_module.core, "update_session_if",
+                        held_restore)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    # Pass one runs to its overflow; the replacement holds with the debt owed.
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The stop is asked while the conversation is being replaced; the mind
+    # refuses the credential, so the stop does not stand and the restore
+    # opens.
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    release.set()
+    hold_enabled.set()
+    refuse.set()
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await asyncio.wait_for(stop, 5)
+    # The boundary ran: it cleared the debt, the stop did not stand, and
+    # the restore is held at its write. The consumer walks away from it.
+    await asyncio.wait_for(restore_started.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    # The hold lifts: the shielded restore still writes. The debt is back
+    # on the row, and a gateway restarted sends the message it owes.
+    hold_release.set()
+    try:
+        await asyncio.wait_for(restore_written.wait(), 5)
+    except asyncio.TimeoutError:
+        pass  # the restore never landed; the assertion below names it
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] is not None
+
+
+async def test_a_stalled_restore_does_not_overwrite_a_newer_debt(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 5, the edges pass' completion: the restore outlives the
+    # turn that started it, and an unconditional write landing after a
+    # newer message has owed its own debt overwrites it — a restart then
+    # re-sends the older message while the newer one's debt stands gone,
+    # with nothing said. The write names the state the boundary's clear
+    # left the slot in: it lands only while the slot is still empty, and a
+    # newer debt standing is left standing, said not hidden.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    mind.ends_on_interrupt = False
+    mind.interrupt_status = 401
+    refuse = asyncio.Event()
+    mind.scripted = [(refuse, {"error": "unauthorized"})]
+
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, undispatched, the way the
+        # real replacement leaves it on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None)
+        settling.set()
+        await release.wait()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    hold_enabled = asyncio.Event()
+    hold_release = asyncio.Event()
+    restore_started = asyncio.Event()
+    restore_written = asyncio.Event()
+    real_restore = sessions_module.core.update_session_if
+
+    async def held_restore(session_arg, **kwargs):
+        restore_write = (hold_enabled.is_set()
+                         and kwargs.get("expected") == {"resend_content": None}
+                         and kwargs.get("resend_content") is not None)
+        if restore_write:
+            restore_started.set()
+            await hold_release.wait()
+        written = await real_restore(session_arg, **kwargs)
+        if restore_write:
+            restore_written.set()
+        return written
+
+    monkeypatch.setattr(sessions_module.core, "update_session_if",
+                        held_restore)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    stop = asyncio.ensure_future(gateway.interrupt_session(session["id"]))
+    await asyncio.sleep(0.2)
+    release.set()
+    hold_enabled.set()
+    refuse.set()
+    with pytest.raises(sessions_module.MindRefusedCredential):
+        await asyncio.wait_for(stop, 5)
+    # The boundary ran: the debt is cleared, the stop did not stand, and
+    # the restore is held at its write. The consumer walks away.
+    await asyncio.wait_for(restore_started.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    # A newer message owes its own debt while the restore waits — the way
+    # a second turn's overflow leaves it on the row.
+    await sessions_module._update_session(
+        session["id"], resend_content="the newer message",
+        resend_dispatched_at=None)
+    hold_release.set()
+    try:
+        await asyncio.wait_for(restore_written.wait(), 5)
+    except asyncio.TimeoutError:
+        pass  # the restore never wrote; the assertion below names it
+    # The restore found the slot taken and left the newer debt standing:
+    # a restart sends the newer message, not the older one.
+    row = await gateway._get_row(session["id"])
+    assert row["resend_content"] == "the newer message"
+
+
 async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):
     session = await _session(gateway)
     # PR 501 Minor 3, the other half: the mind is down, the turn never took,
@@ -294,6 +689,69 @@ async def test_a_turn_the_mind_never_found_leaves_the_rows_thread_alone(gateway,
     with pytest.raises(ValueError):
         await _turn(gateway, session["id"])
 
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
+
+
+async def test_a_turn_refused_at_the_credential_leaves_the_rows_thread_alone(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 1: the mind's key is cut off, or the broker read of its
+    # credential fails, and the lookup raises before any connection opens —
+    # the mind never took the turn. The turn fails loudly, which is correct,
+    # and the row's thread — the previous completed turn's — stays: a turn
+    # the mind never took clears nothing. Without the credential resolved
+    # and marked unaccepted before the post, the ending's clear reads the
+    # turn as taken and wipes the row, and after the mind restarts the next
+    # message opens a fresh thread with nothing behind it, silently.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+
+    async def refused_credential(*args, **kwargs):
+        raise sessions_module.MindCallFailed(
+            "mind stop-mind-1 key has been cut off, so it is not called")
+
+    monkeypatch.setattr(gateway, "_mind_auth_headers_for_session",
+                        refused_credential)
+
+    with pytest.raises(sessions_module.MindCallFailed):
+        await _turn(gateway, session["id"])
+
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
+
+
+async def test_a_turn_cancelled_at_the_credential_leaves_the_rows_thread_alone(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 1, the edges' completion: a cancel lands while the
+    # credential lookup is suspended — a websocket or SSE disconnect, a
+    # gateway shutdown — and CancelledError is a BaseException, not an
+    # Exception. The guard must take it too: a turn cancelled before the
+    # mind took it was never taken by the mind either, and the ending's
+    # clear must not read it as taken and wipe the row's previous thread,
+    # silently, so the next message opens a fresh one with nothing behind
+    # it.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+    hold = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held_credential(*args, **kwargs):
+        hold.set()
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(gateway, "_mind_auth_headers_for_session",
+                        held_credential)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(hold.wait(), 5)
+    # The consumer walks away while the lookup is suspended.
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+    release.set()
     row = await gateway._get_row(session["id"])
     assert row["harness_sid"] == "valid-thread"
 

@@ -16,8 +16,10 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
-from hive_data import migrate, schema
-from hive_data.errors import MigrationFailed, MigrationRefused, StopOutcomeNarrow
+import hive_data
+from hive_data import core, migrate, schema, watches
+from hive_data.errors import (MigrationFailed, MigrationRefused,
+                              StopOutcomeNarrow, ValueRefused)
 from hive_data.schema import COLUMNS, bare, schema_of
 
 from tests._scratch import claimed_database
@@ -590,16 +592,19 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
     and failing at the first stopped turn.
 
     The baseline now carries the widened checks (PR 501 Major 1), so the
-    narrow state is built by applying every step but 28 and then narrowing
-    both checks back to what step 17 wrote. Every step but 28, for two
-    reasons: the access steps 0029 and 0030 must be in the database, or
-    verify refuses the missing tables before it ever weighs the outcome
-    checks; and step 28 left pending, so the test's second apply — the one
-    below — is the apply that widens the checks, exactly as it is for a
-    hive that has not taken step 28 yet. The test fails without the refusal
+    narrow state is built the way a hive migrated before step 28 was
+    released carries it: every step but 28 applied, then both checks
+    narrowed back to what step 17 wrote. The test fails without the refusal
     in `verify` and passes with it."""
     async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         every = migrate.steps()
+        # Not `< 28`: with PR 503's steps above 28 in the tree, a database
+        # built from the steps below 28 alone lacks their tables and
+        # `verify` refuses with SchemaMismatch before it ever reaches
+        # StopOutcomeNarrow. `!= 28` holds before and after 503: it selects
+        # the same set while 28 is the last step, and once 29 and 30 exist
+        # it applies them too, so the database verifies far enough to refuse
+        # on step 28 (PR 501 Minor 1, re-review).
         await migrate.apply(dsn, chosen=[s for s in every if s.version != 28])
         connection = await asyncpg.connect(dsn)
         try:
@@ -649,6 +654,25 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
             await connection.close()
 
 
+async def test_verify_runs_to_completion_on_a_fully_migrated_database():
+    """PR 501 Critical 1: `verify` collected the narrow outcome tables in a
+    sorted generator expression whose condition held the probe's await, and
+    an await inside a generator expression makes the generator an async
+    generator — which `sorted` cannot iterate — so verify raised TypeError
+    before any check was weighed, on every database, a fully migrated one
+    included, and every process that verifies its schema at pool open
+    refused to start. A database every step has migrated verifies to
+    completion. The test fails on the generator expression and passes on
+    the plain loop that replaced it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            assert await schema.verify(connection) is None
+        finally:
+            await connection.close()
+
+
 async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
     """PR 501 Nit 3: a substring match over every check on the table passed
     a narrow outcome check beside another check that merely mentioned the
@@ -680,6 +704,383 @@ async def test_the_outcome_check_weighs_only_the_checks_on_the_outcome_column():
                 "ALTER TABLE core.session_stops DROP CONSTRAINT narrow_outcome")
             await connection.execute(
                 "ALTER TABLE core.session_stops DROP CONSTRAINT mentions_stopped")
+            await schema.verify(connection)
+        finally:
+            await connection.close()
+
+
+async def test_the_outcome_check_is_weighed_by_the_database_itself():
+    """PR 501 Nit 2 of the re-review: the pattern judgement passed checks
+    that refuse 'stopped' — the NOT of IS NOT DISTINCT FROM read as a
+    negation of the clause, and a clause with no values taken as allowing
+    everything. The database is asked instead: each check's own
+    expression, evaluated with outcome set to 'stopped'. The shapes the
+    pattern judgement passed are refused here, and a check weighing
+    columns beside the outcome — which a probe holding the outcome column
+    alone cannot weigh — falls back to the pattern judgement, which still
+    refuses the narrow one and lets the permissive one stand."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # The shapes the pattern judgement passed: the database weighs
+            # each against outcome = 'stopped', refuses it, and verify
+            # refuses the table.
+            for shape in (
+                "CHECK ((outcome IS NOT DISTINCT FROM 'ended'::text))",
+                "CHECK ((length(outcome) < 5))",
+            ):
+                # IF EXISTS: only the first pass finds the schema's own
+                # outcome check — the second pass drops the constraint the
+                # previous iteration already removed, and an unconditional
+                # drop raised UndefinedObjectError there, so the second
+                # shape and everything after it never ran (PR 501 Major 1).
+                await connection.execute(
+                    "ALTER TABLE core.session_stops DROP CONSTRAINT IF EXISTS "
+                    "session_stops_outcome_check")
+                await connection.execute(
+                    f"ALTER TABLE core.session_stops "
+                    f"ADD CONSTRAINT hand_written {shape}")
+                with pytest.raises(StopOutcomeNarrow) as caught:
+                    await schema.verify(connection)
+                assert "core.session_stops" in str(caught.value)
+                await connection.execute(
+                    "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                    "hand_written")
+            # The table now carries no outcome check of its own. A check
+            # weighing a column beside the outcome: the probe cannot weigh
+            # it, the pattern judgement does, and it refuses the narrow
+            # one — as it always did.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died') "
+                "AND length(stop_key) > 0)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            # A narrow check naming a second column (PR 501 Nit 5): the
+            # probe cannot weigh it, and the fallback refuses it — the NOT
+            # of IS NOT DISTINCT FROM is the operator's own and negates
+            # nothing; read as a negation of the clause it let this pass.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IS NOT DISTINCT FROM 'ended' "
+                "AND stop_key IS NOT NULL)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            # The permissive shape beside the same unweighable column: the
+            # pattern judgement allows it, and verify passes the table.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome <> 'ended' "
+                "AND length(stop_key) > 0)")
+            await schema.verify(connection)
+            # An expression weighing NULL for 'stopped' — an OR with a null
+            # term: a CHECK refuses only FALSE, so the row is accepted and
+            # the check is not narrow. The database's answer is "allows",
+            # read as such and not as a refusal (PR 501 Nit 2, the edges
+            # pass).
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome = 'ended'::text) OR NULL)")
+            await schema.verify(connection)
+            # A permissive check added NOT VALID (PR 501 Nit 7): the
+            # definition carries the trailing attribute, and without the
+            # strip the probe's own SQL would be a syntax error — a
+            # permissive check refused at startup, which removing the strip
+            # left every test passing before this block.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died', 'stopped')) NOT VALID")
+            await schema.verify(connection)
+            # The database allows where the pattern judgement refuses
+            # (PR 501 Nit 7): the database's answer is the answer in both
+            # directions, so a check it weighs to allowing 'stopped' is
+            # allowed even though the pattern scan reads the second clause
+            # — a tautology holding no values among them — as an exclusion.
+            # Without this shape, a composition that ANDed the database's
+            # answer with the pattern's would pass every test.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome IS NOT NULL) AND ('ended' = 'ended'))")
+            await schema.verify(connection)
+        finally:
+            await connection.close()
+
+
+async def test_a_second_column_check_added_not_valid_is_weighed_for_what_it_allows():
+    """PR 501 Minor 6: the fallback was handed the definition with its
+    trailing constraint attributes still on it — `pg_get_constraintdef`'s
+    raw text — and the clause scan read the NOT of a trailing NOT VALID as
+    a negation of the clause it landed in. Both directions were seen on a
+    real database: a narrow second-column check added NOT VALID passed
+    verify although the database refused every stopped insert with it, and
+    a wide one was refused startup naming step 28 although it allowed
+    'stopped'. Only a hand-written constraint naming a second column,
+    added NOT VALID, reaches the fallback with an attribute on it — nothing
+    the hive's migrations write does. The test fails without the strip at
+    the fallback's call and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # The narrow shape Nit 5 refuses, added NOT VALID: the database
+            # refuses every stopped insert with it, so verify refuses too —
+            # the trailing attribute is not a negation of the check.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IS NOT DISTINCT FROM 'ended' "
+                "AND stop_key IS NOT NULL) NOT VALID")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            assert "step 28" in str(caught.value)
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            # The wide shape beside the same column, added NOT VALID: it
+            # allows 'stopped', and verify passes the table — the attribute
+            # turns neither direction the wrong way.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died', 'stopped') "
+                "AND stop_key IS NOT NULL) NOT VALID")
+            await schema.verify(connection)
+        finally:
+            await connection.close()
+
+
+async def _armed_watched_pair(clock: float) -> tuple[str, str]:
+    """A mind, two sessions and a watch between them, armed.
+
+    The setup the hive's own stop path needs: a watched session with an
+    armed watch owed a wake by its sender. Sessions and the watch are the
+    package's own functions, not hand-written rows, because the test below
+    drives the hive's real insert.
+    """
+    mind_id = f"mind-{uuid.uuid4().hex[:8]}"
+    await core.upsert_mind(
+        mind_id=mind_id, name=f"name-{mind_id}",
+        gateway_url="http://127.0.0.1:8426", model="claude-opus-5",
+        harness="claude", registered_at=clock, last_seen=clock)
+    watched = f"sess-{uuid.uuid4().hex[:10]}"
+    sender = f"sess-{uuid.uuid4().hex[:10]}"
+    for session_id in (watched, sender):
+        await core.create_session(
+            id=session_id, surface="telegram", surface_id="1",
+            mind_id=mind_id, created_at=clock, last_active=clock,
+            conversation_id=f"conv-{uuid.uuid4().hex[:10]}")
+    await watches.ask(watched, sender, "task", b"\x00" * 32, now=clock)
+    await watches.arm(watched, sender, 0)
+    return watched, sender
+
+
+async def test_a_check_refusing_every_stopped_wake_the_hive_writes_is_refused_naming_step_28(
+        monkeypatch, clock):
+    """PR 501 Major 2: the pattern scan read a clause on another column as
+    allowing a stopped turn even standing alone as one side of an OR, so
+    `CHECK (outcome IN ('ended', 'died') OR state = 'claimed')` — which
+    the database refuses for every stopped wake the hive writes, the
+    insert at watches.py writing outcome 'stopped' and taking the default
+    'pending' for state — passed verify: the service started and silently
+    never recorded a stopped wake, the failure verify exists to prevent.
+    The check is tested against the hive's own insert, not arbitrary
+    values: the stopped-wake insert is driven for real, the database
+    refuses it with the driver's own sentence, and verify refuses the
+    check naming step 28. The test fails without the revert — verify
+    passes the check and the wake is lost in silence — and passes with
+    it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
+            await hive_data.connect()
+            try:
+                watched, sender = await _armed_watched_pair(clock)
+                await connection.execute(
+                    "ALTER TABLE core.session_wakes ADD CONSTRAINT "
+                    "hand_written "
+                    "CHECK (outcome IN ('ended', 'died') "
+                    "OR state = 'claimed')")
+                # The hive's own stopped-wake insert: outcome 'stopped',
+                # state taking its default. The database refuses it —
+                # every stopped wake the hive writes is refused — and the
+                # refusal carries the driver's own sentence naming the
+                # constraint.
+                with pytest.raises(ValueRefused) as caught:
+                    await watches.record_stop(watched, "t1", "stopped",
+                                              turn_id=1)
+                assert "hand_written" in str(caught.value)
+            finally:
+                await hive_data.close(drain_timeout=5.0)
+            # verify refuses the check the database refuses the hive with.
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_wakes" in str(caught.value)
+            assert "step 28" in str(caught.value)
+        finally:
+            await connection.close()
+
+
+async def test_a_not_around_a_clause_naming_both_columns_is_weighed_for_what_it_allows(
+        monkeypatch, clock):
+    """PR 501 Minor 8: a NOT around a clause naming both the outcome and
+    another column was read as allowing and then inverted, refusing
+    checks the database allows a stopped insert for. Both shapes the
+    re-review named are driven here against the database's own answer:
+    the hive's stopped-wake insert lands — the watch is owed its wake —
+    and verify passes the table. The test fails without the revert —
+    verify refused both shapes, naming step 28 — and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
+            await hive_data.connect()
+            try:
+                watched, sender = await _armed_watched_pair(clock)
+                shapes = (
+                    ("t1", "NOT (stop_key = 'x' AND outcome = 'stopped') "
+                     "AND outcome IN ('ended', 'died', 'stopped')"),
+                    ("t2", "NOT (stop_key = 'x' OR outcome <> 'stopped')"),
+                )
+                for stop_key, check in shapes:
+                    await connection.execute(
+                        "ALTER TABLE core.session_wakes ADD CONSTRAINT "
+                        f"hand_written CHECK ({check})")
+                    # The database allows the hive's stopped insert: the
+                    # watch is owed its wake.
+                    owed = await watches.record_stop(watched, stop_key,
+                                                     "stopped", turn_id=1)
+                    assert owed == [sender]
+                    # verify passes the table: the check allows 'stopped'.
+                    await schema.verify(connection)
+                    await connection.execute(
+                        "ALTER TABLE core.session_wakes DROP CONSTRAINT "
+                        "hand_written")
+            finally:
+                await hive_data.close(drain_timeout=5.0)
+        finally:
+            await connection.close()
+
+
+async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
+    """PR 501 Minor 3: `CHECK ((outcome)::integer > 0)` reached startup as
+    the driver's own sentence — invalid input syntax for type integer —
+    and nothing in it named the outcome check or step 28; a statement
+    timeout on the probe did the same. Startup is still refused, as it is
+    for any check that refuses a stopped insert, but the refusal is a
+    StopOutcomeNarrow now, carrying the driver's error and naming the
+    check and the step."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT "
+                "session_stops_outcome_check")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome)::integer > 0)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            message = str(caught.value)
+            assert "step 28" in message
+            assert "invalid input syntax" in message
+        finally:
+            await connection.close()
+
+
+async def test_a_resource_failure_or_recovery_conflict_while_weighing_propagates_rather_than_naming_step_28():
+    """PR 501 Minor 7: the conversion labelled every error it had not been
+    told to spare as a narrow outcome check — "apply step 28" — and errors
+    that say nothing about the check went out wearing that label. A check
+    calling a function that raises out of memory (SQLSTATE 53200) refused
+    startup with the driver's "out of memory" inside a sentence pointing
+    at migration step 28, and a hot standby's recovery-conflict cancel
+    (SQLSTATE 40001) did the same: the operator was sent to apply a
+    migration for the server's own problem. Resource failures and
+    transaction rollbacks propagate as what they are now, beside the
+    cancellations and the server-gone classes. The test fails without the
+    re-raises — both errors arrive as StopOutcomeNarrow — and passes with
+    them, each raised by a real function on a real scratch database."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "CREATE FUNCTION core.weigh_out_of_memory() "
+                "RETURNS boolean LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION 'out of memory' "
+                "USING ERRCODE = '53200'; END $$")
+            await connection.execute(
+                "CREATE FUNCTION core.weigh_recovery_conflict() "
+                "RETURNS boolean LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION 'canceling statement due to "
+                "conflict with recovery' USING ERRCODE = '40001'; "
+                "END $$")
+            # Out of memory, disk full: the server's own problem, carried
+            # in the driver's own sentence, and not a refusal naming a
+            # check and a step.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (core.weigh_out_of_memory() OR outcome = 'ended')")
+            with pytest.raises(
+                    asyncpg.exceptions.InsufficientResourcesError) as caught:
+                await schema.verify(connection)
+            assert "out of memory" in str(caught.value)
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            # A hot standby's recovery conflict cancels the probe: a
+            # transaction rollback, and not a sentence about the check.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (core.weigh_recovery_conflict() OR outcome = 'ended')")
+            with pytest.raises(
+                    asyncpg.exceptions.TransactionRollbackError) as caught:
+                await schema.verify(connection)
+            assert "recovery" in str(caught.value)
+        finally:
+            await connection.close()
+
+
+async def test_a_constant_check_that_refuses_every_row_is_weighed_and_refused():
+    """PR 501 Nit 6: a bare `CHECK (false)` passed verify — the pg_depend
+    join keeps only checks with a dependency on the outcome column, and a
+    constant check has none, so it was never weighed, though it refuses
+    every row the table would take, 'stopped' included. A check that
+    references no column is weighed like any other now: the probe weighs
+    it against 'stopped' and the table is refused. A constant that allows
+    everything is not a refusal, and passes. Only a hand-written
+    constraint can put either there."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (false)")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            # The mirror: a constant that allows everything refuses
+            # nothing, and the table verifies.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (true)")
             await schema.verify(connection)
         finally:
             await connection.close()

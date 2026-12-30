@@ -1126,12 +1126,16 @@ async def send(sid: str, body: dict) -> Any:
                 # drop and the report come before the reap's await: in_flight
                 # has already cleared, so a retry may start at any await here,
                 # and a turn starting now must read no thread rather than the
-                # abandoned one's.
-                if sess.get("proc") is leftover:
-                    dropped = sess.get("thread_id") or THREADS.get(sid)
-                    sess["thread_id"] = None
-                    THREADS.pop(sid, None)
-                    await asyncio.to_thread(_report_thread, sid, None, dropped)
+                # abandoned one's. No identity guard is made here: nothing
+                # between the read above and this point can suspend, so
+                # sess["proc"] is still the leftover — the guard after the
+                # reap's await is the one that can see a retry's new process
+                # (PR 501 Nit 1 of the re-review: the guard that was here was
+                # dead code that read as a protection).
+                dropped = sess.get("thread_id") or THREADS.get(sid)
+                sess["thread_id"] = None
+                THREADS.pop(sid, None)
+                await asyncio.to_thread(_report_thread, sid, None, dropped)
             if leftover is not None:
                 await _reap_proc(leftover)
                 # Only this turn's process is cleared: a retry that has
