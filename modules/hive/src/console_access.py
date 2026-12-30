@@ -537,6 +537,10 @@ TABLE.add(
 TABLE.add(
     Rule(USER, bearer=(BOARD, BOARD_PLANNER, BOARD_READ)),
     "GET /api/kanban/numbers",
+    # The page's own read of the board with its numbers is a board read:
+    # the same rows and the same order numbers the two reads above already
+    # carry, in one read, so a mind given read the board reads it too.
+    "GET /api/kanban/board",
     "GET /api/kanban/relations/{record_id}",
     "GET /api/kanban/{kind}/{record_id}/descendants",
     # An item's files: the list and the download are reads.
@@ -556,15 +560,14 @@ TABLE.add(
     Rule(USER, bearer=BOARD),
     "DELETE /api/kanban/{kind}/{record_id}",
 )
-# The pages, and the page's own read of the board with its numbers. Each
-# opens the signed-in person's own board.
+# The pages. Each opens the signed-in person's own board; the page's own
+# read of the board is among the reads above, not here.
 TABLE.add(
     Rule(USER),
     "GET /kanban",
     "GET /kanban/board",
     "GET /kanban/backlog",
     "GET /kanban/item/{record_id}",
-    "GET /api/kanban/board",
 )
 
 # Access (feature 2.52): a mind's own access decisions, and the groups of

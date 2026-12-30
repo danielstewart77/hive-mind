@@ -400,6 +400,7 @@ def test_the_board_bearer_is_attached_to_the_board_and_no_others():
     assert carrying == {
         "GET /api/kanban/data",
         "GET /api/kanban/numbers",
+        "GET /api/kanban/board",
         "GET /api/kanban/relations/{record_id}",
         "GET /api/kanban/{kind}/{record_id}/descendants",
         "POST /api/kanban/epics",
@@ -1227,11 +1228,46 @@ def test_the_board_read_bearer_is_on_the_reads_and_no_writes():
     assert carrying == {
         "GET /api/kanban/data",
         "GET /api/kanban/numbers",
+        "GET /api/kanban/board",
         "GET /api/kanban/relations/{record_id}",
         "GET /api/kanban/{kind}/{record_id}/descendants",
         "GET /api/kanban/items/{record_id}/attachments",
         "GET /api/kanban/items/{record_id}/attachments/{attachment_id}",
     }
+
+
+def test_a_mind_given_read_the_board_reads_the_pages_own_read_of_the_board(builtin_console):
+    """The board's page read is a board read: it carries the same rows and
+    the same order numbers the two reads below already carry, in one read.
+    A mind whose only access is read the board reads it too, on its owner's
+    board and nothing else — and a write stays refused on it, for it is a
+    read and nothing else (feature 2.52)."""
+    _a_mind_given_read_the_board("a-page-reader", name="page-reader")
+    admin = builtin_console.admin()
+    epic_id = admin.post("/api/kanban/epics",
+                         json={"title": "On the board"}).json()["id"]
+    client = builtin_console.client()
+    mind = {"Authorization": "Bearer a-page-reader"}
+
+    read = client.get("/api/kanban/board", headers=mind)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert [row["id"] for row in body["epics"]] == [epic_id]
+    assert epic_id in body["numbers"]
+
+    # Another person's board is not the reader's.
+    _a_mind_given_read_the_board("a-sloan-reader", name="sloan-reader",
+                                 owner="sloan")
+    other = {"Authorization": "Bearer a-sloan-reader"}
+    elsewhere = client.get("/api/kanban/board", headers=other)
+    assert elsewhere.status_code == 200, elsewhere.text
+    assert elsewhere.json()["epics"] == []
+
+    # It is a read: the page's own read of the board carries no write, so
+    # the same mind is refused every write on the board as before.
+    written = client.post("/api/kanban/epics", json={"title": "No"},
+                          headers=mind)
+    assert written.status_code == 401, written.text
 
 
 def test_a_role_given_to_a_group_counts_on_the_board_door(builtin_console):
