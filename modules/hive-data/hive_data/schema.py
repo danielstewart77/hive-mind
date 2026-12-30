@@ -803,7 +803,12 @@ async def verify(connection: Any) -> None:
             connection, definition)
         if database_says is not None:
             return database_says
-        return _outcome_check_allows_stopped(definition)
+        # The definition as the database rendered it, with the trailing
+        # constraint attributes stripped: the clause scan reads the NOT of
+        # a trailing NOT VALID or NOT DEFERRABLE as a negation of the
+        # clause it lands in, which let a narrow second-column check pass
+        # and refused a wide one (PR 501 Minor 6).
+        return _outcome_check_allows_stopped(_check_expression(definition))
 
     # A plain loop, not a generator expression: an await anywhere inside a
     # generator expression — its element or its condition — makes the whole

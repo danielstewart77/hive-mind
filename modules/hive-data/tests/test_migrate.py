@@ -803,6 +803,47 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
             await connection.close()
 
 
+async def test_a_second_column_check_added_not_valid_is_weighed_for_what_it_allows():
+    """PR 501 Minor 6: the fallback was handed the definition with its
+    trailing constraint attributes still on it — `pg_get_constraintdef`'s
+    raw text — and the clause scan read the NOT of a trailing NOT VALID as
+    a negation of the clause it landed in. Both directions were seen on a
+    real database: a narrow second-column check added NOT VALID passed
+    verify although the database refused every stopped insert with it, and
+    a wide one was refused startup naming step 28 although it allowed
+    'stopped'. Only a hand-written constraint naming a second column,
+    added NOT VALID, reaches the fallback with an attribute on it — nothing
+    the hive's migrations write does. The test fails without the strip at
+    the fallback's call and passes with it."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute(SCHEMA_SQL.read_text())
+            # The narrow shape Nit 5 refuses, added NOT VALID: the database
+            # refuses every stopped insert with it, so verify refuses too —
+            # the trailing attribute is not a negation of the check.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IS NOT DISTINCT FROM 'ended' "
+                "AND stop_key IS NOT NULL) NOT VALID")
+            with pytest.raises(StopOutcomeNarrow) as caught:
+                await schema.verify(connection)
+            assert "core.session_stops" in str(caught.value)
+            assert "step 28" in str(caught.value)
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            # The wide shape beside the same column, added NOT VALID: it
+            # allows 'stopped', and verify passes the table — the attribute
+            # turns neither direction the wrong way.
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died', 'stopped') "
+                "AND stop_key IS NOT NULL) NOT VALID")
+            await schema.verify(connection)
+        finally:
+            await connection.close()
+
+
 async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
     """PR 501 Minor 3: `CHECK ((outcome)::integer > 0)` reached startup as
     the driver's own sentence — invalid input syntax for type integer —
