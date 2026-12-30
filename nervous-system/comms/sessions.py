@@ -3625,14 +3625,25 @@ class SessionManager:
                 self._turn_harness_thread[session_id] = _harness_sid
             else:
                 self._turn_harness_thread.pop(session_id, None)
+            # The credential is resolved before the post, never inside its
+            # arguments: a lookup that fails — the mind's key cut off, the
+            # broker read of it failing — raises before any connection opens,
+            # and the mind never took the turn. Marking it unaccepted keeps
+            # the row's thread, which belongs to the previous completed turn:
+            # a turn the mind never took clears nothing (PR 501 Major 1).
+            try:
+                headers = await self._mind_auth_headers_for_session(
+                    session_id, mind_id
+                )
+            except Exception:
+                outcome["unaccepted"] = True
+                raise
             try:
                 async with aiohttp.ClientSession(read_bufsize=10 * 1024 * 1024) as http:
                     async with http.post(
                         f"{mind_url}/sessions/{session_id}/message",
                         json=body,
-                        headers=await self._mind_auth_headers_for_session(
-                            session_id, mind_id
-                        ),
+                        headers=headers,
                         # Long Claude turns (heavy thinking + tool use) can exceed 10 min.
                         # Cap on no-data-received instead of total elapsed so we don't
                         # truncate legitimate long turns (which the bot then sees as

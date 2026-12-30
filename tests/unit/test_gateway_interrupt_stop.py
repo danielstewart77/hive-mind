@@ -298,6 +298,34 @@ async def test_a_turn_the_mind_never_found_leaves_the_rows_thread_alone(gateway,
     assert row["harness_sid"] == "valid-thread"
 
 
+async def test_a_turn_refused_at_the_credential_leaves_the_rows_thread_alone(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 1: the mind's key is cut off, or the broker read of its
+    # credential fails, and the lookup raises before any connection opens —
+    # the mind never took the turn. The turn fails loudly, which is correct,
+    # and the row's thread — the previous completed turn's — stays: a turn
+    # the mind never took clears nothing. Without the credential resolved
+    # and marked unaccepted before the post, the ending's clear reads the
+    # turn as taken and wipes the row, and after the mind restarts the next
+    # message opens a fresh thread with nothing behind it, silently.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="valid-thread")
+
+    async def refused_credential(*args, **kwargs):
+        raise sessions_module.MindCallFailed(
+            "mind stop-mind-1 key has been cut off, so it is not called")
+
+    monkeypatch.setattr(gateway, "_mind_auth_headers_for_session",
+                        refused_credential)
+
+    with pytest.raises(sessions_module.MindCallFailed):
+        await _turn(gateway, session["id"])
+
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "valid-thread"
+
+
 async def test_an_interrupt_the_mind_did_not_carry_out_does_not_make_a_later_drop_read_as_a_stop(
         gateway, mind):
     session = await _session(gateway)
