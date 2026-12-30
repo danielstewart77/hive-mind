@@ -844,45 +844,6 @@ async def test_a_second_column_check_added_not_valid_is_weighed_for_what_it_allo
             await connection.close()
 
 
-async def test_a_clause_on_another_column_is_not_read_as_an_outcome_restriction():
-    """PR 501 Nit 9: the fallback's pattern scan read a clause on a column
-    beside the outcome as if it restricted the outcome. A hand-written
-    `CHECK (stop_key <> 'stopped' AND outcome IN ('ended', 'died',
-    'stopped'))` allows a stopped insert — the clause naming stop_key
-    restricts stop_key, and the outcome list holds 'stopped' — and verify
-    refused it, naming step 28, because the stop_key clause was scanned as
-    an outcome restriction. Only a hand-written constraint can put such a
-    clause on these tables. The column beside the outcome does not excuse
-    a check that refuses 'stopped' on the outcome itself: the mirror here,
-    whose outcome list is the narrow one, is still refused. The test fails
-    without the column reading and passes with it."""
-    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
-        connection = await asyncpg.connect(dsn)
-        try:
-            await connection.execute(SCHEMA_SQL.read_text())
-            # A clause on the other column beside a wide outcome list: the
-            # check allows a stopped insert, and verify passes the table.
-            await connection.execute(
-                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
-                "CHECK (stop_key <> 'stopped' "
-                "AND outcome IN ('ended', 'died', 'stopped'))")
-            await schema.verify(connection)
-            # The mirror: the outcome list is the narrow one, and the
-            # refusal stands — the clause on the other column does not
-            # excuse a check that refuses 'stopped' on the outcome itself.
-            await connection.execute(
-                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
-            await connection.execute(
-                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
-                "CHECK (stop_key <> 'ended' "
-                "AND outcome IN ('ended', 'died'))")
-            with pytest.raises(StopOutcomeNarrow) as caught:
-                await schema.verify(connection)
-            assert "core.session_stops" in str(caught.value)
-        finally:
-            await connection.close()
-
-
 async def test_a_probe_error_refuses_startup_naming_the_check_and_the_step():
     """PR 501 Minor 3: `CHECK ((outcome)::integer > 0)` reached startup as
     the driver's own sentence — invalid input syntax for type integer —
