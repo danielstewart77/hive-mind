@@ -775,6 +775,30 @@ async def test_the_outcome_check_is_weighed_by_the_database_itself():
                 "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
                 "CHECK ((outcome = 'ended'::text) OR NULL)")
             await schema.verify(connection)
+            # A permissive check added NOT VALID (PR 501 Nit 7): the
+            # definition carries the trailing attribute, and without the
+            # strip the probe's own SQL would be a syntax error — a
+            # permissive check refused at startup, which removing the strip
+            # left every test passing before this block.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK (outcome IN ('ended', 'died', 'stopped')) NOT VALID")
+            await schema.verify(connection)
+            # The database allows where the pattern judgement refuses
+            # (PR 501 Nit 7): the database's answer is the answer in both
+            # directions, so a check it weighs to allowing 'stopped' is
+            # allowed even though the pattern scan reads the second clause
+            # — a tautology holding no values among them — as an exclusion.
+            # Without this shape, a composition that ANDed the database's
+            # answer with the pattern's would pass every test.
+            await connection.execute(
+                "ALTER TABLE core.session_stops DROP CONSTRAINT hand_written")
+            await connection.execute(
+                "ALTER TABLE core.session_stops ADD CONSTRAINT hand_written "
+                "CHECK ((outcome IS NOT NULL) AND ('ended' = 'ended'))")
+            await schema.verify(connection)
         finally:
             await connection.close()
 

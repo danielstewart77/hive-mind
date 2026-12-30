@@ -83,6 +83,12 @@ from hive_data.errors import StopOutcomeNarrow
     # The mirror: IS DISTINCT FROM negates its equality, as <> does, and
     # allows 'stopped' when it is not the excluded value.
     ("CHECK ((outcome IS DISTINCT FROM 'ended'::text))", True),
+    # The shape the database allows and this judgement refuses (PR 501
+    # Nit 7 of the re-review): the tautology clause holds no values among
+    # them and reads as an exclusion here, while the database weighs the
+    # whole check to allowing 'stopped' — which is why the database's
+    # answer is the answer in both directions.
+    ("CHECK ((outcome IS NOT NULL) AND ('ended' = 'ended'))", False),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):
