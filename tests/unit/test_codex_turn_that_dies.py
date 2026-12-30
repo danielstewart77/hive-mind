@@ -165,3 +165,26 @@ exit 7
     reason = events[-1]["error"]
     assert "exit status 7" in reason
     assert "the rust child was killed" in reason
+
+
+async def test_a_death_whose_stderr_merely_mentions_the_window_is_not_classified_as_overflow(
+    codex, tmp_path,
+):
+    """PR 501 edges: the death code is classified on what codex said, not on
+    the display message. A death whose stderr tail merely contains an
+    overflow phrase — codex itself said nothing — is the death it is: a
+    fault shown as it came, never a rotation and a re-send of a message
+    that only died. The stderr tail still rides in the reason."""
+    stderr_mentions_the_window = """#!/bin/sh
+cat > /dev/null
+echo "maximum context window reached, giving up" >&2
+exit 7
+"""
+    (tmp_path / "codex").write_text(stderr_mentions_the_window)
+
+    events = [event async for event in codex._run_codex_turn("s1", "go", None)]
+
+    assert events[-1]["type"] == "result"
+    assert events[-1]["is_error"] is True
+    assert events[-1]["error_code"] == "TURN_FAILED"
+    assert "maximum context window reached" in events[-1]["error"]

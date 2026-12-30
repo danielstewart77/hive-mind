@@ -3232,24 +3232,34 @@ class SessionManager:
         edges): the deferred requests are taken back first — the mind carried
         nothing out, and the drop that followed is the drop it is (story
         1058) — and a confirmed request, if one stands beside them, still
-        reads the ending.
+        reads the ending. A stop asked after the wait began is waited for in
+        turn: the settling list is re-snapshot and the weigh runs again until
+        no answer is in flight and no deferral stands, so a second
+        nothing_running landing after the first weigh is taken back with it.
         """
         waiting = list(self._interrupts_settling.get(session_id, ()))
-        if waiting:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*(event.wait() for event in waiting)), timeout=6)
-            except asyncio.TimeoutError:
-                log.error("stop request on session %s never settled; a drop is shown as a fault",
-                          session_id)
-                self._interrupts_asked.pop(session_id, None)
-                if on_drop:
+        while True:
+            if waiting:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(event.wait() for event in waiting)), timeout=6)
+                except asyncio.TimeoutError:
+                    log.error("stop request on session %s never settled; a drop is shown as a fault",
+                              session_id)
+                    self._interrupts_asked.pop(session_id, None)
+                    # Once asked is discarded wholesale, the deferrals are
+                    # stale by definition: a count left standing would take
+                    # back a request the next pass never deferred.
                     self._interrupts_unconfirmed.pop(session_id, None)
-                return False
-        if on_drop:
+                    return False
+            if not on_drop:
+                return self._interrupts_asked.pop(session_id, 0) > 0
             for _ in range(self._interrupts_unconfirmed.pop(session_id, 0)):
                 self._withdraw_interrupt_request(session_id)
-        return self._interrupts_asked.pop(session_id, 0) > 0
+            if (not self._interrupts_settling.get(session_id)
+                    and not self._interrupts_unconfirmed.get(session_id)):
+                return self._interrupts_asked.pop(session_id, 0) > 0
+            waiting = list(self._interrupts_settling.get(session_id, ()))
 
     def _withdraw_interrupt_request(self, key: str) -> None:
         """Take back one request that stopped nothing, leaving any other standing.
