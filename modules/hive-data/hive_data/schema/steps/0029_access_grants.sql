@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS board.mind_group_members (
     CONSTRAINT mind_group_members_mind_not_blank CHECK (btrim(mind_id) <> '')
 );
 
+-- The reads that ask "which groups is this mind in" filter by mind_id
+-- alone: access_of, groups_of_mind, clear_mind and roles.holders. The
+-- primary key leads with group_id and cannot serve them; this does.
+CREATE INDEX IF NOT EXISTS mind_group_members_mind
+    ON board.mind_group_members USING btree (mind_id);
+
 CREATE TABLE IF NOT EXISTS board.group_access (
     group_id bigint NOT NULL,
     access text NOT NULL,
