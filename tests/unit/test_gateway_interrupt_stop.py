@@ -265,6 +265,83 @@ async def test_a_turn_whose_consumer_walked_away_clears_the_thread_it_left_unfin
     assert row["harness_sid"] is None
 
 
+async def test_a_turn_that_minted_nothing_clears_the_rows_own_thread_when_the_consumer_walks_away(
+        gateway, mind):
+    session = await _session(gateway)
+    # PR 501 Minor 2, the re-review: the pass records the row's thread when
+    # it opens, and the ending's clear names it. A turn that runs on the
+    # row's existing thread — a resumed one — mints none of its own, and
+    # ends without a result left that thread unfinished exactly as a stop
+    # does. Without the pass-opening record the ending's clear finds no
+    # thread of this turn's and the row keeps the dropped one, which a
+    # respawn then resumes (story 1072).
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-resumed")
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    # No mint events: the turn runs on the row's thread and mints none.
+    # The consumer goes away: the generator is closed mid-stream and the
+    # stream's own drop paths never run — the ending's clear is the only
+    # clear, and it names the thread the pass opened on.
+    await agen.aclose()
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] is None
+
+
+async def test_a_stale_clear_does_not_wipe_a_row_that_moved_to_a_newer_thread(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Minor 2, the re-review: the gateway's own clear names the
+    # thread the turn ran on, so a row that moved to a newer thread before
+    # the stale clear lands is left alone — a drop reported late cannot
+    # wipe a retry's newer thread. The ending is held at the stop record,
+    # which runs before the clear, while the row moves; the clear that then
+    # lands names the dropped thread and skips.
+    mind.mint_events = [{"type": "codex_event", "session_id": session["id"],
+                         "event": {"type": "thread.started",
+                                   "thread_id": "thread-dropped"},
+                         "_observer_only": True}]
+    mind.post_mint_events = [{"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "More work"}]}}]
+
+    record_hold = asyncio.Event()
+    release = asyncio.Event()
+    real_record_stop = gateway._record_stop
+
+    async def held_record_stop(*args, **kwargs):
+        record_hold.set()
+        await release.wait()
+        return await real_record_stop(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "_record_stop", held_record_stop)
+
+    agen = gateway.send_message(session["id"], "go")
+    first = await asyncio.wait_for(agen.__anext__(), 5)
+    assert first == PARTIAL
+    second = await asyncio.wait_for(agen.__anext__(), 5)
+    assert second == mind.post_mint_events[0]
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-dropped"
+    # The consumer goes away mid-turn: the shielded ending runs and is held
+    # at the stop record — provably before the ending's clear.
+    close = asyncio.ensure_future(agen.aclose())
+    await asyncio.wait_for(record_hold.wait(), 5)
+    # The row moves to a newer thread while the stale clear waits: the way
+    # a retry's thread replaces a dropped one on the row.
+    await sessions_module._update_session(session["id"],
+                                          harness_sid="thread-newer")
+    release.set()
+    await asyncio.wait_for(close, 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    # The clear named the dropped thread, the row holds a newer one: the
+    # clear is not this drop's to make, and the newer thread stands.
+    row = await gateway._get_row(session["id"])
+    assert row["harness_sid"] == "thread-newer"
+
+
 async def test_a_turn_the_mind_never_took_leaves_the_rows_thread_alone(gateway, mind):
     session = await _session(gateway)
     # PR 501 Minor 3, the other half: the mind is down, the turn never took,
