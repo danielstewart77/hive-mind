@@ -41,6 +41,16 @@ from hive_data import schema
     # clause holds 'stopped', and the <> excludes a value that is not it.
     ("CHECK (((outcome = ANY (ARRAY['ended'::text, 'died'::text, "
      "'stopped'::text])) AND (outcome <> 'exploded'::text)))", True),
+    # A branch allowing only NULL refuses every value, 'stopped' included
+    # (PR 501 Nit 1 of the re-review, the edges pass' completion): on a
+    # NOT NULL outcome column the IS NULL branch is never true.
+    ("CHECK ((outcome IS NULL) OR "
+     "(outcome = ANY (ARRAY['ended'::text, 'died'::text])))", False),
+    # The mirror: NOT of the nullity branch allows, as IS NOT NULL does.
+    ("CHECK (NOT (outcome IS NULL))", True),
+    # A value that merely holds the word NOT is not a negation of the
+    # clause: the value list is the clause's own, and it is the narrow one.
+    ("CHECK ((outcome = ANY (ARRAY['NOT'::text, 'ended'::text])))", False),
 ])
 def test_an_outcome_check_allows_stopped_when_and_only_when_it_lets_it(
         definition, allows):

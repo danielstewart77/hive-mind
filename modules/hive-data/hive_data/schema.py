@@ -521,12 +521,20 @@ def _outcome_clause_allows_stopped(clause: str) -> bool:
         return not _outcome_check_allows_stopped(clause[negates.end():])
     literals = re.findall(r"'([^']*)'", clause)
     if not literals:
-        # A clause with no values restricts no outcome.
+        # A clause with no values restricts no outcome — except one that
+        # allows only NULL: on a NOT NULL outcome column that branch is
+        # never true, and it refuses every value, 'stopped' included
+        # (PR 501 Nit 1 of the re-review, the edges pass' completion).
+        if re.search(r"\bIS\s+NULL\b", clause, re.IGNORECASE):
+            return False
         return True
     # A clause that negates its values — PostgreSQL renders NOT IN as
     # `NOT (outcome = ANY (...))`, and `<>` and `!=` exclude a value —
-    # allows 'stopped' when it is not among them.
-    negated = bool(re.search(r"\bNOT\b|<>|!=", clause, re.IGNORECASE))
+    # allows 'stopped' when it is not among them. The scan reads the
+    # clause with its string contents masked, so a value that merely
+    # holds the word NOT is not read as a negation of the clause.
+    masked = re.sub(r"'[^']*'", "''", clause)
+    negated = bool(re.search(r"\bNOT\b|<>|!=", masked, re.IGNORECASE))
     return ("stopped" not in literals) if negated else ("stopped" in literals)
 
 
