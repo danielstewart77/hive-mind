@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 
+import asyncpg.exceptions as pg_ex  # the transport's driver
 import pytest
 
 from hive_data import schema
@@ -180,4 +181,31 @@ async def test_a_client_side_cancellation_of_the_probe_propagates_untouched():
     with pytest.raises(asyncio.CancelledError):
         await schema._database_says_allows_stopped(
             CancelledConnection(),
+            "CHECK ((outcome = 'ended'::text))")
+
+
+@pytest.mark.parametrize("driver_error", [
+    pg_ex.ConnectionDoesNotExistError("the server went away mid-statement"),
+    pg_ex.AdminShutdownError("the server is shut down"),
+    pg_ex.CrashShutdownError("the server crashed"),
+    pg_ex.CannotConnectNowError("the database is not accepting connections"),
+    pg_ex.DatabaseDroppedError("the database was dropped"),
+], ids=["connection-does-not-exist", "admin-shutdown", "crash-shutdown",
+        "cannot-connect-now", "database-dropped"])
+async def test_a_connection_death_during_the_probe_propagates_rather_than_refusing_a_check(
+        driver_error):
+    """PR 501 Minor 3, the edges pass: a server gone away under us — a
+    restart, an administrative shutdown, a crash, a connection closed
+    mid-statement — weighed nothing, and the pool's own taxonomy calls
+    these Unreachable. The conversion catch must not swallow them into a
+    refusal naming a check and step 28: a service booting inside a restart
+    window would be sent to apply a step for a server that is simply down.
+    They propagate as what they are."""
+    class GoneConnection:
+        async def fetchval(self, *args, **kwargs):
+            raise driver_error
+
+    with pytest.raises(type(driver_error)):
+        await schema._database_says_allows_stopped(
+            GoneConnection(),
             "CHECK ((outcome = 'ended'::text))")

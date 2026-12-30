@@ -624,7 +624,12 @@ async def _database_says_allows_stopped(
     it refuses as a StopOutcomeNarrow carrying the driver's error, naming
     the check and the step that widens it, instead of reaching the operator
     as the driver's own sentence (PR 501 Minor 3). Cancellations and
-    statement timeouts still propagate as what they are.
+    statement timeouts still propagate as what they are, and so does the
+    server having gone away under us — a restart, an administrative
+    shutdown, a crash, a connection closed mid-statement: nothing was
+    weighed, and the pool's own taxonomy calls those Unreachable rather
+    than a refusal naming a check and a step (PR 501 Minor 3, the edges
+    pass).
     """
     import asyncpg
     try:
@@ -636,6 +641,14 @@ async def _database_says_allows_stopped(
     except asyncpg.exceptions.QueryCanceledError:
         # A statement timeout is not an answer about the check, and it is
         # not a refusal: it propagates as what it is (PR 501 Minor 3).
+        raise
+    except (asyncpg.PostgresConnectionError,
+            asyncpg.OperatorInterventionError):
+        # The two classes pool.translate names "the server went away under
+        # us", and every connection-death shape lives under one of them.
+        # The conversion below must not swallow them into a refusal naming
+        # a check and a step: a service booting inside a restart window
+        # would be sent to apply step 28 for a server that is simply down.
         raise
     except asyncpg.PostgresError as exc:
         from .errors import StopOutcomeNarrow
