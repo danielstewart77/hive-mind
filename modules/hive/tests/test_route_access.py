@@ -1269,3 +1269,31 @@ def test_a_role_given_to_a_group_counts_on_the_board_door(builtin_console):
     after = client.get("/api/kanban/data", headers=mind)
     assert after.status_code == 403, after.text
     assert "lacks access to read the board" in after.json()["detail"]
+
+
+def test_the_access_bearer_is_on_the_access_routes_and_no_others():
+    """The operator's bearer reaches the access routes and nothing else on
+    the console (feature 2.52, story 1127), read off the table itself: a
+    bearer in the wrong rule is a sessionless way into whatever that rule
+    covers."""
+    carrying = {
+        f"{method} {path}"
+        for (method, path), rule in console_access.TABLE.rules.items()
+        if console_access.ACCESS in rule.bearers
+    }
+
+    assert carrying == {
+        "GET /api/minds/{mind_id}/access",
+        "PUT /api/minds/{mind_id}/access/{access}",
+        "DELETE /api/minds/{mind_id}/access/{access}",
+        "DELETE /api/access/groups/{group_id}/members/{mind_id}",
+        "GET /api/access/groups",
+        "POST /api/access/groups",
+        "PUT /api/access/groups/{group_id}",
+        "DELETE /api/access/groups/{group_id}",
+        "POST /api/access/groups/{group_id}/members",
+        "POST /api/access/groups/{group_id}/access",
+        "DELETE /api/access/groups/{group_id}/access/{access}",
+        "POST /api/access/groups/{group_id}/roles",
+        "DELETE /api/access/groups/{group_id}/roles/{role_id}",
+    }

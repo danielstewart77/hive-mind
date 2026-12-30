@@ -151,7 +151,7 @@ async def create_group(name: str, *, at: float | None = None,
     now = time.time() if at is None else at
     clean = _group_name(name)
     sql, args = _sql.insert(GROUPS, {"name": clean, "created_at": now},
-                            returning=("id",))
+                            returning=("id", "name", "created_at"))
     try:
         return await _execute_returning(unit, sql, *args)
     except Conflict:
@@ -174,7 +174,7 @@ async def rename_group(group_id: int, name: str, *,
             raise _group_gone()
         sql, args = _sql.update(GROUPS, {"name": clean}, {"id": gid},
                                 settable=_GROUP_SETTABLE,
-                                returning=("id",))
+                                returning=("id", "name", "created_at"))
         try:
             return await u.execute_returning(sql, *args)
         except Conflict:

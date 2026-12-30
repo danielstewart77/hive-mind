@@ -246,6 +246,10 @@ BOARD = "board"
 BOARD_PLANNER = "board_planner"
 BOARD_READ = "board_read"
 ROLES = "roles"
+#: The operator's own key on the access routes (feature 2.52): a mind
+#: holding the operator role decides access for any mind on the hive, the
+#: same bearer shape the roles page's operator takes.
+ACCESS = "access"
 
 async def owner_of_mind_or_pending_rename(key: str) -> str | None:
     """The owner of a mind by its registry entry; when the registry has nothing
@@ -301,6 +305,12 @@ TABLE = RouteTable(
             lambda: "", recognise=_board_read(),
         ),
         ROLES: BearerToken(
+            lambda: "", recognise=_holding(OPERATOR_ROLE),
+        ),
+        # The operator's own key on the access routes: the same recognition
+        # the roles bearer takes — a mind holding the operator role — and
+        # nothing else on the hive decides access with a mind's key.
+        ACCESS: BearerToken(
             lambda: "", recognise=_holding(OPERATOR_ROLE),
         ),
         # An administrator's own key, for the operator's command line.
@@ -555,6 +565,37 @@ TABLE.add(
     "GET /kanban/backlog",
     "GET /kanban/item/{record_id}",
     "GET /api/kanban/board",
+)
+
+# Access (feature 2.52): a mind's own access decisions, and the groups of
+# minds. The mind's routes are reached by any signed-in person and by the
+# operator's bearer, and the handler decides whose mind it is — the owner,
+# an administrator, or the operator — because they resolve the mind from
+# the hive database and must work for one in the middle of a rename and for
+# one created but not yet started. The group routes are administrators' and
+# the operator's alone, reading included: a person who is not an
+# administrator never sees another person's minds listed in a group. The
+# one exception is taking a mind out of a group, which its owner may always
+# do for their own mind, so that route is reached by any signed-in person
+# and the handler decides.
+TABLE.add(
+    Rule(USER, bearer=ACCESS),
+    "GET /api/minds/{mind_id}/access",
+    "PUT /api/minds/{mind_id}/access/{access}",
+    "DELETE /api/minds/{mind_id}/access/{access}",
+    "DELETE /api/access/groups/{group_id}/members/{mind_id}",
+)
+TABLE.add(
+    Rule(ADMIN, bearer=ACCESS),
+    "GET /api/access/groups",
+    "POST /api/access/groups",
+    "PUT /api/access/groups/{group_id}",
+    "DELETE /api/access/groups/{group_id}",
+    "POST /api/access/groups/{group_id}/members",
+    "POST /api/access/groups/{group_id}/access",
+    "DELETE /api/access/groups/{group_id}/access/{access}",
+    "POST /api/access/groups/{group_id}/roles",
+    "DELETE /api/access/groups/{group_id}/roles/{role_id}",
 )
 
 # Moving existing minds onto one key, and retiring the old keys: the

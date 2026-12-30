@@ -220,6 +220,14 @@ async def _undo_credentials(creation: Creation) -> None:
         raise RuntimeError("; ".join(failures))
 
 
+async def _undo_roles(creation: Creation) -> None:
+    await store.set_mind_roles(creation.mind_id, [])
+    # A mind whose creation fails leaves no group membership and no single
+    # decision behind (feature 2.52): the access record is filed under the
+    # mind's id, so the undo clears it with the roles, in the same pass.
+    await store.access_clear_mind(creation.mind_id)
+
+
 async def unmake(
     creation: Creation,
     deregister: Callable[[str, str], Awaitable[Any]],
@@ -248,7 +256,7 @@ async def unmake(
         "credentials": lambda: _undo_credentials(creation),
         "folder": lambda: asyncio.to_thread(
             configuration_data.remove_internal_mind, creation.name, creation.mind_id),
-        "roles": lambda: store.set_mind_roles(creation.mind_id, []),
+        "roles": lambda: _undo_roles(creation),
         "operator_host": lambda: asyncio.to_thread(operator_host.revoke, creation.mind_id),
     }
     leftovers: list[str] = []

@@ -1,0 +1,334 @@
+"""Access given and taken through the console (feature 2.52, story 1127).
+
+Protected behaviours 2 and 3 of feature 2.52 at the wire: giving an access
+to a mind that is not under role management leaves it not under it, with
+the same skills, and a mind in a group that was given an access has it and
+loses it on its very next attempt after leaving. Plus the routes' own
+done-means: the owner decides their own mind's access, an administrator
+decides any and makes the groups, the operator mind does all of it with its
+own key, and a mind's own key decides no access unless it holds the operator
+role.
+
+The hive's own database is the boundary stood in for, exactly as the other
+route suites have it: a claimed scratch database, the schemas applied, and
+every write and read the real ones.
+"""
+
+import os
+import sys
+
+import pytest
+from hive_site import testing
+from starlette.testclient import TestClient
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import accounts
+import auth
+import main as main_mod
+from mind_key_support import a_mind_with_a_key, give_role
+
+
+def _client(monkeypatch, *, admin=True, username="daniel"):
+    monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
+    user = accounts.make_user(username, "secret-pass", is_admin=admin,
+                              replace=True)
+    client = TestClient(main_mod.app)
+    client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
+    return client
+
+
+def _group(client, name):
+    made = client.post("/api/access/groups", json={"name": name})
+    assert made.status_code == 200, made.text
+    return made.json()["group"]["id"]
+
+
+def test_the_owner_gives_takes_and_clears_their_own_minds_access(monkeypatch, caplog):
+    """Requirements 10 and 15: the owner decides their own mind's access —
+    given, taken away, cleared — and the read names each state."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    granted = sloan.put("/api/minds/id-reader/access/read-the-board",
+                        json={"decision": "given"})
+    assert granted.status_code == 200, granted.text
+
+    shown = sloan.get("/api/minds/id-reader/access").json()
+    entry = shown["accesses"][0]
+    assert entry["access"] == "read-the-board"
+    assert entry["decision"] == "given"
+    assert entry["has"] is True
+
+    taken = sloan.put("/api/minds/id-reader/access/read-the-board",
+                      json={"decision": "taken-away"})
+    assert taken.status_code == 200, taken.text
+    entry = sloan.get("/api/minds/id-reader/access").json()["accesses"][0]
+    assert entry["decision"] == "taken-away"
+    assert entry["has"] is False
+
+    cleared = sloan.delete("/api/minds/id-reader/access/read-the-board")
+    assert cleared.status_code == 200, cleared.text
+    entry = sloan.get("/api/minds/id-reader/access").json()["accesses"][0]
+    assert entry["decision"] is None
+    assert entry["has"] is False
+
+    # Each change is logged with who made it.
+    assert "mind.access.given" in caplog.text
+    assert "mind.access.taken_away" in caplog.text
+    assert "mind.access.cleared" in caplog.text
+
+
+def test_an_administrator_decides_any_minds_access_and_the_owner_undoes_it(monkeypatch):
+    """Requirement 10: an administrator decides any mind's access, and an
+    owner may undo an administrator's decision on their own mind."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    daniel = _client(monkeypatch, admin=True)
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    made = daniel.put("/api/minds/id-reader/access/read-the-board",
+                      json={"decision": "given"})
+    assert made.status_code == 200, made.text
+    assert sloan.get("/api/minds/id-reader/access").json()["accesses"][0]["has"] is True
+
+    undone = sloan.put("/api/minds/id-reader/access/read-the-board",
+                       json={"decision": "taken-away"})
+    assert undone.status_code == 200, undone.text
+    assert sloan.get("/api/minds/id-reader/access").json()["accesses"][0]["has"] is False
+
+
+def test_a_person_who_owns_neither_is_refused(monkeypatch):
+    """A person who does not own the mind and is not an administrator is
+    refused."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    aiden = _client(monkeypatch, admin=False, username="aiden")
+
+    refused = aiden.put("/api/minds/id-reader/access/read-the-board",
+                        json={"decision": "given"})
+    assert refused.status_code == 403
+    assert "not yours" in refused.json()["detail"]
+
+    read = aiden.get("/api/minds/id-reader/access")
+    assert read.status_code == 403
+
+
+def test_a_minds_own_key_decides_no_access_unless_it_holds_the_operator_role(monkeypatch):
+    """Requirement 10: a mind's own key cannot give itself or any mind an
+    access unless it holds the operator role. The operator's reach is every
+    mind on the hive."""
+    a_mind_with_a_key("a-plain-minds-key", name="plain", owner="daniel")
+    a_mind_with_a_key("an-operators-key", name="operator-mind", owner="daniel")
+    give_role("operator-mind", "operator")
+    client = TestClient(main_mod.app)
+
+    plain = client.put("/api/minds/id-plain/access/read-the-board",
+                       json={"decision": "given"},
+                       headers={"Authorization": "Bearer a-plain-minds-key"})
+    assert plain.status_code == 401, plain.text
+
+    operator = client.put("/api/minds/id-plain/access/read-the-board",
+                          json={"decision": "given"},
+                          headers={"Authorization": "Bearer an-operators-key"})
+    assert operator.status_code == 200, operator.text
+    shown = client.get("/api/minds/id-plain/access",
+                       headers={"Authorization": "Bearer an-operators-key"})
+    assert shown.json()["accesses"][0]["has"] is True
+
+
+def test_the_group_routes_are_administrators_and_the_operators(monkeypatch):
+    """The groups page is administrators only, reading included: a person
+    must not see a mind they do not own, and the groups listing is where
+    every member of every group lives."""
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    daniel = _client(monkeypatch, admin=True)
+
+    refused = sloan.get("/api/access/groups")
+    assert refused.status_code == 403
+
+    listing = daniel.get("/api/access/groups")
+    assert listing.status_code == 200, listing.text
+
+
+def test_a_group_is_made_renamed_deleted_and_a_taken_name_is_refused(monkeypatch):
+    """An administrator makes, renames and deletes groups of minds. A name
+    another group has is refused in words, as is a group that no longer
+    exists."""
+    daniel = _client(monkeypatch, admin=True)
+    gid = _group(daniel, "Code minds")
+
+    again = daniel.post("/api/access/groups", json={"name": "CODE MINDS "})
+    assert again.status_code == 409
+    assert again.json()["detail"] == "that name is taken"
+
+    renamed = daniel.put(f"/api/access/groups/{gid}",
+                         json={"name": "Code minds renamed"})
+    assert renamed.status_code == 200, renamed.text
+
+    gone = daniel.delete(f"/api/access/groups/{gid}")
+    assert gone.status_code == 200, gone.text
+    twice = daniel.delete(f"/api/access/groups/{gid}")
+    assert twice.status_code == 404
+    assert "no longer exists" in twice.json()["detail"]
+
+
+def test_a_group_given_an_access_reaches_its_members_and_leaves_with_them(monkeypatch):
+    """Protected behaviour 3 at the wire: a mind in a group that was given
+    an access has it, and loses it on its very next attempt after leaving —
+    the leaving here is through the route, as the owner does it."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    daniel = _client(monkeypatch, admin=True)
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+
+    gid = _group(daniel, "Readers")
+    given = daniel.post(f"/api/access/groups/{gid}/access",
+                        json={"access": "read-the-board"})
+    assert given.status_code == 200, given.text
+    joined = daniel.post(f"/api/access/groups/{gid}/members",
+                         json={"mind_id": "id-reader"})
+    assert joined.status_code == 200, joined.text
+
+    entry = sloan.get("/api/minds/id-reader/access").json()["accesses"][0]
+    assert entry["has"] is True
+    assert [g["id"] for g in entry["groups"]] == [gid]
+
+    left = sloan.delete(f"/api/access/groups/{gid}/members/id-reader")
+    assert left.status_code == 200, left.text
+
+    after = sloan.get("/api/minds/id-reader/access").json()["accesses"][0]
+    assert after["has"] is False
+    assert after["groups"] == []
+
+
+def test_a_person_who_does_not_own_the_mind_cannot_take_it_out_of_a_group(monkeypatch):
+    """A mind's owner can always take their own mind out of a group; a
+    person who does not own it is refused."""
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    daniel = _client(monkeypatch, admin=True)
+    aiden = _client(monkeypatch, admin=False, username="aiden")
+    gid = _group(daniel, "Readers")
+    daniel.post(f"/api/access/groups/{gid}/members",
+                json={"mind_id": "id-reader"})
+
+    refused = aiden.delete(f"/api/access/groups/{gid}/members/id-reader")
+    assert refused.status_code == 403
+
+
+def test_giving_an_access_leaves_the_mind_not_under_role_management(monkeypatch):
+    """Protected behaviour 2 at the wire: giving an access to a mind that is
+    not under role management leaves it not under role management, with the
+    same skills."""
+    from hive_data import roles
+
+    a_mind_with_a_key("nobody-presents-this", name="reader", owner="sloan")
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    assert testing.run(roles.is_managed("id-reader")) is False
+
+    given = sloan.put("/api/minds/id-reader/access/read-the-board",
+                      json={"decision": "given"})
+    assert given.status_code == 200, given.text
+
+    assert testing.run(roles.is_managed("id-reader")) is False
+    grants = testing.run(roles.grants_for("id-reader"))
+    assert grants["managed"] is False
+    assert grants["skills"] == []
+
+
+def test_a_role_given_to_a_group_is_listed_beside_the_minds_direct_ones(monkeypatch):
+    """The one exception story 1127 owns: the mind's roles read lists the
+    roles that come through a group separately, each with its group, and the
+    save neither stores nor removes them."""
+    from hive_data import access_grants, roles
+
+    a_mind_with_a_key("nobody-presents-this", name="planner", owner="daniel")
+    give_role("planner", "board-planner")
+    push = testing.run(roles.create_role("Board Push", slug="board-push",
+                                         skills=["board"],
+                                         tools=["shell"]))
+    push_id = push["row"]["id"]
+
+    daniel = _client(monkeypatch, admin=True)
+    gid = _group(daniel, "Planners")
+    joined = daniel.post(f"/api/access/groups/{gid}/members",
+                         json={"mind_id": "id-planner"})
+    assert joined.status_code == 200, joined.text
+    given = daniel.post(f"/api/access/groups/{gid}/roles",
+                        json={"role_id": push_id})
+    assert given.status_code == 200, given.text
+
+    async def registry():
+        return [{"name": "planner", "id": "id-planner", "owner": "daniel"}]
+
+    monkeypatch.setattr(main_mod, "_broker_minds_safe", registry)
+    planner_role = testing.run(roles.role_by_slug("board-planner"))
+
+    shown = daniel.get("/api/minds/planner/roles").json()
+    assert "board-planner" in {r["slug"] for r in shown["roles"]}
+    through = {r["slug"]: r for r in shown["group_roles"]}
+    assert "board-push" in through
+    assert [g["id"] for g in through["board-push"]["groups"]] == [gid]
+
+    # The save sends the direct roles and neither stores nor removes the
+    # group's.
+    saved = daniel.put("/api/minds/planner/roles",
+                       json={"role_ids": [planner_role["id"]]})
+    assert saved.status_code == 200, saved.text
+    still = daniel.get("/api/minds/planner/roles").json()
+    assert "board-push" in {r["slug"] for r in still["group_roles"]}
+
+
+def test_the_undo_of_a_failed_creation_clears_the_minds_access_rows():
+    """A mind whose creation fails leaves no group membership behind and
+    loses its single decisions as part of the undo (feature 2.52)."""
+    import mind_creation
+    from hive_data import access_grants
+
+    async def make():
+        group = await access_grants.create_group("Doomed group")
+        gid = group["row"]["id"]
+        await access_grants.add_member(gid, "id-doomed")
+        await access_grants.give_access("id-doomed", "read-the-board")
+        return gid
+
+    gid = testing.run(make())
+    creation = mind_creation.Creation("doomed", "id-doomed", "daniel",
+                                      done=["roles"])
+    # As the real flow does: the record is opened before anything is written
+    # for the Mind, and struck as each step is taken back.
+    creation.begin()
+
+    async def never_called(name, mind_id):
+        raise AssertionError("the gateway step was not recorded, so it is not undone")
+
+    leftovers = testing.run(
+        mind_creation.unmake(creation, never_called))
+
+    assert leftovers == []
+    assert testing.run(access_grants.members_of(gid)) == []
+    answer = testing.run(
+        access_grants.access_of("id-doomed", "read-the-board"))
+    assert answer["has"] is False
+    assert answer["groups"] == []
+
+
+def test_a_group_with_roles_brought_into_line_when_a_member_joins(monkeypatch):
+    """Whenever a mind gains a role through a group — it joins a group that
+    holds a role — the console brings its skills folder into line as a
+    direct role change does, and reports what came of it."""
+    a_mind_with_a_key("nobody-presents-this", name="joiner", owner="daniel")
+    from hive_data import roles
+
+    push = testing.run(roles.create_role("Join Group Role", slug="join-group-role"))
+    daniel = _client(monkeypatch, admin=True)
+    gid = _group(daniel, "Joiners")
+    given = daniel.post(f"/api/access/groups/{gid}/roles",
+                        json={"role_id": push["row"]["id"]})
+    assert given.status_code == 200, given.text
+
+    joined = daniel.post(f"/api/access/groups/{gid}/members",
+                         json={"mind_id": "id-joiner"})
+    assert joined.status_code == 200, joined.text
+    answer = joined.json()
+    assert answer["ok"] is True
+    # The mind is under role management now, as a direct role would make it.
+    from hive_data import roles as roles_mod
+    assert testing.run(roles_mod.is_managed("id-joiner")) is True
