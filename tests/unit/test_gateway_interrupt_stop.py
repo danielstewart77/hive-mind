@@ -577,3 +577,59 @@ async def test_a_stop_asked_of_a_re_send_a_restart_resumed_stops_the_turn_even_w
     # operator stopped it; a second restart must not send it again.
     row = await gateway._get_row(session["id"])
     assert row["resend_content"] is None
+
+
+async def test_a_rotation_re_send_that_fails_under_a_stop_reports_the_error_and_keeps_the_handover(
+        gateway, mind, monkeypatch):
+    session = await _session(gateway)
+    # PR 501 Major 2: a rotation's re-send fails on the fresh conversation
+    # while a stop is asked. The error is the ending and is reported as it
+    # came — never relabelled "stopped on request", which would drop its code
+    # and message and read as a turn that completed without error, spending a
+    # handover that never landed.
+    mind.first_pass_result = {
+        "type": "result", "is_error": True, "error_code": "CONTEXT_WINDOW_EXCEEDED"}
+    failure = {
+        "type": "result", "is_error": True, "stop_reason": "error",
+        "error_code": "TURN_FAILED", "error": "the handover choked the model"}
+    mind.final_event = failure
+
+    settling = asyncio.Event()
+
+    async def replaced(replacement, content, images):
+        # The overflow wrote the re-send it owes, and the replacement wrote
+        # the handover it owes — both undispatched, the way the real
+        # replacement leaves them on the row.
+        await sessions_module._update_session(
+            session["id"], resend_content=content, resend_dispatched_at=None,
+            carry_forward="the handover that never landed",
+            carry_forward_sid=session["conversation_id"],
+            carry_forward_at=time.time(),
+        )
+        settling.set()
+        return {"next": {"content": content, "images": images, "resend": True}}
+
+    monkeypatch.setattr(gateway, "_settle_replacing_ending", replaced)
+
+    turn = asyncio.ensure_future(_turn(gateway, session["id"]))
+    await asyncio.wait_for(mind.entered.setdefault(session["id"], asyncio.Event()).wait(), 5)
+    mind.released.setdefault(session["id"], asyncio.Event()).set()
+    await asyncio.wait_for(settling.wait(), 5)
+    # The re-send pass is open and streaming when the stop is asked; it then
+    # ends on the failure, the interrupt having released its stream.
+    for _ in range(100):
+        if mind.calls > 1:
+            break
+        await asyncio.sleep(0.05)
+    assert mind.calls == 2
+    await gateway.interrupt_session(session["id"])
+
+    events = await asyncio.wait_for(turn, 5)
+    assert events[-1]["type"] == "result"
+    assert events[-1]["is_error"] is True
+    assert events[-1].get("stopped_on_request") is not True
+    assert events[-1].get("error_code") == "TURN_FAILED"
+    assert events[-1].get("error") == "the handover choked the model"
+    # The handover that never landed is not spent: the next spawn carries it.
+    row = await gateway._get_row(session["id"])
+    assert row["carry_forward"] == "the handover that never landed"

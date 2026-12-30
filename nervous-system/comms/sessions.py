@@ -3723,10 +3723,17 @@ class SessionManager:
                                 # in behind the stop is not an ending the
                                 # operator let happen. The reply the mind wrote
                                 # is still recorded below; it is the ending that
-                                # says what happened.
+                                # says what happened. A failing re-send is not
+                                # relabelled: the error is the ending, and an
+                                # error is never silent — replacing it with
+                                # "stopped on request" would drop its code and
+                                # message, and read as a turn that completed
+                                # without error, spending a handover that never
+                                # landed (PR 501 Major 2). A first pass reports
+                                # its error as it came the same way.
                                 if self._result_says_cut_short(event):
                                     event = {**event, "stopped_on_request": True}
-                                elif rotation_pass:
+                                elif rotation_pass and not event.get("is_error"):
                                     event = self._stopped_on_request_event(session_id)
                             if _turn_did_not_finish:
                                 # A turn that did not finish leaves its thread
