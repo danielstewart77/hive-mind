@@ -3050,12 +3050,13 @@ class SessionManager:
                 self._interrupts_asked.pop(session_id, None)
                 self._turn_result_seen.pop(session_id, None)
                 outcome: dict = {}
-                # Story 1067: a rotation is one turn seen from the outside,
-                # and a stop asked at any moment of it stops the turn. A pass
-                # dispatched as a re-send is a rotation's re-send from its
-                # first moment — a gateway restarted between the overflow and
-                # the re-send resumes the debt as exactly this pass — and
-                # every pass the rotation continues with is told it is one.
+                # Story 1067: a rotation — or a goal run continuing into its
+                # next round — is one turn seen from the outside, and a stop
+                # asked at any moment of it stops the turn. A pass dispatched
+                # as a re-send is such a continuation from its first moment —
+                # a gateway restarted between the overflow and the re-send
+                # resumes the debt as exactly this pass — and every pass the
+                # continuation goes on with is told it is one.
                 rotation_pass = bool(resend)
                 try:
                     from comms import mind_maintenance
@@ -3081,11 +3082,12 @@ class SessionManager:
                         follow = outcome.get("next")
                         # A request to stop belongs to the pass it was asked
                         # of — unless the pass ended needing a replacement
-                        # (story 1067). A rotation is one turn seen from the
-                        # outside: a stop asked at any moment of it, during a
-                        # pass's stream or while the conversation is being
-                        # replaced beneath the lock, stops the turn where it
-                        # stands, and the re-send never begins. Checked here
+                        # (story 1067). A rotation or a goal run's continuation
+                        # is one turn seen from the outside: a stop asked at
+                        # any moment of it, during a pass's stream or while
+                        # the conversation is being replaced beneath the lock,
+                        # stops the turn where it stands, and the re-send
+                        # never begins. Checked here
                         # and not only inside a stream, because the replacement
                         # runs between the two: a stop asked while the
                         # conversation is being replaced is asked of no stream,
@@ -3117,9 +3119,10 @@ class SessionManager:
                         self._interrupts_asked.pop(session_id, None)
                         if not follow:
                             break
-                        # From here on every pass is the rotation's re-send,
-                        # and the turn is one the operator's stop can end at
-                        # any moment (story 1067).
+                        # From here on every pass is a continuation — a
+                        # rotation's re-send or a goal run's next round — and
+                        # the turn is one the operator's stop can end at any
+                        # moment (story 1067).
                         rotation_pass = True
                         turn.pop("result", None)
                         content = follow["content"]
@@ -3719,10 +3722,12 @@ class SessionManager:
                                 # by the stop somebody asked for; a result that
                                 # says anything else (an error, an answer) is
                                 # reported as it came, never relabelled — unless
-                                # the stop was asked during a rotation's re-send
-                                # (story 1067). There a rotation is one turn seen
-                                # from the outside and a stop asked at any moment
-                                # of it stops the turn, so an answer that raced
+                                # the stop was asked during a continuation pass,
+                                # a rotation's re-send or a goal run's next
+                                # round (story 1067). There such a pass is one
+                                # turn seen from the outside and a stop asked
+                                # at any moment of it stops the turn, so an
+                                # answer that raced
                                 # in behind the stop is not an ending the
                                 # operator let happen. The reply the mind wrote
                                 # is still recorded below; it is the ending that
