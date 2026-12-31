@@ -460,11 +460,19 @@ async def _recover(operation, detail, key, why=''):
             await asyncio.to_thread(remove_new_key_folder, operation)
             operation.pop('key_folder', None)
             await _broker(operation, 'release', key)
-            operation.update(status='failed', detail=_sentences(detail, why or 'No reason was recorded; the tools\' record of this rename has none', 'The original Mind was restored and is running'))
+            # The fallback is chosen on the text the record will show: a
+            # reason that is nothing but full stops says no reason, and the
+            # record says so rather than staying silent (story 1089).
+            reason = _without_the_stop(why) or 'No reason was recorded; the tools\' record of this rename has none'
+            operation.update(status='failed', detail=_sentences(detail, reason, 'The original Mind was restored and is running'))
     except (ValueError, OSError, KeyError) as exc:
+        # The same rule at the join: a reason that is nothing but full stops
+        # is no reason, and the text says so rather than leaving the colon
+        # dangling over nothing (story 1089).
+        reason = _without_the_stop(why)
         operation.update(status='recovery_required',
                          detail=_sentences('Rename recovery is pending (' + _words(exc) + ')',
-                                           'It failed because: ' + why if why else '',
+                                           'It failed because: ' + reason if reason else '',
                                            'The Mind remains protected; retry recovery from this page'))
     save(operation)
     return public(operation)
