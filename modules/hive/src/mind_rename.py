@@ -139,6 +139,21 @@ def _words(exc):
     return text if text else type(exc).__name__
 
 
+def _without_the_stop(text):
+    """`text` with the full stops and whitespace that end it taken off, for a
+    join that puts one back (story 1089)."""
+    return re.sub(r'[.\s]+\Z', '', str(text).strip())
+
+
+def _sentences(*fragments):
+    """The fragments as the sentences of one passage: each ends with exactly
+    one full stop — a fragment's own are not kept and one is put back — so no
+    sentence the undo shows ever ends with two (story 1089). An empty
+    fragment is left out."""
+    out = [_without_the_stop(fragment) for fragment in fragments]
+    return ' '.join(text + '.' for text in out if text)
+
+
 def _key_names(name):
     return (('key', False), ('inference-key', True))
 
@@ -394,10 +409,10 @@ def _reason(tools):
         # opposite of what happened to a file shared between minds.
         parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
                      'change them; they may carry the new folder\'s name and must be put right by hand: '
-                     + ', '.join(str(p) for p in tools['left_alone']) + '.')
+                     + ', '.join(str(p) for p in tools['left_alone']))
     if tools.get('problems'):
-        parts.append('Undoing it: ' + '; '.join(str(p) for p in tools['problems']))
-    return ' '.join(parts)
+        parts.append('Undoing it: ' + '; '.join(_without_the_stop(p) for p in tools['problems']))
+    return _sentences(*parts)
 
 
 async def _recover(operation, detail, key, why=''):
@@ -405,20 +420,20 @@ async def _recover(operation, detail, key, why=''):
     what failed and why. `why` is what the caller knows; the tools' own record
     of the failure is added when it is there. Nothing is dropped quietly: a
     reason that could not be found is said as that."""
-    operation.update(status='recovering', detail=detail + ('. ' + why if why else ''))
+    operation.update(status='recovering', detail=_sentences(detail, why))
     save(operation)
     try:
         try:
             tools = await _tools(operation, 'GET', key)
         except RenameServiceError as exc:
             if exc.status == 404 and not operation.get('gate_prepared'):
-                operation.update(status='failed', detail=detail + ('. ' + why if why else '') + '. The original Mind was unchanged')
+                operation.update(status='failed', detail=_sentences(detail, why, 'The original Mind was unchanged'))
                 save(operation)
                 return public(operation)
             raise
         said = _reason(tools)
         if said:
-            why = (why + ' ' if why else '') + said
+            why = _sentences(why, said)
         if tools['stage'] == 'committed':
             # Confirmation landed before the website lost its response. This
             # is a completed rename, never a reason to undo somebody’s Mind.
@@ -439,18 +454,18 @@ async def _recover(operation, detail, key, why=''):
             # before it was removed) is part of the reason.
             more = _reason(undone)
             if more and more not in why:
-                why = (why + ' ' if why else '') + more
+                why = _sentences(why, more)
             if tools['stage'] not in ('reserved', 'authorized', 'cancelled'):
                 await _runtime(operation, operation['old'])
             await asyncio.to_thread(remove_new_key_folder, operation)
             operation.pop('key_folder', None)
             await _broker(operation, 'release', key)
-            operation.update(status='failed', detail=detail + ('. ' + why if why else '. No reason was recorded; the tools\' record of this rename has none') + '. The original Mind was restored and is running')
+            operation.update(status='failed', detail=_sentences(detail, why or 'No reason was recorded; the tools\' record of this rename has none', 'The original Mind was restored and is running'))
     except (ValueError, OSError, KeyError) as exc:
         operation.update(status='recovery_required',
-                         detail='Rename recovery is pending (' + _words(exc) + '). '
-                                + ('It failed because: ' + why + '. ' if why else '')
-                                + 'The Mind remains protected; retry recovery from this page')
+                         detail=_sentences('Rename recovery is pending (' + _words(exc) + ')',
+                                           'It failed because: ' + why if why else '',
+                                           'The Mind remains protected; retry recovery from this page'))
     save(operation)
     return public(operation)
 
