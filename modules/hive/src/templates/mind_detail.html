@@ -60,13 +60,15 @@ window.addEventListener("DOMContentLoaded", async function () {
     }
     // The record's own text ends each of its sentences with one full stop
     // (story 1089); the page's sentence that follows takes the last one off
-    // rather than doubling it. A full stop that ends a path is the path's own,
-    // not punctuation, and stays with it — at most one of them, so a doubled
-    // stop after a path cannot survive (PR 508 review, Nit 2; re-review,
-    // Minor 2).
+    // rather than doubling it. The ideographic and fullwidth full stops are
+    // full stops here too, so a text of only those is no text and the fallback
+    // stands in, as it does for ASCII stops (PR 508 re-review, Nit 7). A full
+    // stop that ends a path is the path's own, not punctuation, and stays with
+    // it — at most one of them, so a doubled stop after a path cannot survive
+    // (PR 508 review, Nit 2; re-review, Minor 2).
     function takeTheLastStop(text, fallback) {
         const body = String(text || "").trim();
-        const stripped = /\/\S*\.$/.test(body) ? body.replace(/\.+$/, ".") : body.replace(/[.\s]+$/, "");
+        const stripped = /\/\S*[.．。]$/.test(body) ? body.replace(/[.．。]+$/, ".") : body.replace(/[.．。\s]+$/, "");
         // A text of only full stops or whitespace is no text: the fallback
         // stands in for it after the stripping, not before (PR 508 review,
         // Nit 3 — the corner the Python side fixed in story 1089).

@@ -144,14 +144,16 @@ def _words(exc):
 
 def _without_the_stop(text):
     """`text` with the full stops and whitespace that end it taken off, for a
-    join that puts one back (story 1089). A full stop that ends a path is the
-    path's own, not punctuation, and stays with it — at most one of them, so a
-    doubled stop after a path or a slash-bearing word cannot survive (PR 508
-    review, Nit 2; re-review, Minor 2)."""
+    join that puts one back (story 1089). The ideographic and fullwidth full
+    stops are full stops here too, so a reason of only those says nothing and
+    falls back like a reason of ASCII stops (PR 508 re-review, Nit 7). A full
+    stop that ends a path is the path's own, not punctuation, and stays with
+    it — at most one of them, so a doubled stop after a path or a slash-bearing
+    word cannot survive (PR 508 review, Nit 2; re-review, Minor 2)."""
     text = str(text).strip()
-    if re.search(r'/\S*\.\Z', text):
-        return re.sub(r'[.]+\Z', '.', text)
-    return re.sub(r'[.\s]+\Z', '', text)
+    if re.search(r'/\S*[.．。]\Z', text):
+        return re.sub(r'[.．。]+\Z', '.', text)
+    return re.sub(r'[.．。\s]+\Z', '', text)
 
 
 def _sentences(*fragments):
