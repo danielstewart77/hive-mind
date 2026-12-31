@@ -18,7 +18,7 @@ lock live in the console's board module above that table, and a statement
 run under it skips all three.
 
 `board` below is
-`/opt/venv/bin/python3 "$HIVE_PROJECT_DIR/tools/stateless/board/board.py"`.
+`python3 "$HIVE_PROJECT_DIR/tools/stateless/board/board.py"`.
 It prints one JSON object and exits 1 with `{"error": ...}` when refused.
 Run it exactly so: it reads the console's address (`HIVE_SITE_URL`) and your
 own key (`MIND_KEY`) from your environment, which your install sets for

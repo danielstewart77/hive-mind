@@ -18,7 +18,7 @@ You do not talk to the owner. The owner approves your plan through the chief of 
 so anything only the owner can answer goes back in your reply as an exact question,
 and the plan is written with that gap marked, not guessed.
 
-`board` below is the board tool the `backlog` skill names, run exactly as that skill gives it. It takes the console's address and your own key from your environment, so this skill names neither.
+`board` below is the `backlog` skill's board tool, run as that skill gives it.
 
 ## Keep it bounded
 
@@ -162,7 +162,7 @@ description: Turn a feature the owner wants into a planned feature on the hive b
 # /plan-feature
 
 Planning ends with rows on the board, not with a document. `board` below is
-the board tool the `backlog` skill names, run exactly as that skill gives it. It takes the console's address and your own key from your environment, so this skill names neither. A feature needs an epic to hang from —
+the `backlog` skill's board tool, run as that skill gives it. A feature needs an epic to hang from —
 if the owner has not named one, ask which, and ask nothing else in that turn.
 
 This is where the specification is agreed. There are exactly two stops, both
@@ -359,7 +359,7 @@ plausible guess at a filename is worse than no guess — it is the thing the
 builder trusts and then cannot find. Reading the code is the builder's first
 phase. Write behaviour.
 
-`board` is the board tool the `backlog` skill names, run exactly as that skill gives it. It takes the console's address and your own key from your environment, so this skill names neither.
+`board` is the `backlog` skill's board tool, run as that skill gives it.
 Never reach the `work_items` table any other way: the ordering, the
 hierarchy numbering and the write lock all live above it.
 
