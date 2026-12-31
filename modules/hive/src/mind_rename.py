@@ -134,8 +134,11 @@ def public(operation):
 
 def _words(exc):
     """Why something failed, in a sentence a person can read: the text of the
-    error, never a credential (nothing here ever puts one in an error)."""
-    text = str(exc).strip().rstrip('.')
+    error, never a credential (nothing here ever puts one in an error). The
+    stops and whitespace that end it are taken off whole, so a text of
+    "failed. ..." does not leave a stray space and a stop inside the
+    parenthesis (PR 508 review, Nit 4)."""
+    text = _without_the_stop(exc)
     return text if text else type(exc).__name__
 
 
