@@ -51,6 +51,12 @@ window.addEventListener("DOMContentLoaded", async function () {
     // so there the box says the rename waits for that button instead.
     const renameBoxStopped = "This Mind's rename has stopped and will not move again until you press "
         + "Retry recovery. The status above updates when you do; this page reloads when the rename succeeds.";
+    // A text that already ends with a mark that closes the sentence — a
+    // question, an exclamation, a colon, a semicolon, an ellipsis, a full stop
+    // of another script — takes no stop after it (PR 508 review, Nit 1).
+    function endsWithAClosingMark(text) {
+        return /[.?!:;…。]$/.test(text);
+    }
     function renameBoxLiveText() {
         // The record's own text ends each of its sentences with one full stop
         // (story 1089); the page's sentence that follows takes the last one
@@ -58,7 +64,8 @@ window.addEventListener("DOMContentLoaded", async function () {
         const status = (renameStatus.textContent || "under way").replace(/[.\s]+$/, "");
         return "This Mind is being renamed, so the console does not list it under either of its names yet. "
             + "Its rename: " + status
-            + ". The status above keeps updating; this page reloads when the rename succeeds.";
+            + (endsWithAClosingMark(status) ? "" : ".")
+            + " The status above keeps updating; this page reloads when the rename succeeds.";
     }
     function paintRename(result) {
         window.clearTimeout(renameTimer);
@@ -89,9 +96,11 @@ window.addEventListener("DOMContentLoaded", async function () {
                 // The record's text ends with one full stop per sentence
                 // (story 1089); the page's own sentence takes the last off
                 // rather than doubling it.
+                const ended = (result.detail || result.status).replace(/[.\s]+$/, "");
                 notFoundBox.textContent = "The rename of this Mind has ended: "
-                    + (result.detail || result.status).replace(/[.\s]+$/, "")
-                    + ". Reload the page to see the Mind under its current name.";
+                    + ended
+                    + (endsWithAClosingMark(ended) ? "" : ".")
+                    + " Reload the page to see the Mind under its current name.";
             } else if (notFoundBox.textContent === renameBoxStopped) {
                 notFoundBox.textContent = renameBoxLiveText();
             }
