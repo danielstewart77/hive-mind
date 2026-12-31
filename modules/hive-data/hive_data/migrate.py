@@ -395,14 +395,22 @@ async def absent_table_causes(connection, absent_tables: list[str]
     * no recorded step made the table and a step that would is pending —
       `unapplied`, and `apply` is the repair.
 
-    Keyed by the names given. A name no shipped step makes gets `unknown`,
-    which the record cannot answer for (none of the declared tables is).
+    Keyed by the names still absent. A table this weighing finds present —
+    an apply that committed after the list was read made it — gets no
+    cause, because none is true for it and it must not be named in either
+    (PR 510 minor, Nagatha): the record and the presence of the tables
+    are read as one snapshot, so a table apply made between the two reads
+    is present here and is named nowhere. A name no shipped step makes
+    gets `unknown`, which the record cannot answer for (none of the
+    declared tables is).
     """
-    states = await _recorded_states(connection)
+    states, present = await _states_and_absent(connection, absent_tables)
     chosen = steps()
     creators = _creating_steps(chosen)
     out: dict[str, AbsentCause] = {}
     for table in absent_tables:
+        if table in present:
+            continue
         made_by = creators.get(table.lower(), [])
         if not made_by:
             out[table] = AbsentCause("unknown")
@@ -456,16 +464,53 @@ async def _recorded(connection) -> dict[int, str]:
     return {r["version"]: r["name"] for r in rows}
 
 
-async def _recorded_states(connection) -> dict[int, str]:
-    """version -> how ('ran' or 'adopted'), the record as the weighing reads
-    it: a step that ran made what its SQL makes, a step that was adopted
-    made nothing."""
+#: The presence of the listed tables, as one statement.
+_PRESENCE_SQL = (
+    "SELECT t AS table_name, to_regclass(t) IS NOT NULL AS present "
+    "FROM unnest($1::text[]) AS t")
+
+#: The record and the presence of the listed tables, as one statement, so
+#: the two answers are one snapshot. The record's table is named in the
+#: SQL only once its existence has been checked: SQL cannot name a table
+#: that may not exist.
+_RECORD_AND_PRESENCE_SQL = (
+    "SELECT (SELECT jsonb_object_agg(version::text, how) "
+    "FROM {record}) AS states, "
+    "t AS table_name, to_regclass(t) IS NOT NULL AS present "
+    "FROM unnest($1::text[]) AS t")
+
+
+async def _states_and_absent(connection, absent_tables: list[str]
+                             ) -> tuple[dict[int, str], set[str]]:
+    """The record (version -> 'ran' or 'adopted') and which of
+    `absent_tables` are still absent, read as one snapshot.
+
+    The two answers have to be one snapshot (PR 510 minor, Nagatha): a
+    table the missing-tables read found absent and an `apply` makes before
+    the record is read would otherwise be weighed against a record that
+    now holds the step that made it, and named as removed — the step ran
+    and made the table, and nothing was removed. One statement reads the
+    record and the presence of the tables together, so the two answer for
+    the same moment; a table present in that snapshot is not absent and
+    gets no cause.
+
+    With no record, nothing has been applied, and the presence read alone
+    is still the same-moment answer for the tables.
+    """
     exists = await connection.fetchval(
         "SELECT to_regclass($1) IS NOT NULL", RECORD)
     if not exists:
-        return {}
-    rows = await connection.fetch(f"SELECT version, how FROM {RECORD}")
-    return {r["version"]: r["how"] for r in rows}
+        rows = await connection.fetch(_PRESENCE_SQL, absent_tables)
+        return {}, {r["table_name"] for r in rows if r["present"]}
+    rows = await connection.fetch(
+        _RECORD_AND_PRESENCE_SQL.format(record=RECORD), absent_tables)
+    raw = rows[0]["states"] if rows else None
+    states: dict[int, str] = {}
+    if raw:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        states = {int(k): v for k, v in parsed.items()}
+    present = {r["table_name"] for r in rows if r["present"]}
+    return states, present
 
 
 async def _tables(connection, schema: str) -> set[str] | None:

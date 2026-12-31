@@ -873,6 +873,63 @@ async def test_a_table_removed_after_an_adopted_step_is_told_apply_runs_nothing_
         f"the refusal does not say to check for a backup: {said}")
 
 
+class _RacingConnection:
+    """A real connection with a concurrent `migrate apply` run on a second
+    connection the moment the missing-tables read returns.
+
+    The wrapper stands in for the database's own timing — which moment an
+    apply commits between verify's reads is the one thing a single
+    connection cannot arrange — and passes every statement through to the
+    connection it wraps unchanged. The code under test is the real verify
+    and the real weighing, called on the real database."""
+
+    def __init__(self, connection, dsn: str) -> None:
+        self._connection = connection
+        self._dsn = dsn
+        self._applied = False
+
+    async def fetch(self, query, *args):
+        rows = await self._connection.fetch(query, *args)
+        await self._race(query)
+        return rows
+
+    async def fetchval(self, query, *args):
+        value = await self._connection.fetchval(query, *args)
+        await self._race(query)
+        return value
+
+    async def _race(self, query: str) -> None:
+        if not self._applied and "information_schema.columns" in query:
+            self._applied = True
+            await migrate.apply(self._dsn)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+async def test_a_table_a_concurrent_apply_made_is_not_named_removed():
+    """Story 1149, the snapshot edge (PR 510 minor, Nagatha): verify reads
+    the tables the database does not have, then the migration record —
+    separate reads — and an apply that commits between the two would get
+    the table it just made named as removed: the record now holds the step
+    that ran and made it, and nothing was removed. The weighing reads the
+    record and re-checks the tables in one snapshot and keys only the
+    names still absent, so a table the apply made is named in no cause and
+    the refusal does not fire on it. Driven on a real step-27 database
+    with a real apply run on a second connection the moment the
+    missing-tables read returns; the test fails on a weighing that trusts
+    the list it was given — which names the five access tables as removed
+    — and passes with the re-check."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn, chosen=[s for s in every if s.version <= 27])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await schema.verify(_RacingConnection(connection, dsn))
+        finally:
+            await connection.close()
+
+
 async def test_verify_runs_to_completion_on_a_fully_migrated_database():
     """PR 501 Critical 1: `verify` collected the narrow outcome tables in a
     sorted generator expression whose condition held the probe's await, and

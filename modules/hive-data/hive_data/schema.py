@@ -764,14 +764,20 @@ async def verify(connection: Any) -> None:
     # that one column - and anything else that had drifted went unmentioned.
     # The operator fixed the column they were told about, restarted, and got
     # the rest of the drift on the next boot.
+    causes = {}
+    if missing_tables:
+        # The record is migrate's: a function-level import, because
+        # migrate imports this module at its own.
+        from . import migrate
+        causes = await migrate.absent_table_causes(
+            connection, missing_tables)
+        # The weighing reads the record and re-checks the tables in one
+        # snapshot: a table an apply committed after the read above made
+        # is not absent and is named in no cause (PR 510 minor, Nagatha),
+        # so it leaves the list and the refusal speaks only of what is
+        # still absent.
+        missing_tables = [t for t in missing_tables if t in causes]
     if missing_tables or missing_columns or wrong_types:
-        causes = {}
-        if missing_tables:
-            # The record is migrate's: a function-level import, because
-            # migrate imports this module at its own.
-            from . import migrate
-            causes = await migrate.absent_table_causes(
-                connection, missing_tables)
         _refuse(missing_tables, missing_columns, wrong_types, causes)
 
     # The outcome checks on the stop and wake records must allow the outcome
