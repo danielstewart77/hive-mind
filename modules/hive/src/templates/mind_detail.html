@@ -52,8 +52,12 @@ window.addEventListener("DOMContentLoaded", async function () {
     const renameBoxStopped = "This Mind's rename has stopped and will not move again until you press "
         + "Retry recovery. The status above updates when you do; this page reloads when the rename succeeds.";
     function renameBoxLiveText() {
+        // The record's own text ends each of its sentences with one full stop
+        // (story 1089); the page's sentence that follows takes the last one
+        // off rather than doubling it.
+        const status = (renameStatus.textContent || "under way").replace(/[.\s]+$/, "");
         return "This Mind is being renamed, so the console does not list it under either of its names yet. "
-            + "Its rename: " + (renameStatus.textContent || "under way")
+            + "Its rename: " + status
             + ". The status above keeps updating; this page reloads when the rename succeeds.";
     }
     function paintRename(result) {
@@ -82,7 +86,11 @@ window.addEventListener("DOMContentLoaded", async function () {
             if (result.status === "recovery_required") {
                 notFoundBox.textContent = renameBoxStopped;
             } else if (!pending) {
-                notFoundBox.textContent = "The rename of this Mind has ended: " + (result.detail || result.status)
+                // The record's text ends with one full stop per sentence
+                // (story 1089); the page's own sentence takes the last off
+                // rather than doubling it.
+                notFoundBox.textContent = "The rename of this Mind has ended: "
+                    + (result.detail || result.status).replace(/[.\s]+$/, "")
                     + ". Reload the page to see the Mind under its current name.";
             } else if (notFoundBox.textContent === renameBoxStopped) {
                 notFoundBox.textContent = renameBoxLiveText();
