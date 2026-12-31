@@ -134,9 +134,45 @@ def public(operation):
 
 def _words(exc):
     """Why something failed, in a sentence a person can read: the text of the
-    error, never a credential (nothing here ever puts one in an error)."""
-    text = str(exc).strip().rstrip('.')
+    error, never a credential (nothing here ever puts one in an error). The
+    stops and whitespace that end it are taken off whole, so a text of
+    "failed. ..." does not leave a stray space and a stop inside the
+    parenthesis (PR 508 review, Nit 4)."""
+    text = _without_the_stop(exc)
     return text if text else type(exc).__name__
+
+
+def _without_the_stop(text):
+    """`text` with the full stops and whitespace that end it taken off, for a
+    join that puts one back (story 1089). The ideographic and fullwidth full
+    stops are full stops here too, so a reason of only those says nothing and
+    falls back like a reason of ASCII stops (PR 508 re-review, Nit 7). A full
+    stop that ends a path is the path's own, not punctuation, and stays with
+    it — at most one of them, so a doubled stop after a path or a slash-bearing
+    word cannot survive (PR 508 review, Nit 2; re-review, Minor 2)."""
+    text = str(text).strip()
+    if re.search(r'/\S*[.．。]\Z', text):
+        return re.sub(r'[.．。]+\Z', '.', text)
+    return re.sub(r'[.．。\s]+\Z', '', text)
+
+
+def _sentences(*fragments):
+    """The fragments as the sentences of one passage: each ends with exactly
+    one full stop — a fragment's own are not kept and one is put back — so no
+    sentence the undo shows ever ends with two (story 1089). A fragment that
+    already ends with a mark that closes the sentence — a question, an
+    exclamation, a colon, a semicolon, an ellipsis, or a full stop, in its
+    ASCII or fullwidth form — takes no stop after it (PR 508 review, Nit 1;
+    re-review, Nit 5). An empty fragment is left out."""
+    out = [_without_the_stop(fragment) for fragment in fragments]
+    return ' '.join(text + ('' if _closes_the_sentence(text) else '.') for text in out if text)
+
+
+def _closes_the_sentence(text):
+    """Whether `text` already ends with a mark that closes the sentence, in its
+    ASCII or fullwidth form, so a join puts no full stop after it (PR 508
+    review, Nit 1; re-review, Nit 5)."""
+    return re.search(r'[.?!:;…．？！：；。]\Z', text) is not None
 
 
 def _key_names(name):
@@ -391,13 +427,25 @@ def _reason(tools):
         # Finding 2 of story 1046: these are reached through a link out of the
         # mind's folder, so the undo does not change them and they may still
         # carry the new folder's name. Saying they were left as they were is the
-        # opposite of what happened to a file shared between minds.
-        parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
-                     'change them; they may carry the new folder\'s name and must be put right by hand: '
-                     + ', '.join(str(p) for p in tools['left_alone']) + '.')
+        # opposite of what happened to a file shared between minds. An entry
+        # that is empty or nothing but full stops says nothing either, so it is
+        # left out rather than leaving the colon dangling over nothing (PR 508
+        # review, Minor 1). The join takes the same stripped value the filter
+        # kept, so an entry's stops cannot survive into the list the filter
+        # never saw (PR 508 re-review, Nit 6).
+        alone = [t for t in (_without_the_stop(p) for p in tools['left_alone']) if t]
+        if alone:
+            parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
+                         'change them; they may carry the new folder\'s name and must be put right by hand: '
+                         + ', '.join(alone))
     if tools.get('problems'):
-        parts.append('Undoing it: ' + '; '.join(str(p) for p in tools['problems']))
-    return ' '.join(parts)
+        # The same rule as the reason itself: an entry that is empty or nothing
+        # but full stops says nothing, and is left out rather than leaving
+        # "Undoing it:." on the page (PR 508 review, Minor 1).
+        undoing = [t for t in (_without_the_stop(p) for p in tools['problems']) if t]
+        if undoing:
+            parts.append('Undoing it: ' + '; '.join(undoing))
+    return _sentences(*parts)
 
 
 async def _recover(operation, detail, key, why=''):
@@ -405,20 +453,20 @@ async def _recover(operation, detail, key, why=''):
     what failed and why. `why` is what the caller knows; the tools' own record
     of the failure is added when it is there. Nothing is dropped quietly: a
     reason that could not be found is said as that."""
-    operation.update(status='recovering', detail=detail + ('. ' + why if why else ''))
+    operation.update(status='recovering', detail=_sentences(detail, why))
     save(operation)
     try:
         try:
             tools = await _tools(operation, 'GET', key)
         except RenameServiceError as exc:
             if exc.status == 404 and not operation.get('gate_prepared'):
-                operation.update(status='failed', detail=detail + ('. ' + why if why else '') + '. The original Mind was unchanged')
+                operation.update(status='failed', detail=_sentences(detail, why, 'The original Mind was unchanged'))
                 save(operation)
                 return public(operation)
             raise
         said = _reason(tools)
         if said:
-            why = (why + ' ' if why else '') + said
+            why = _sentences(why, said)
         if tools['stage'] == 'committed':
             # Confirmation landed before the website lost its response. This
             # is a completed rename, never a reason to undo somebody’s Mind.
@@ -439,18 +487,26 @@ async def _recover(operation, detail, key, why=''):
             # before it was removed) is part of the reason.
             more = _reason(undone)
             if more and more not in why:
-                why = (why + ' ' if why else '') + more
+                why = _sentences(why, more)
             if tools['stage'] not in ('reserved', 'authorized', 'cancelled'):
                 await _runtime(operation, operation['old'])
             await asyncio.to_thread(remove_new_key_folder, operation)
             operation.pop('key_folder', None)
             await _broker(operation, 'release', key)
-            operation.update(status='failed', detail=detail + ('. ' + why if why else '. No reason was recorded; the tools\' record of this rename has none') + '. The original Mind was restored and is running')
+            # The fallback is chosen on the text the record will show: a
+            # reason that is nothing but full stops says no reason, and the
+            # record says so rather than staying silent (story 1089).
+            reason = _without_the_stop(why) or 'No reason was recorded; the tools\' record of this rename has none'
+            operation.update(status='failed', detail=_sentences(detail, reason, 'The original Mind was restored and is running'))
     except (ValueError, OSError, KeyError) as exc:
+        # The same rule at the join: a reason that is nothing but full stops
+        # is no reason, and the text says so rather than leaving the colon
+        # dangling over nothing (story 1089).
+        reason = _without_the_stop(why)
         operation.update(status='recovery_required',
-                         detail='Rename recovery is pending (' + _words(exc) + '). '
-                                + ('It failed because: ' + why + '. ' if why else '')
-                                + 'The Mind remains protected; retry recovery from this page')
+                         detail=_sentences('Rename recovery is pending (' + _words(exc) + ')',
+                                           'It failed because: ' + reason if reason else '',
+                                           'The Mind remains protected; retry recovery from this page'))
     save(operation)
     return public(operation)
 
