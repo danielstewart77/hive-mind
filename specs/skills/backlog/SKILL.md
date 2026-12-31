@@ -20,6 +20,11 @@ run under it skips all three.
 `board` below is
 `/opt/venv/bin/python3 "$HIVE_PROJECT_DIR/tools/stateless/board/board.py"`.
 It prints one JSON object and exits 1 with `{"error": ...}` when refused.
+Run it exactly so: it reads the console's address (`HIVE_SITE_URL`) and your
+own key (`MIND_KEY`) from your environment, which your install sets for
+wherever you run. Never put an address or a key on its command line, and
+never print either. This is the one place a skill says how to reach the
+board; every other skill that uses `board` means this one.
 
     board list [--kind epic|feature|story|task] [--status S] [--parent ID]
     board show <id>                     one row, with its backlog number
@@ -108,6 +113,8 @@ finished, never to tidy the board.
 
 ## When it refuses
 
+- *HIVE_SITE_URL is unset* — your install did not give you the console's
+  address. Not yours to set: tell the owner, and do not guess one.
 - *refused* — your own key is unset or is not live, or you hold no board role.
   Not yours to change: tell the owner.
 - *does not reach ...* — that operation is not in your board role (planner cannot delete), by design.

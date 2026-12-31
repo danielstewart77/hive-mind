@@ -78,6 +78,14 @@ skill. Write in the harness-neutral reference
 format, as the skills in `specs/skills/` are: `name` and `description`
 frontmatter, and never the name of a harness's own spawning tool.
 
+The board is not an install specific. Where a document defines `board`,
+write its definition as the document gives it, the board tool the `backlog`
+skill names: never an address, a path to a checkout or a key, or a
+credential's name. The address and the key are in each mind's own
+environment, set for wherever that mind runs, so a skill that carries one is
+right for one place and wrong for every other. A role given a skill that
+uses `board` is given `backlog` too.
+
 Write each skill whole in a scratch place inside your own folder. Then copy
 it into a dot-named staging name inside `install/workflow-skills/` and rename
 it to `install/workflow-skills/<skill>/` only if that name does not exist, so
