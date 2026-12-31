@@ -2756,7 +2756,7 @@ async def _build_edge_mind_bootstrap(body: dict) -> dict:
         {
             "name": "Install Edge Mind runtime",
             "command": (
-                "git clone https://github.com/danielstewart77/hive-edge-minds.git && "
+                "git clone https://github.com/danielstewart77/hive-external-minds.git hive-edge-minds && "
                 f"cd hive-edge-minds && {prepare_environment} && {configure_runtime}"
             ),
         }
