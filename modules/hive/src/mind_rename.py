@@ -141,8 +141,12 @@ def _words(exc):
 
 def _without_the_stop(text):
     """`text` with the full stops and whitespace that end it taken off, for a
-    join that puts one back (story 1089)."""
-    return re.sub(r'[.\s]+\Z', '', str(text).strip())
+    join that puts one back (story 1089). A full stop that ends a path is the
+    path's own, not punctuation, and stays with it (PR 508 review, Nit 2)."""
+    text = str(text).strip()
+    if re.search(r'/\S*\.\Z', text):
+        return text
+    return re.sub(r'[.\s]+\Z', '', text)
 
 
 def _sentences(*fragments):
