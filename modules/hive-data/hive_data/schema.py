@@ -932,12 +932,14 @@ def _absent_table_repair(missing_tables: list[str],
     those. Removed tables are named one by one with their recorded step,
     each followed by the repair that cause needs. A removed table whose
     making step is still pending is told apply brings it back empty,
-    because apply runs that step; a removed table with no pending maker
-    is told apply runs nothing the record already holds, and the repair
-    is a backup taken before the removal, if the contents mattered, or
-    re-running the step. A table no shipped step makes cannot be weighed
-    and keeps the two-cause sentence of PR 503, with the apply command
-    after it.
+    because apply runs that step. Removed tables with no pending maker
+    are named together in the sentence that says apply runs nothing the
+    record already holds — naming them, so the sentence cannot be read
+    against a table apply brings back — and are told the repair that
+    cause needs: a backup taken before the removal, if the contents
+    mattered, or re-running the step. A table no shipped step makes
+    cannot be weighed and keeps the two-cause sentence of PR 503, with
+    the apply command after it.
     """
     pending_by_step: dict[tuple[int, str], list[str]] = {}
     dropped: list[tuple[str, Any]] = []
@@ -991,17 +993,24 @@ def _absent_table_repair(missing_tables: list[str],
         else:
             gone.append(table)
     if gone:
+        # Named, not "a removed table": when one dropped table has a
+        # pending maker and another does not, the sentence that says apply
+        # runs nothing the record holds belongs to the tables with no
+        # pending maker alone, and a sentence naming no table reads
+        # against the line before it, which says apply brings one back
+        # empty (PR 510 minor, Nagatha).
+        named = _said_list(gone)
         sentences.append(
-            "Apply will not bring a removed table back, because apply "
-            "runs nothing the record already holds")
+            f"Apply will not bring {named} back, because apply runs "
+            "nothing the record already holds")
         sentences.append(
-            "If the table's contents mattered, check for a backup taken "
-            "before the removal — a database dump or a volume snapshot — "
-            "and restore it from that; otherwise re-run the step that "
-            "creates each of them: a step written to run twice can be run "
-            "again as it ships, and a step of bare CREATEs needs the "
-            "table's own statement lifted out of its file, and the table "
-            "comes back empty")
+            f"If the contents of {named} mattered, check for a backup "
+            "taken before the removal — a database dump or a volume "
+            "snapshot — and restore them from that; otherwise re-run the "
+            "step that creates each of them: a step written to run twice "
+            "can be run again as it ships, and a step of bare CREATEs "
+            "needs the table's own statement lifted out of its file, and "
+            "the table comes back empty")
     return (" " + ". ".join(sentences) + ".") if sentences else ""
 
 

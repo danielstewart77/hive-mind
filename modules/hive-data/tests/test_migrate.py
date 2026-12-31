@@ -863,14 +863,58 @@ async def test_a_table_removed_after_an_adopted_step_is_told_apply_runs_nothing_
            "record was made" in said, (
         f"the refusal does not name the one cause that is true for the "
         f"adopted drop: {said}")
-    # The repair true for a removed table with no pending maker.
-    assert "Apply will not bring a removed table back, because apply " \
-           "runs nothing the record already holds" in said, (
-        f"the refusal does not say apply runs nothing the record holds: "
+    # The repair true for a removed table with no pending maker, naming
+    # the table it is about (PR 510 minor, Nagatha: a sentence naming no
+    # table reads against a table apply brings back).
+    assert "Apply will not bring board.design_notices back, because " \
+           "apply runs nothing the record already holds" in said, (
+        f"the refusal does not name the table apply cannot bring back: "
         f"{said}")
     assert "check for a backup taken before the removal — a database dump " \
            "or a volume snapshot" in said, (
         f"the refusal does not say to check for a backup: {said}")
+
+
+async def test_two_dropped_tables_needing_different_repairs_are_each_named_by_their_own():
+    """Story 1149, the mixed drop (PR 510 minor, Nagatha): a database
+    recorded through step 10, with core.session_stops and
+    core.auth_settings dropped by hand. session_stops is made by the
+    baseline that ran and by step 17 still pending, so apply brings it
+    back empty; auth_settings is made by the baseline alone, so apply
+    runs nothing the record holds and the repair is the backup check or
+    the re-run. The shared sentence must name the tables it is about:
+    saying "a removed table" names neither, and reads against the line
+    before it, which says apply brings one of the two back. Driven on a
+    real database recorded through step 10; the test fails on the shared
+    sentence that names no table, and passes with each set named."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn,
+                            chosen=[s for s in every if s.version <= 10])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            await connection.execute("DROP TABLE core.auth_settings")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The table apply brings back is named in that sentence...
+    assert "Apply will bring core.session_stops back empty, because step " \
+           "17 (session_watches) is still pending and makes it" in said, (
+        f"the refusal does not say apply brings session_stops back: "
+        f"{said}")
+    # ...and the table apply cannot bring back is named in the sentence
+    # that says apply cannot — each sentence about its own tables.
+    assert "Apply will not bring core.auth_settings back, because apply " \
+           "runs nothing the record already holds" in said, (
+        f"the refusal does not name the table apply cannot bring back: "
+        f"{said}")
+    assert "If the contents of core.auth_settings mattered, check for a " \
+           "backup taken before the removal" in said, (
+        f"the repair sentence does not name the table it is about: "
+        f"{said}")
 
 
 class _RacingConnection:
