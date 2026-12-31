@@ -406,12 +406,22 @@ def _reason(tools):
         # Finding 2 of story 1046: these are reached through a link out of the
         # mind's folder, so the undo does not change them and they may still
         # carry the new folder's name. Saying they were left as they were is the
-        # opposite of what happened to a file shared between minds.
-        parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
-                     'change them; they may carry the new folder\'s name and must be put right by hand: '
-                     + ', '.join(str(p) for p in tools['left_alone']))
+        # opposite of what happened to a file shared between minds. An entry
+        # that is empty or nothing but full stops says nothing either, so it is
+        # left out rather than leaving the colon dangling over nothing (PR 508
+        # review, Minor 1).
+        alone = [str(p) for p in tools['left_alone'] if _without_the_stop(p)]
+        if alone:
+            parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
+                         'change them; they may carry the new folder\'s name and must be put right by hand: '
+                         + ', '.join(alone))
     if tools.get('problems'):
-        parts.append('Undoing it: ' + '; '.join(_without_the_stop(p) for p in tools['problems']))
+        # The same rule as the reason itself: an entry that is empty or nothing
+        # but full stops says nothing, and is left out rather than leaving
+        # "Undoing it:." on the page (PR 508 review, Minor 1).
+        undoing = [t for t in (_without_the_stop(p) for p in tools['problems']) if t]
+        if undoing:
+            parts.append('Undoing it: ' + '; '.join(undoing))
     return _sentences(*parts)
 
 
