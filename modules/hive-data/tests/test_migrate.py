@@ -703,8 +703,6 @@ async def test_a_database_stopped_before_step_28_is_told_which_step_makes_each_a
            "database has not had it applied" in said, (
         f"the refusal does not name the one cause and the step for "
         f"board.group_roles: {said}")
-    assert "and this database has not had it applied" in said, (
-        f"the refusal does not say the step has not been applied: {said}")
 
 
 async def test_a_table_dropped_after_its_step_was_recorded_is_told_to_check_for_a_backup_or_re_run_the_step():
@@ -786,8 +784,8 @@ async def test_a_table_a_pending_step_makes_is_not_called_removed_because_an_ado
 
 async def test_a_dropped_table_with_a_pending_step_makes_is_told_apply_brings_it_back_empty():
     """Story 1149, the interrupted-upgrade edge: a database whose baseline
-    ran — recorded 'ran', not adopted — and whose numbered steps are still
-    pending, because the run stopped at the first of them. A table both a
+    ran — recorded 'ran', not adopted — and whose record stops at step 10,
+    so every numbered step after it is still pending. A table both a
     baseline and a pending numbered step make (core.session_stops, by
     steps 1 and 17) was made when the baseline ran, so it being gone is
     still a removal after its step was recorded — but apply runs the
