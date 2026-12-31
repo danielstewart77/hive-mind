@@ -28,6 +28,11 @@ present nor absent and is refused: the baseline files are bare `CREATE`s and
 cannot complete one, and guessing which objects are missing is how a
 migration damages a hive it was asked to finish.
 
+The startup refusal weighs the record the same way: `schema.verify` asks
+`absent_table_causes` why each table the package declares and the database
+does not have is absent, and the refusal names the one cause that is true
+for it, with the repair that cause needs (story 1149).
+
 `check` writes nothing. `apply` runs `check` first and writes nothing when it
 reports a problem.
 
@@ -108,6 +113,35 @@ class Step:
     sql: str
     #: The hive schema a baseline step creates. Only these can be adopted.
     schema: str | None = None
+
+
+@dataclass(frozen=True)
+class AbsentCause:
+    """Why a table the package declares and the database does not have is
+    absent, weighed against the record (story 1149).
+
+    `unapplied`: no recorded step ever made the table and a step that would
+    is still pending, so `apply` is the repair. `dropped`: a recorded step
+    made the table and it is gone, so it was removed after its step was
+    recorded and `apply` runs nothing recorded. `unknown`: no step this
+    package ships makes the table, so the record weighs nothing against it
+    — none of the declared tables is in that case today.
+    """
+
+    kind: str
+    #: The step behind the cause: for `unapplied`, the earliest creating
+    #: step still pending; for `dropped`, the recorded step that made the
+    #: table, the one to re-run. `None` for `unknown`.
+    version: int | None = None
+    name: str | None = None
+    #: For `dropped`: how the naming step is recorded, 'ran' or 'adopted'
+    #: — an adopted step was recorded without running, and the sentence
+    #: must say so truly — and the step that would make the table and is
+    #: still pending, if any: `apply` runs it, so it brings the table back
+    #: empty. `None` for `unapplied` and `unknown`.
+    how: str | None = None
+    pending_version: int | None = None
+    pending_name: str | None = None
 
 
 def baseline() -> list[Step]:
@@ -328,6 +362,91 @@ def _declared(schema: str) -> set[str]:
     return {bare(t) for t in COLUMNS if schema_of(t) == schema}
 
 
+def _creating_steps(chosen: list[Step]) -> dict[str, list[Step]]:
+    """Lower-cased `schema.table` -> the steps whose SQL creates it, in
+    version order. A table two steps make (a baseline and a numbered step
+    written to run whether or not the baseline did) appears under both."""
+    out: dict[str, list[Step]] = {}
+    for step in chosen:
+        for schema, table in _CREATES_TABLE.findall(_code(step.sql)):
+            out.setdefault(f"{schema}.{table}".lower(), []).append(step)
+    return out
+
+
+async def absent_table_causes(connection, absent_tables: list[str]
+                              ) -> dict[str, AbsentCause]:
+    """Why each absent table is absent, weighed against the record.
+
+    A table this package declares and the database does not have is made by
+    one of these steps' SQL, and the record says which of them this database
+    has had applied, which is what tells the two causes apart:
+
+    * a step that ran made the table, so a table it made and now missing was
+      removed after its step was recorded — `dropped`, and `apply` runs
+      nothing recorded, so the repair is beside the refusal's naming. A
+      creator still pending is carried beside the cause, because apply runs
+      that step and brings this table back empty, and the sentence must not
+      claim it does not;
+    * a step that was adopted made no tables — adoption records it because
+      the schema already held the tables its baseline wanted — so an adopted
+      step proves nothing about a table a numbered step adds to its schema.
+      Those tables may never have existed here, and a pending step that
+      makes them is the cause — `unapplied`;
+    * no recorded step made the table and a step that would is pending —
+      `unapplied`, and `apply` is the repair.
+
+    Keyed by the names given. A name no shipped step makes gets `unknown`,
+    which the record cannot answer for (none of the declared tables is).
+    """
+    states = await _recorded_states(connection)
+    chosen = steps()
+    creators = _creating_steps(chosen)
+    out: dict[str, AbsentCause] = {}
+    for table in absent_tables:
+        made_by = creators.get(table.lower(), [])
+        if not made_by:
+            out[table] = AbsentCause("unknown")
+            continue
+        recorded = [s for s in made_by if s.version in states]
+        pending = [s for s in made_by if s.version not in states]
+        ran = [s for s in recorded if states[s.version] == "ran"]
+        if ran:
+            # A step that ran made the table; it is gone now, so it was
+            # removed after its step was recorded. The latest step that ran
+            # is the one to name: for a table a numbered step makes with
+            # IF NOT EXISTS, that is the step safe to run again. A creator
+            # still pending is carried beside it: apply runs that step, so
+            # for this table apply brings it back empty, and the sentence
+            # must not claim it does not.
+            maker = pending[0] if pending else None
+            out[table] = AbsentCause(
+                "dropped", ran[-1].version, ran[-1].name, "ran",
+                maker.version if maker else None,
+                maker.name if maker else None)
+            continue
+        adopted = [s for s in recorded
+                   if states[s.version] == "adopted"]
+        schema = table.split(".", 1)[0]
+        if adopted and bare(table) not in _added_by_steps(chosen, schema):
+            # The adoption held every table this baseline wanted and no
+            # numbered step adds this one, so it was here at adoption and
+            # is gone now: removed after the record was made. An adopted
+            # step was recorded without running, and the sentence says so.
+            maker = pending[0] if pending else None
+            out[table] = AbsentCause(
+                "dropped", adopted[-1].version, adopted[-1].name,
+                "adopted",
+                maker.version if maker else None,
+                maker.name if maker else None)
+            continue
+        if pending:
+            out[table] = AbsentCause("unapplied", pending[0].version,
+                                     pending[0].name)
+        else:
+            out[table] = AbsentCause("unknown")
+    return out
+
+
 async def _recorded(connection) -> dict[int, str]:
     exists = await connection.fetchval(
         "SELECT to_regclass($1) IS NOT NULL", RECORD)
@@ -335,6 +454,18 @@ async def _recorded(connection) -> dict[int, str]:
         return {}
     rows = await connection.fetch(f"SELECT version, name FROM {RECORD}")
     return {r["version"]: r["name"] for r in rows}
+
+
+async def _recorded_states(connection) -> dict[int, str]:
+    """version -> how ('ran' or 'adopted'), the record as the weighing reads
+    it: a step that ran made what its SQL makes, a step that was adopted
+    made nothing."""
+    exists = await connection.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL", RECORD)
+    if not exists:
+        return {}
+    rows = await connection.fetch(f"SELECT version, how FROM {RECORD}")
+    return {r["version"]: r["how"] for r in rows}
 
 
 async def _tables(connection, schema: str) -> set[str] | None:

@@ -765,7 +765,14 @@ async def verify(connection: Any) -> None:
     # The operator fixed the column they were told about, restarted, and got
     # the rest of the drift on the next boot.
     if missing_tables or missing_columns or wrong_types:
-        _refuse(missing_tables, missing_columns, wrong_types)
+        causes = {}
+        if missing_tables:
+            # The record is migrate's: a function-level import, because
+            # migrate imports this module at its own.
+            from . import migrate
+            causes = await migrate.absent_table_causes(
+                connection, missing_tables)
+        _refuse(missing_tables, missing_columns, wrong_types, causes)
 
     # The outcome checks on the stop and wake records must allow the outcome
     # these operations write for a turn cut short on request. What a check
@@ -873,19 +880,21 @@ async def verify(connection: Any) -> None:
 
 
 def _refuse(missing_tables: list[str], missing_columns: list[str],
-            wrong_types: list[str]) -> None:
+            wrong_types: list[str], causes: dict[str, Any]) -> None:
     """Refuse to open, naming everything that has drifted at once.
 
     Steps 29 and 30 follow step 28, so a database stopped before step 28
     refuses here, on the missing access tables, before the outcome checks
     are ever weighed (PR 503 Minor 1, Bob) — and the refusal says the
-    repair beside the naming, in the step 28 message's own words: check,
-    then apply, from the hive-comms container. An absent table is not
-    proof of an unapplied step — a table dropped after its step was
-    recorded is absent the same — so the sentence names both causes;
-    telling the two apart per table would mean weighing the migration
-    record against each, which is more logic than the sentence owes
-    (PR 503 nits, Nagatha)."""
+    repair beside the naming. Each absent table is weighed against the
+    migration record and named with the one cause that is true for it
+    (story 1149): a step this database has not had applied makes it, and
+    check-then-apply is the repair; a step it has had applied made it and
+    the table was removed after the record, so apply runs nothing recorded
+    and the repair is a backup taken before the removal, if the contents
+    mattered, or re-running the step that makes it. A table no shipped
+    step makes cannot be weighed and keeps the two-cause sentence of
+    PR 503 (Nagatha)."""
     from .errors import SchemaMismatch
 
     parts = []
@@ -895,16 +904,103 @@ def _refuse(missing_tables: list[str], missing_columns: list[str],
         parts.append("columns absent: " + ", ".join(missing_columns))
     if wrong_types:
         parts.append("columns of the wrong type: " + "; ".join(wrong_types))
-    repair = (
-        " The absent tables have two possible causes: a migration step "
-        "this database has not had applied, or a table dropped after its "
-        "step was recorded. Run python -m hive_data.migrate check, then "
-        "apply, from the hive-comms container, before starting this "
-        "release."
-        if missing_tables else "")
+    repair = _absent_table_repair(missing_tables, causes)
     raise SchemaMismatch(
         "the applied schema is not the one these operations were written "
         "against — " + "; ".join(parts) + ". Refusing at startup rather "
         "than at the call site: a column this package names and the "
         "database does not have arrives as a missing dict key, and a "
         "missing key reads as a value." + repair)
+
+
+def _absent_table_repair(missing_tables: list[str],
+                         causes: dict[str, Any]) -> str:
+    """The refusal's sentence for the absent tables: each one named with
+    its weighed cause, then the repairs those causes need. Empty when no
+    table is absent.
+
+    Tables whose step is still pending are named together under the step
+    that makes them — the common case is a hive a few steps behind, and
+    one sentence per step says the cause for every table it makes — and
+    the apply command follows them, because it is the repair for exactly
+    those. Removed tables are named one by one with their recorded step,
+    each followed by the repair that cause needs. A removed table whose
+    making step is still pending is told apply brings it back empty,
+    because apply runs that step; a removed table with no pending maker
+    is told apply runs nothing the record already holds, and the repair
+    is a backup taken before the removal, if the contents mattered, or
+    re-running the step. A table no shipped step makes cannot be weighed
+    and keeps the two-cause sentence of PR 503, with the apply command
+    after it.
+    """
+    pending_by_step: dict[tuple[int, str], list[str]] = {}
+    dropped: list[tuple[str, Any]] = []
+    unweighed: list[str] = []
+    for table in missing_tables:
+        cause = causes.get(table)
+        if cause is None or cause.kind == "unknown":
+            unweighed.append(table)
+        elif cause.kind == "unapplied":
+            pending_by_step.setdefault(
+                (cause.version, cause.name), []).append(table)
+        else:
+            dropped.append((table, cause))
+
+    sentences: list[str] = []
+    for version, name in sorted(pending_by_step):
+        sentences.append(
+            f"Step {version} ({name}) makes "
+            f"{_said_list(pending_by_step[(version, name)])}, "
+            "and this database has not had it applied")
+    if unweighed:
+        sentences.append(
+            "The absent tables " + ", ".join(unweighed) +
+            " have two possible causes: a migration step this database "
+            "has not had applied, or a table dropped after its step was "
+            "recorded")
+    if pending_by_step or unweighed:
+        sentences.append(
+            "Run python -m hive_data.migrate check, then apply, from the "
+            "hive-comms container, before starting this release")
+
+    gone: list[str] = []
+    for table, cause in dropped:
+        if cause.how == "adopted":
+            sentences.append(
+                f"Step {cause.version} ({cause.name}) is recorded as "
+                f"adopted, and {table} is gone, so it was removed after "
+                "the record was made")
+        else:
+            sentences.append(
+                f"The record has step {cause.version} ({cause.name}) "
+                f"applied, and {table} is gone, so it was removed after "
+                "its step ran")
+        if cause.pending_version is not None:
+            sentences.append(
+                f"Apply will bring {table} back empty, because step "
+                f"{cause.pending_version} ({cause.pending_name}) is still "
+                "pending and makes it; if its contents mattered, check "
+                "for a backup taken before the removal — a database dump "
+                "or a volume snapshot — and restore it from that")
+        else:
+            gone.append(table)
+    if gone:
+        sentences.append(
+            "Apply will not bring a removed table back, because apply "
+            "runs nothing the record already holds")
+        sentences.append(
+            "If the table's contents mattered, check for a backup taken "
+            "before the removal — a database dump or a volume snapshot — "
+            "and restore it from that; otherwise re-run the step that "
+            "creates each of them: a step written to run twice can be run "
+            "again as it ships, and a step of bare CREATEs needs the "
+            "table's own statement lifted out of its file, and the table "
+            "comes back empty")
+    return (" " + ". ".join(sentences) + ".") if sentences else ""
+
+
+def _said_list(names: list[str]) -> str:
+    """Names as a sentence lists them: A, B and C."""
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
