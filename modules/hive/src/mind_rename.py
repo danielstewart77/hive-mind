@@ -145,10 +145,12 @@ def _words(exc):
 def _without_the_stop(text):
     """`text` with the full stops and whitespace that end it taken off, for a
     join that puts one back (story 1089). A full stop that ends a path is the
-    path's own, not punctuation, and stays with it (PR 508 review, Nit 2)."""
+    path's own, not punctuation, and stays with it — at most one of them, so a
+    doubled stop after a path or a slash-bearing word cannot survive (PR 508
+    review, Nit 2; re-review, Minor 2)."""
     text = str(text).strip()
     if re.search(r'/\S*\.\Z', text):
-        return text
+        return re.sub(r'[.]+\Z', '.', text)
     return re.sub(r'[.\s]+\Z', '', text)
 
 
