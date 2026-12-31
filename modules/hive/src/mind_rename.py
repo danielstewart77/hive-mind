@@ -159,17 +159,18 @@ def _sentences(*fragments):
     one full stop — a fragment's own are not kept and one is put back — so no
     sentence the undo shows ever ends with two (story 1089). A fragment that
     already ends with a mark that closes the sentence — a question, an
-    exclamation, a colon, a semicolon, an ellipsis, the full stop of another
-    script — takes no stop after it (PR 508 review, Nit 1). An empty fragment
-    is left out."""
+    exclamation, a colon, a semicolon, an ellipsis, or a full stop, in its
+    ASCII or fullwidth form — takes no stop after it (PR 508 review, Nit 1;
+    re-review, Nit 5). An empty fragment is left out."""
     out = [_without_the_stop(fragment) for fragment in fragments]
     return ' '.join(text + ('' if _closes_the_sentence(text) else '.') for text in out if text)
 
 
 def _closes_the_sentence(text):
-    """Whether `text` already ends with a mark that closes the sentence, so a
-    join puts no full stop after it (PR 508 review, Nit 1)."""
-    return re.search(r'[.?!:;…。]\Z', text) is not None
+    """Whether `text` already ends with a mark that closes the sentence, in its
+    ASCII or fullwidth form, so a join puts no full stop after it (PR 508
+    review, Nit 1; re-review, Nit 5)."""
+    return re.search(r'[.?!:;…．？！：；。]\Z', text) is not None
 
 
 def _key_names(name):

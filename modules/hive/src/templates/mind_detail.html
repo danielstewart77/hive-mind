@@ -52,10 +52,11 @@ window.addEventListener("DOMContentLoaded", async function () {
     const renameBoxStopped = "This Mind's rename has stopped and will not move again until you press "
         + "Retry recovery. The status above updates when you do; this page reloads when the rename succeeds.";
     // A text that already ends with a mark that closes the sentence — a
-    // question, an exclamation, a colon, a semicolon, an ellipsis, a full stop
-    // of another script — takes no stop after it (PR 508 review, Nit 1).
+    // question, an exclamation, a colon, a semicolon, an ellipsis, or a full
+    // stop, in its ASCII or fullwidth form — takes no stop after it (PR 508
+    // review, Nit 1; re-review, Nit 5).
     function endsWithAClosingMark(text) {
-        return /[.?!:;…。]$/.test(text);
+        return /[.?!:;…．？！：；。]$/.test(text);
     }
     // The record's own text ends each of its sentences with one full stop
     // (story 1089); the page's sentence that follows takes the last one off
