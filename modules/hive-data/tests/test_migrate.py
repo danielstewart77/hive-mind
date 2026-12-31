@@ -875,6 +875,34 @@ async def test_a_table_removed_after_an_adopted_step_is_told_apply_runs_nothing_
         f"the refusal does not say to check for a backup: {said}")
 
 
+async def test_a_table_two_steps_made_is_told_by_the_latest_step_that_ran():
+    """Story 1149: core.session_stops is made by the core baseline and by
+    step 17, written to run whether or not the baseline did. On a fully
+    migrated database both steps ran and the table is gone, so it was
+    removed after its step ran — and the step the refusal names is the
+    latest that ran, step 17, not the baseline: it is the step written to
+    run twice, the one safe to re-run (PR 510 minor, Nagatha: no test
+    checked the naming). Driven on a real fully migrated database; the
+    test fails on a weighing that names the earliest step that ran, and
+    passes on the latest."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The latest step that ran is the one named behind the cause.
+    assert "The record has step 17 (session_watches) applied, and " \
+           "core.session_stops is gone, so it was removed after its " \
+           "step ran" in said, (
+        f"the refusal does not name the latest step that ran as the one "
+        f"behind the cause: {said}")
+
+
 async def test_two_dropped_tables_needing_different_repairs_are_each_named_by_their_own():
     """Story 1149, the mixed drop (PR 510 minor, Nagatha): a database
     recorded through step 10, with core.session_stops and
