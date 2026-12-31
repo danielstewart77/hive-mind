@@ -428,8 +428,10 @@ def _reason(tools):
         # opposite of what happened to a file shared between minds. An entry
         # that is empty or nothing but full stops says nothing either, so it is
         # left out rather than leaving the colon dangling over nothing (PR 508
-        # review, Minor 1).
-        alone = [str(p) for p in tools['left_alone'] if _without_the_stop(p)]
+        # review, Minor 1). The join takes the same stripped value the filter
+        # kept, so an entry's stops cannot survive into the list the filter
+        # never saw (PR 508 re-review, Nit 6).
+        alone = [t for t in (_without_the_stop(p) for p in tools['left_alone']) if t]
         if alone:
             parts.append('These are reached through a link out of the mind\'s own folder, so the undo does not '
                          'change them; they may carry the new folder\'s name and must be put right by hand: '
