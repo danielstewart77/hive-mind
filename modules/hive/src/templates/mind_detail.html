@@ -61,12 +61,16 @@ window.addEventListener("DOMContentLoaded", async function () {
     // (story 1089); the page's sentence that follows takes the last one off
     // rather than doubling it. A full stop that ends a path is the path's own,
     // not punctuation, and stays with it (PR 508 review, Nit 2).
-    function takeTheLastStop(text) {
+    function takeTheLastStop(text, fallback) {
         const body = String(text || "").trim();
-        return /\/\S*\.$/.test(body) ? body : body.replace(/[.\s]+$/, "");
+        const stripped = /\/\S*\.$/.test(body) ? body : body.replace(/[.\s]+$/, "");
+        // A text of only full stops or whitespace is no text: the fallback
+        // stands in for it after the stripping, not before (PR 508 review,
+        // Nit 3 — the corner the Python side fixed in story 1089).
+        return stripped || fallback;
     }
     function renameBoxLiveText() {
-        const status = takeTheLastStop(renameStatus.textContent || "under way");
+        const status = takeTheLastStop(renameStatus.textContent, "under way");
         return "This Mind is being renamed, so the console does not list it under either of its names yet. "
             + "Its rename: " + status
             + (endsWithAClosingMark(status) ? "" : ".")
@@ -101,7 +105,7 @@ window.addEventListener("DOMContentLoaded", async function () {
                 // The record's text ends with one full stop per sentence
                 // (story 1089); the page's own sentence takes the last off
                 // rather than doubling it.
-                const ended = takeTheLastStop(result.detail || result.status);
+                const ended = takeTheLastStop(result.detail, result.status);
                 notFoundBox.textContent = "The rename of this Mind has ended: "
                     + ended
                     + (endsWithAClosingMark(ended) ? "" : ".")
