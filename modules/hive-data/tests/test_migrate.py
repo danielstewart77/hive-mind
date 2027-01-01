@@ -743,14 +743,18 @@ async def test_a_table_dropped_after_its_step_was_recorded_is_told_to_check_for_
 async def test_a_table_a_pending_step_makes_is_not_called_removed_because_an_adopted_step_is_recorded():
     """Story 1149, the adoption edge: a database adopted before the record
     existed holds the baseline's tables, and a step recorded as adopted
-    made no tables — a table a numbered step adds to its schema may never
-    have existed here. Drop core.session_stops from such a database, with
-    step 17 still pending, and the one cause that is true for the absence
-    is the pending step: the refusal names step 17 and says this database
-    has not had it applied, not that the table was removed, because no
-    recorded step ever made it. Driven on a real adopted database; the
-    test fails on a weighing that calls any recorded step proof the table
-    was here, and passes on the weighed one."""
+    made no tables — adoption proves only the tables its baseline wanted,
+    and the wanted set leaves out every table a numbered step adds to that
+    schema, so the record cannot prove such a table was ever here, even
+    when the baseline files this test runs did make it. Drop
+    core.session_stops from such a database, with step 17 still pending,
+    and the one cause the record supports is the pending step: the refusal
+    names step 17 and says this database has not had it applied, not that
+    the table was removed, because no recorded step ever made it and the
+    weighing will not name a removal the record cannot prove. Driven on a
+    real adopted database; the test fails on a weighing that calls any
+    recorded step proof the table was here, and passes on the weighed
+    one."""
     async with claimed_database(ADMIN_DSN, "hive_data_other_") as dsn:
         connection = await asyncpg.connect(dsn)
         try:
