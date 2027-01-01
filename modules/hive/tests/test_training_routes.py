@@ -108,6 +108,27 @@ def test_train_forwards_a_valid_request(tmp_path, monkeypatch, tools_call):
     assert response.json()["blockers"] == ["gpu busy"]
 
 
+def test_train_is_refused_to_a_console_sign_in_that_is_not_an_administrator(
+    tmp_path, monkeypatch, tools_call
+):
+    """Daniel, 1 January 2027, on M2: a training run is triggered only by
+    the hive's administrator from the console, or by an operator mind asked
+    to. The route table holds this console route to an administrator unless
+    it names a wider rule, and it names none — this test is the one that
+    fails if a wider rule is ever given to it."""
+    monkeypatch.setenv("HIVE_SECRET_KEY", "test-secret")
+    user = accounts.make_user("sloan", "secret-pass", is_admin=False,
+                              replace=True)
+    client = TestClient(main_mod.app)
+    client.cookies.set(auth.SESSION_COOKIE_NAME, accounts.session_token(user))
+
+    response = client.post(
+        "/api/training/train", json={"train_file": "/data/train.jsonl"})
+
+    assert response.status_code == 403
+    tools_call.assert_not_awaited()
+
+
 def test_runs_rejects_an_unknown_kind(tmp_path, monkeypatch, tools_call):
     client = _authed_client(tmp_path, monkeypatch)
 

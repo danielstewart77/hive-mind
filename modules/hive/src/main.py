@@ -6734,7 +6734,13 @@ async def api_training_export(request: Request, user: dict = Depends(require_aut
 
 @app.post("/api/training/train")
 async def api_training_train(request: Request, user: dict = Depends(require_auth)):
-    """Plan a fine-tune, or launch one when the caller sets dry_run false."""
+    """Plan a fine-tune, or launch one when the caller sets dry_run false.
+
+    Daniel, 1 January 2027, on M2: a training run is triggered only by the
+    hive's administrator from the console, or by an operator mind asked to.
+    The route table holds every console route to an administrator unless it
+    names a wider rule, and `/api/training/train` names none, so the
+    console's half of the door is already the administrator's."""
     body = await request.json()
     if not isinstance(body, dict) or not str(body.get("train_file") or "").strip():
         raise HTTPException(status_code=400, detail="train_file is required")

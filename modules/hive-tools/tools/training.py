@@ -34,10 +34,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from auth_api import bearer_value
 from auth_api import require_api_token_or_administrator as require_api_token
+from hive_data import access
 from hitl import hitl_gate
 from tools import training_gpu
 
@@ -427,13 +429,77 @@ async def training_export(
     return await _run_cli_async(args, LONG_TIMEOUT_SECONDS)
 
 
+async def _is_operator_mind(holder: str) -> bool:
+    """Whether this mind holds the operator role right now, read from the
+    roles tables on this call. A mind that cannot be read is no operator:
+    the role is fail closed, as every other reader of it holds it."""
+    from hive_data import core, roles
+
+    try:
+        row = await core.get_mind_by_id_or_name(str(holder or "").strip())
+        if row is None:
+            return False
+        return any(
+            str(r.get("slug") or "") == "operator"
+            for r in await roles.roles_of(str(row["mind_id"]))
+        )
+    except Exception:  # noqa: BLE001 - an unreadable role is no operator
+        log.warning("operator role could not be read; treated as not an operator",
+                    exc_info=True)
+        return False
+
+
+async def require_training_caller(request: Request) -> str:
+    """Daniel from the console, or an operator mind when he asks (Daniel,
+    1 January 2027, on M2): a training run is triggered only by the hive's
+    administrator from the console, or by an operator mind asked to. Any
+    other mind asking to train is refused with the reason said plainly.
+
+    The console's own click arrives as the signed-in person's key, which
+    `require_api_token_or_administrator` already holds to an administrator;
+    a mind's key is held to the operator role, read from the roles tables on
+    this request. Whether the operator was asked is between Daniel and the
+    operator: the hive holds no record of the asking, and this is the door
+    that stays open for it.
+    """
+    who = await require_api_token(request)
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        key = await access.key_for(bearer_value(header))
+        if key is not None and key.role == access.MIND:
+            if not await _is_operator_mind(key.holder):
+                raise HTTPException(
+                    403,
+                    "a training run is triggered only by the hive's "
+                    "administrator from the console, or by an operator mind "
+                    "asked to; this mind may not trigger one, and the call "
+                    "did not run")
+    return who
+
+
 @router.post("/train")
 async def training_train(
     body: TrainRequest,
-    caller: str = Depends(hitl_gate("training_train", who=require_api_token)),
+    caller: str = Depends(hitl_gate("training_train", who=require_training_caller)),
 ) -> dict[str, Any]:
-    """Plan a fine-tune, or launch one when ``dry_run`` is false."""
+    """Plan a fine-tune, or launch one when ``dry_run`` is false.
+
+    Daniel, 1 January 2027, on M2: a training run is triggered only by the
+    hive's administrator from the console, or by an operator mind asked to,
+    and it runs only the hive's own trainer into only the hive's own folder.
+    """
     del caller
+    # The run's trainer and its folder are the hive's, never the caller's: a
+    # mind naming its own program or output folder is refused in plain words
+    # rather than run with them (review 887, M2).
+    if body.image:
+        raise HTTPException(
+            403, "a training run uses the hive's own trainer; it takes no "
+                 "image of its own")
+    if body.out_dir:
+        raise HTTPException(
+            403, "a training run writes only into the hive's own folder; it "
+                 "takes no output folder of its own")
     args = [
         "train",
         "--train-file",

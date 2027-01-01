@@ -39,10 +39,60 @@ def client(app: FastAPI) -> Generator[TestClient, None, None]:
         yield entered
 
 
+def _seed_admin(name: str) -> None:
+    """The person as the hive site records an administrator: an account, in
+    the `admins` group. The tools hold a mind to an administrator's owner,
+    so the tests' owner is one."""
+    import time
+
+    from hive_data import access, core
+
+    async def seed() -> None:
+        now = int(time.time())
+        user = next((u for u in await core.list_users()
+                     if str(u["username"]).lower() == name), None)
+        if user is None:
+            user = (await core.create_user(username=name, password_hash="x",
+                                           created_at=now))["row"]
+        await core.create_group(name=access.ADMINS_GROUP, created_at=now)
+        await core.add_group_member(group_name=access.ADMINS_GROUP,
+                                    user_id=user["id"])
+
+    run(seed())
+
+
+def _seed_operator(name: str, owner: str = "daniel") -> str:
+    """Register `name` as a mind holding the operator role, as the hive's
+    role pages do, and return its mind_id."""
+    import time
+
+    from hive_data import core, roles
+
+    async def seed() -> str:
+        now = time.time()
+        mind_id = f"6a1c0000-0000-4000-8000-{(name + '000000000000')[:12]}"
+        await core.upsert_mind(
+            mind_id=mind_id, name=name, gateway_url=f"http://{name}:8420",
+            model="m", harness="claude_cli", registered_at=now,
+            last_seen=now, owner=owner)
+        found = await roles.role_by_slug("operator")
+        role = found or (await roles.create_role("Operator", slug="operator"))["row"]
+        await roles.set_mind_roles(mind_id, [role["id"]])
+        return mind_id
+
+    return run(seed())
+
+
 @pytest.fixture()
 def auth_headers(client: TestClient) -> dict[str, str]:
     from tests.scratch import generate_token
 
+    # Daniel, 1 January 2027, on M2: a training run is triggered by the
+    # administrator from the console, or by an operator mind asked to. The
+    # tests' mind is seeded as an operator, so it stands at the door the
+    # train route opens; the other training routes hold no role.
+    _seed_admin("daniel")
+    _seed_operator("ada")
     raw = run(generate_token("ada"))
     return {"Authorization": f"Bearer {raw}"}
 
@@ -625,3 +675,83 @@ async def test_a_failed_telegram_notice_does_not_log_the_bots_token(
     assert sent is False
     assert token not in caplog.text
     assert "notify_failed" in caplog.text
+
+
+# ----------------------------------------------- who may trigger a run (M2)
+
+
+def test_a_mind_that_is_not_an_operator_is_refused_training(
+    client, fake_cli
+):
+    """Daniel, 1 January 2027, on M2: any other mind asking to train is
+    refused with the reason said plainly, and nothing runs."""
+    from tests.scratch import generate_token
+
+    other = run(generate_token("bilby"))  # a mind of no role at all
+    with _patch_run(fake_cli, {"can_run": True, "blockers": []}):
+        response = client.post(
+            "/training/train",
+            headers={"Authorization": f"Bearer {other}"},
+            json={"train_file": "/x/train.jsonl", "dry_run": True},
+        )
+    assert response.status_code == 403
+    assert "operator" in response.json()["detail"]
+    assert fake_cli["calls"] == []
+
+
+def test_an_operator_mind_triggers_training(client, auth_headers, fake_cli):
+    """The operator mind, asked by the administrator, stands at the door."""
+    with _patch_run(fake_cli, {"can_run": False, "blockers": ["gpu busy"]}):
+        response = client.post(
+            "/training/train", headers=auth_headers,
+            json={"train_file": "/x/train.jsonl"},
+        )
+    assert response.status_code == 200
+    assert "--dry-run" in _args(fake_cli)
+
+
+def test_the_administrator_s_own_key_trains_from_the_console(
+    client, fake_cli
+):
+    """The console's click arrives as the signed-in person's key."""
+    from tests.scratch import generate_person_key
+
+    admin = run(generate_person_key("daniel", admin=True))
+    with _patch_run(fake_cli, {"can_run": False, "blockers": ["gpu busy"]}):
+        response = client.post(
+            "/training/train",
+            headers={"Authorization": f"Bearer {admin}"},
+            json={"train_file": "/x/train.jsonl"},
+        )
+    assert response.status_code == 200
+    assert "--dry-run" in _args(fake_cli)
+
+
+def test_a_run_takes_no_image_of_its_own(client, auth_headers, fake_cli):
+    """Review 887, M2: the run uses the hive's own trainer. A mind naming
+    its own program is refused in plain words, and nothing runs."""
+    with _patch_run(fake_cli, {"can_run": True, "blockers": []}):
+        response = client.post(
+            "/training/train", headers=auth_headers,
+            json={"train_file": "/x/train.jsonl", "dry_run": True,
+                  "image": "a-mind-s-own-trainer:latest"},
+        )
+    assert response.status_code == 403
+    assert "hive's own trainer" in response.json()["detail"]
+    assert fake_cli["calls"] == []
+
+
+def test_a_run_writes_only_into_the_hive_s_own_folder(
+    client, auth_headers, fake_cli
+):
+    """Review 887, M2: a mind naming its own output folder is refused in
+    plain words, and nothing runs."""
+    with _patch_run(fake_cli, {"can_run": True, "blockers": []}):
+        response = client.post(
+            "/training/train", headers=auth_headers,
+            json={"train_file": "/x/train.jsonl", "dry_run": True,
+                  "out_dir": "/data/a-mind-s-own-folder"},
+        )
+    assert response.status_code == 403
+    assert "hive's own folder" in response.json()["detail"]
+    assert fake_cli["calls"] == []
