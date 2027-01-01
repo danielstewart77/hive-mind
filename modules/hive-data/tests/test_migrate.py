@@ -652,7 +652,7 @@ async def test_a_database_without_step_28_refuses_to_verify_rather_than_start_cl
             await connection.close()
 
 
-async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
+async def test_a_database_stopped_before_step_28_is_told_which_step_makes_each_absent_table_and_to_run_migrate_apply():
     """PR 503 Minor 1 (Bob, edges): on a real hive stopped before step 28
     the refusal at startup is the missing-tables one — steps 29 and 30
     follow 28, so no migration path makes the access tables without step
@@ -661,13 +661,13 @@ async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
     the five absent tables and said nothing of the repair. The refusal must
     say the repair beside the naming, in the step 28 message's own words:
     check, then apply, from the hive-comms container (PR 503 nit, Nagatha).
-    And an absent table is not proof of an unapplied step — a table dropped
-    after its step was recorded is absent the same — so the sentence names
-    both causes rather than claiming the first of them always. Driven on a
-    real step-27 database, applied by the migrator itself as a real pre-28
-    hive carries it; the test fails on the refusal that names the tables
-    without the command, or that claims every absent table is an unapplied
-    step, and passes with it."""
+    Story 1149 then weighed the record against each absent table: every one
+    of the five is made by a step this database has not had applied, so the
+    refusal names each table with that one cause and the step behind it,
+    and the two-cause sentence is no longer needed here. Driven on a real
+    step-27 database, applied by the migrator itself as a real pre-28 hive
+    carries it; the test fails on the refusal that names the tables without
+    the command, or without the per-table cause, and passes with them."""
     async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
         every = migrate.steps()
         await migrate.apply(dsn, chosen=[s for s in every if s.version <= 27])
@@ -688,11 +688,320 @@ async def test_a_database_stopped_before_step_28_is_told_to_run_migrate_apply():
            "hive-comms container" in said, (
         f"the refusal names the absent tables and does not say the repair "
         f"in the step 28 message's words: {said}")
-    # The sentence does not claim every absent table is an unapplied step:
-    # a table dropped after its step was recorded is absent the same, and
-    # the refusal names that cause beside the first.
-    assert "dropped after its step" in said, (
-        f"the refusal claims every absent table is an unapplied step: {said}")
+    # Story 1149: each absent table is named with the one cause that is
+    # true for it — its step has not been applied — and the step that makes
+    # it. Every one of the five is made by a step this record does not
+    # hold, so that is the cause the refusal names for each, said once per
+    # step for the tables that step makes.
+    assert "Step 29 (access_grants) makes board.group_access, " \
+           "board.mind_access, board.mind_group_members and " \
+           "board.mind_groups, and this database has not had it applied" \
+        in said, (
+        f"the refusal does not name the one cause and the step for the "
+        f"access tables: {said}")
+    assert "Step 30 (group_roles) makes board.group_roles, and this " \
+           "database has not had it applied" in said, (
+        f"the refusal does not name the one cause and the step for "
+        f"board.group_roles: {said}")
+
+
+async def test_a_table_dropped_after_its_step_was_recorded_is_told_to_check_for_a_backup_or_re_run_the_step():
+    """Story 1149: on a real fully migrated database with board.mind_access
+    dropped by hand, the refusal weighs the migration record against the
+    absent table and names the one cause that is true for it: step 29 is
+    recorded as applied, so the table was removed after its step ran, and
+    apply runs nothing recorded. The repair that cause needs is said beside
+    the naming (Daniel, 31 December 2026): check for a backup taken before
+    the removal — a database dump or a volume snapshot — if the contents
+    mattered, otherwise re-run the step that creates it. Driven on a real
+    database; the test fails on the refusal that names both causes without
+    weighing the record, and passes with the weighed one."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE board.mind_access")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The one true cause for the table, and the step behind it.
+    assert "The record has step 29 (access_grants) applied, and " \
+           "board.mind_access is gone, so it was removed after its step " \
+           "ran" in said, (
+        f"the refusal does not name the one cause that is true for the "
+        f"dropped table: {said}")
+    # The repair that cause needs, in the words Daniel decided.
+    assert "check for a backup taken before the removal — a database dump " \
+           "or a volume snapshot" in said, (
+        f"the refusal does not say to check for a backup: {said}")
+    assert "re-run the step that creates each of them" in said, (
+        f"the refusal does not say to re-run the step: {said}")
+
+
+async def test_a_table_a_pending_step_makes_is_not_called_removed_because_an_adopted_step_is_recorded():
+    """Story 1149, the adoption edge: a database adopted before the record
+    existed holds the baseline's tables, and a step recorded as adopted
+    made no tables — adoption proves only the tables its baseline wanted,
+    and the wanted set leaves out every table a numbered step adds to that
+    schema, so the record cannot prove such a table was ever here, even
+    when the baseline files this test runs did make it. Drop
+    core.session_stops from such a database, with step 17 still pending,
+    and the one cause the record supports is the pending step: the refusal
+    names step 17 and says this database has not had it applied, not that
+    the table was removed, because no recorded step ever made it and the
+    weighing will not name a removal the record cannot prove. Driven on a
+    real adopted database; the test fails on a weighing that calls any
+    recorded step proof the table was here, and passes on the weighed
+    one."""
+    async with claimed_database(ADMIN_DSN, "hive_data_other_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            for path in (SCHEMA_SQL, MEMORY_SCHEMA_SQL, TOOLS_SCHEMA_SQL,
+                         BOARD_SCHEMA_SQL):
+                await connection.execute(path.read_text())
+        finally:
+            await connection.close()
+        every = migrate.steps()
+        # Every step but 17, as a run that stopped at step 17 would leave
+        # the record: the baselines adopted, everything else applied, and
+        # step 17 — which makes session_stops with the baseline — still
+        # pending. (17's own tables are already in the baseline files, so
+        # omitting it from the run leaves nothing else unable to run.)
+        await migrate.apply(dsn,
+                            chosen=[s for s in every if s.version != 17])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    assert "Step 17 (session_watches) makes core.session_stops" in said, (
+        f"the refusal does not name the pending step that makes the table: "
+        f"{said}")
+    assert "and this database has not had it applied" in said, (
+        f"the refusal does not say the step has not been applied: {said}")
+
+
+async def test_a_dropped_table_with_a_pending_step_makes_is_told_apply_brings_it_back_empty():
+    """Story 1149, the interrupted-upgrade edge: a database whose baseline
+    ran — recorded 'ran', not adopted — and whose record stops at step 10,
+    so every numbered step after it is still pending. A table both a
+    baseline and a pending numbered step make (core.session_stops, by
+    steps 1 and 17) was made when the baseline ran, so it being gone is
+    still a removal after its step was recorded — but apply runs the
+    pending step, which makes the table with CREATE TABLE IF NOT EXISTS, so
+    the refusal must not claim apply cannot bring it back. It says apply
+    brings the table back empty and names the pending step, with the
+    backup check beside it if the contents mattered. Driven on a real
+    database recorded through step 10; the test fails on the refusal that
+    says apply will not bring a removed table back in this state, and
+    passes with the weighed one."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn,
+                            chosen=[s for s in every if s.version <= 10])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The cause: the baseline ran and made the table, so it was removed
+    # after its step ran — and the step that ran is named.
+    assert "The record has step 1 (core) applied, and core.session_stops " \
+           "is gone, so it was removed after its step ran" in said, (
+        f"the refusal does not name the one cause that is true for the "
+        f"dropped table: {said}")
+    # The repair that is true in this state: apply runs the pending step,
+    # so it brings the table back empty — not the claim that it cannot.
+    assert "Apply will bring core.session_stops back empty, because step " \
+           "17 (session_watches) is still pending and makes it" in said, (
+        f"the refusal does not tell the operator apply brings the table "
+        f"back: {said}")
+    assert "check for a backup taken before the removal — a database dump " \
+           "or a volume snapshot" in said, (
+        f"the refusal does not say to check for a backup: {said}")
+
+
+async def test_a_table_removed_after_an_adopted_step_is_told_apply_runs_nothing_the_record_holds():
+    """Story 1149, the adopted drop: a database adopted before the record
+    existed holds its baseline's tables, and a step recorded as adopted was
+    recorded without running. A table that adoption held — one no numbered
+    step adds to the schema — and that is now gone was removed after the
+    record was made, and the sentence must not say its step ran, because
+    it did not. The repair said beside it is the one true for a removed
+    table with no pending maker: apply runs nothing the record already
+    holds, so a backup taken before the removal if the contents mattered,
+    otherwise re-running the step that makes it. Driven on a real adopted
+    database; the test fails on the refusal that says the adopted step
+    ran, and passes with the weighed one."""
+    async with claimed_database(ADMIN_DSN, "hive_data_other_") as dsn:
+        connection = await asyncpg.connect(dsn)
+        try:
+            for path in (SCHEMA_SQL, MEMORY_SCHEMA_SQL, TOOLS_SCHEMA_SQL,
+                         BOARD_SCHEMA_SQL):
+                await connection.execute(path.read_text())
+        finally:
+            await connection.close()
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE board.design_notices")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The cause: the step was recorded as adopted, not run, and the table
+    # was removed after the record was made.
+    assert "Step 4 (board) is recorded as adopted, and " \
+           "board.design_notices is gone, so it was removed after the " \
+           "record was made" in said, (
+        f"the refusal does not name the one cause that is true for the "
+        f"adopted drop: {said}")
+    # The repair true for a removed table with no pending maker, naming
+    # the table it is about (PR 510 minor, Nagatha: a sentence naming no
+    # table reads against a table apply brings back).
+    assert "Apply will not bring board.design_notices back, because " \
+           "apply runs nothing the record already holds" in said, (
+        f"the refusal does not name the table apply cannot bring back: "
+        f"{said}")
+    assert "check for a backup taken before the removal — a database dump " \
+           "or a volume snapshot" in said, (
+        f"the refusal does not say to check for a backup: {said}")
+
+
+async def test_a_table_two_steps_made_is_told_by_the_latest_step_that_ran():
+    """Story 1149: core.session_stops is made by the core baseline and by
+    step 17, written to run whether or not the baseline did. On a fully
+    migrated database both steps ran and the table is gone, so it was
+    removed after its step ran — and the step the refusal names is the
+    latest that ran, step 17, not the baseline: it is the step written to
+    run twice, the one safe to re-run (PR 510 minor, Nagatha: no test
+    checked the naming). Driven on a real fully migrated database; the
+    test fails on a weighing that names the earliest step that ran, and
+    passes on the latest."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        await migrate.apply(dsn)
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The latest step that ran is the one named behind the cause.
+    assert "The record has step 17 (session_watches) applied, and " \
+           "core.session_stops is gone, so it was removed after its " \
+           "step ran" in said, (
+        f"the refusal does not name the latest step that ran as the one "
+        f"behind the cause: {said}")
+
+
+async def test_two_dropped_tables_needing_different_repairs_are_each_named_by_their_own():
+    """Story 1149, the mixed drop (PR 510 minor, Nagatha): a database
+    recorded through step 10, with core.session_stops and
+    core.auth_settings dropped by hand. session_stops is made by the
+    baseline that ran and by step 17 still pending, so apply brings it
+    back empty; auth_settings is made by the baseline alone, so apply
+    runs nothing the record holds and the repair is the backup check or
+    the re-run. The shared sentence must name the tables it is about:
+    saying "a removed table" names neither, and reads against the line
+    before it, which says apply brings one of the two back. Driven on a
+    real database recorded through step 10; the test fails on the shared
+    sentence that names no table, and passes with each set named."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn,
+                            chosen=[s for s in every if s.version <= 10])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("DROP TABLE core.session_stops")
+            await connection.execute("DROP TABLE core.auth_settings")
+            with pytest.raises(SchemaMismatch) as caught:
+                await schema.verify(connection)
+        finally:
+            await connection.close()
+    said = str(caught.value)
+    # The table apply brings back is named in that sentence...
+    assert "Apply will bring core.session_stops back empty, because step " \
+           "17 (session_watches) is still pending and makes it" in said, (
+        f"the refusal does not say apply brings session_stops back: "
+        f"{said}")
+    # ...and the table apply cannot bring back is named in the sentence
+    # that says apply cannot — each sentence about its own tables.
+    assert "Apply will not bring core.auth_settings back, because apply " \
+           "runs nothing the record already holds" in said, (
+        f"the refusal does not name the table apply cannot bring back: "
+        f"{said}")
+    assert "If the contents of core.auth_settings mattered, check for a " \
+           "backup taken before the removal" in said, (
+        f"the repair sentence does not name the table it is about: "
+        f"{said}")
+
+
+class _RacingConnection:
+    """A real connection with a concurrent `migrate apply` run on a second
+    connection the moment the missing-tables read returns.
+
+    The wrapper stands in for the database's own timing — which moment an
+    apply commits between verify's reads is the one thing a single
+    connection cannot arrange — and passes every statement through to the
+    connection it wraps unchanged. The code under test is the real verify
+    and the real weighing, called on the real database."""
+
+    def __init__(self, connection, dsn: str) -> None:
+        self._connection = connection
+        self._dsn = dsn
+        self._applied = False
+
+    async def fetch(self, query, *args):
+        rows = await self._connection.fetch(query, *args)
+        await self._race(query)
+        return rows
+
+    async def fetchval(self, query, *args):
+        value = await self._connection.fetchval(query, *args)
+        await self._race(query)
+        return value
+
+    async def _race(self, query: str) -> None:
+        if not self._applied and "information_schema.columns" in query:
+            self._applied = True
+            await migrate.apply(self._dsn)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+async def test_a_table_a_concurrent_apply_made_is_not_named_removed():
+    """Story 1149, the snapshot edge (PR 510 minor, Nagatha): verify reads
+    the tables the database does not have, then the migration record —
+    separate reads — and an apply that commits between the two would get
+    the table it just made named as removed: the record now holds the step
+    that ran and made it, and nothing was removed. The weighing reads the
+    record and re-checks the tables in one snapshot and keys only the
+    names still absent, so a table the apply made is named in no cause and
+    the refusal does not fire on it. Driven on a real step-27 database
+    with a real apply run on a second connection the moment the
+    missing-tables read returns; the test fails on a weighing that trusts
+    the list it was given — which names the five access tables as removed
+    — and passes with the re-check."""
+    async with claimed_database(ADMIN_DSN, "hive_data_test_") as dsn:
+        every = migrate.steps()
+        await migrate.apply(dsn, chosen=[s for s in every if s.version <= 27])
+        connection = await asyncpg.connect(dsn)
+        try:
+            await schema.verify(_RacingConnection(connection, dsn))
+        finally:
+            await connection.close()
 
 
 async def test_verify_runs_to_completion_on_a_fully_migrated_database():
