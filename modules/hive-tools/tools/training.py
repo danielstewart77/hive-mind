@@ -34,10 +34,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from auth_api import RESERVED_HOLDERS, bearer_value
 from auth_api import require_api_token_or_administrator as require_api_token
+from hive_data import access
+from hive_data import roles as hive_roles
 from hitl import hitl_gate
 from tools import training_gpu
 
@@ -65,6 +68,146 @@ OLLAMA_URL = os.environ.get("TRAINING_OLLAMA_URL", "http://host.docker.internal:
 # turns to JSONL. Both are minutes, not seconds, on the live corpus.
 LONG_TIMEOUT_SECONDS = 1_800
 SHORT_TIMEOUT_SECONDS = 120
+
+
+# ------------------------------------------------- who may start a training run
+#
+# Daniel, 1 January 2027 (feature 834, story 1171, requirement 52): a training
+# run, and the step that puts a trained model into service, start for two
+# askers only — an administrator acting as themselves, signed in on the hive
+# site, which is how the training page works; or an operator mind that belongs
+# to an administrator, because Daniel's asking the mind is the approval and the
+# hive does not check that he asked. Any other mind asking to train — a mind of
+# an administrator that is not an operator, an operator mind of a regular user —
+# is refused with the reason put plainly to it. Whether a mind holds the
+# operator role, and whether its owner is an administrator, is read from the
+# hive's one record on this request, so a change to either counts from the next
+# one; if either cannot be established the request is refused and says so.
+
+TRAINING_NOT_FOR_THIS_CALLER = (
+    "a training run is started by an administrator on the hive site, or by an "
+    "operator mind Daniel asked to. This key is neither, so the request was "
+    "refused and nothing ran.")
+TRAINING_MIND_NOT_OPERATOR = (
+    "a training run is started by an administrator on the hive site, or by an "
+    "operator mind Daniel asked to. This mind does not hold the operator role, "
+    "so the request was refused and nothing ran.")
+TRAINING_OPERATOR_OF_A_REGULAR_USER = (
+    "an operator mind that belongs to a regular user is refused, because that "
+    "person's asking is not Daniel's. The request was refused and nothing ran.")
+TRAINING_NO_OWNER = (
+    "this mind has no owner, so there is no one whose asking could start a "
+    "training run. The request was refused and nothing ran.")
+
+
+async def require_training_caller(request: Request) -> str:
+    """The caller dependency for the two routes that start or serve a run.
+
+    An administrator's own key — the console's click — or an operator mind that
+    belongs to an administrator. Read on this request; fail closed.
+    """
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise HTTPException(status_code=401,
+                            detail="Missing or invalid Authorization header")
+    key = await access.key_for(bearer_value(header), service="tools")
+    if key is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked key")
+    if key.role == access.USER_KEY:
+        if (not key.username or key.username in RESERVED_HOLDERS
+                or await access.live_person(key.username) is None):
+            raise HTTPException(status_code=401, detail="Invalid or revoked key")
+        if not await access.person_is_administrator(key.username):
+            raise HTTPException(status_code=403,
+                                detail=TRAINING_NOT_FOR_THIS_CALLER)
+        return key.username
+    if key.role == access.MIND:
+        return await _operator_mind_or_refuse(key.holder)
+    raise HTTPException(status_code=403, detail=TRAINING_NOT_FOR_THIS_CALLER)
+
+
+async def _operator_mind_or_refuse(holder: str) -> str:
+    """An operator mind that belongs to an administrator, or a plain refusal."""
+    try:
+        row = await access.mind_for_name(holder)
+    except Exception:  # noqa: BLE001 - fail closed, said why
+        raise HTTPException(
+            status_code=503,
+            detail="hive-tools could not read whether this mind holds the "
+                   "operator role, so the request is refused") from None
+    if row is None:
+        raise HTTPException(
+            status_code=403,
+            detail="this mind is not registered in the hive, so it cannot be "
+                   "judged an operator. The request was refused and nothing ran.")
+    try:
+        held = await hive_roles.roles_of(str(row.get("mind_id") or ""))
+    except Exception:  # noqa: BLE001 - fail closed, said why
+        raise HTTPException(
+            status_code=503,
+            detail="hive-tools could not read the operator role, so the request "
+                   "is refused") from None
+    if not any(str(r.get("slug") or "") == hive_roles.OPERATOR for r in held):
+        raise HTTPException(status_code=403, detail=TRAINING_MIND_NOT_OPERATOR)
+    owner = str(row.get("owner") or "").strip().lower()
+    if not owner:
+        raise HTTPException(status_code=403, detail=TRAINING_NO_OWNER)
+    try:
+        is_admin = await access.person_is_administrator(owner)
+    except Exception:  # noqa: BLE001 - fail closed, said why
+        raise HTTPException(
+            status_code=503,
+            detail="hive-tools could not read whether this mind's owner is an "
+                   "administrator, so the request is refused") from None
+    if not is_admin:
+        raise HTTPException(status_code=403,
+                            detail=TRAINING_OPERATOR_OF_A_REGULAR_USER)
+    return holder
+
+
+# --------------------------------------------- the hive's own trainer and folder
+#
+# Daniel, 1 January 2027 (feature 834, story 1171, requirement 54): every
+# training run, and the step that turns a trained model into one the hive
+# serves, uses the hive's own training program, and every file and folder it
+# reads or writes lies inside the hive's own training folder. A request that
+# names a different program, or a file or folder outside, is refused whoever
+# sends it, and whichever way it is sent.
+
+TRAINING_REFUSED_PROGRAM = (
+    "a training run uses the hive's own training program; a request names no "
+    "program of its own. The request was refused and nothing ran.")
+TRAINING_REFUSED_FOLDER = (
+    "every file and folder a training run reads or writes lies inside the "
+    "hive's own training folder; this one is outside it. The request was "
+    "refused and nothing ran.")
+
+
+def _training_folder() -> Path:
+    """The hive's own training folder — where the corpus, the ledger and the
+    exported sets live. Read from HIVE_MIND_DIR on each call, so a deployment
+    that names the checkout elsewhere is held to it."""
+    return (Path(HIVE_MIND_DIR) / "data").resolve()
+
+
+def _refuse_a_program_of_its_own(image: str | None) -> None:
+    """A run uses the hive's trainer, which is the default; a request names no
+    program of its own."""
+    if image:
+        raise HTTPException(status_code=403, detail=TRAINING_REFUSED_PROGRAM)
+
+
+def _refuse_a_folder_outside(value: str | None) -> None:
+    """Every named file or folder must lie inside the hive's training folder
+    after links and ``..`` are followed."""
+    if value is None or not str(value).strip():
+        return
+    folder = _training_folder()
+    try:
+        Path(str(value)).resolve().relative_to(folder)
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(status_code=403,
+                            detail=TRAINING_REFUSED_FOLDER) from None
 
 
 def _python_binary() -> str:
@@ -430,10 +573,25 @@ async def training_export(
 @router.post("/train")
 async def training_train(
     body: TrainRequest,
-    caller: str = Depends(hitl_gate("training_train", who=require_api_token)),
+    caller: str = Depends(hitl_gate("training_train", who=require_training_caller)),
 ) -> dict[str, Any]:
     """Plan a fine-tune, or launch one when ``dry_run`` is false."""
     del caller
+    # Daniel, 1 January 2027 (feature 834, story 1171): the run uses the
+    # hive's own trainer and writes only into the hive's own folder, whoever
+    # sends it and whichever way it is sent. The plan-only request (the
+    # default) is held to the same program and folder checks.
+    _refuse_a_program_of_its_own(body.image)
+    _refuse_a_folder_outside(body.train_file)
+    _refuse_a_folder_outside(body.eval_file)
+    out_dir = body.out_dir
+    if out_dir:
+        _refuse_a_folder_outside(out_dir)
+    else:
+        # A request that names no folder does not get one chosen from where
+        # its training file happens to be: the hive's own, named after the
+        # run, is what a run writes into.
+        out_dir = str(_training_folder() / "training_sets" / body.name)
     args = [
         "train",
         "--train-file",
@@ -465,12 +623,9 @@ async def training_train(
         args.append("--no-4bit")
     if body.eval_file:
         args += ["--eval-file", body.eval_file]
-    if body.out_dir:
-        args += ["--out-dir", body.out_dir]
+    args += ["--out-dir", out_dir]
     if body.base_model:
         args += ["--base-model", body.base_model]
-    if body.image:
-        args += ["--image", body.image]
     if body.dry_run:
         args.append("--dry-run")
         # The planner sees a card still holding the voice stack and
@@ -570,10 +725,14 @@ async def training_base_models() -> dict[str, Any]:
 @router.post("/deploy")
 async def training_deploy(
     body: DeployRequest,
-    caller: str = Depends(hitl_gate("training_deploy", who=require_api_token)),
+    caller: str = Depends(hitl_gate("training_deploy", who=require_training_caller)),
 ) -> dict[str, Any]:
     """Serve a trained adapter, or start the merge that will let us."""
     del caller
+    # Daniel, 1 January 2027, 11:13 AM (feature 834, story 1171): putting a
+    # trained model into service follows the same rule as starting a run — the
+    # hive's own program, the hive's own folder, whoever sends it.
+    _refuse_a_folder_outside(body.adapter_dir)
     in_flight = training_gpu.run_in_flight()
     if in_flight:
         # A merge launches a GPU container and an import makes Ollama load
