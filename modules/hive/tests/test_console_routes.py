@@ -510,7 +510,7 @@ def test_edge_mind_bootstrap_validates_input_and_never_includes_credentials(
     assert response.status_code == 200
     body = response.json()
     command = body["command"]
-    assert "hive-edge-minds" in command
+    assert "git clone https://github.com/danielstewart77/hive-external-minds.git hive-edge-minds" in command
     assert "atlas" in command
     assert "--profile standard" in command
     assert body["mind_id"] in command

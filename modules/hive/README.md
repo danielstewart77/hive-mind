@@ -3,7 +3,7 @@
 Control center for the hive mind, served at hive.sparktobloom.com. It manages
 Core Minds, Edge Minds, Capability Nodes, sessions, setup, knowledge, memory,
 and standing rules. Edge Mind deployments use the
-[`hive-edge-minds`](https://github.com/danielstewart77/hive-edge-minds)
+[`hive-external-minds`](https://github.com/danielstewart77/hive-external-minds)
 runtime.
 
 Auth lives in the hive itself — accounts and a signing secret, nothing external — so a cloned hive is self-contained. The terminal site shares
