@@ -204,6 +204,10 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "memory.soul_changes": (
         "id", "node_id", "mind_name", "mind_id", "actor", "reason",
         "before_json", "after_json", "at", "created_at"),
+    "memory.shared_rule_changes": (
+        "id", "memory_id", "mind_id", "kind", "before_content",
+        "after_content", "tier", "data_class", "tags", "source", "at",
+        "announced_at", "announce_error"),
     "memory.schema_types": ("name", "kind", "property_schema", "created_at"),
     "memory.schema_edges": (
         "name", "source_type", "target_type", "attr_schema", "symmetric",
@@ -334,6 +338,7 @@ GENERATED: dict[str, frozenset[str]] = {
     "memory.nodes": frozenset({"id"}),
     "memory.edges": frozenset({"id"}),
     "memory.soul_changes": frozenset({"id"}),
+    "memory.shared_rule_changes": frozenset({"id"}),
 }
 
 

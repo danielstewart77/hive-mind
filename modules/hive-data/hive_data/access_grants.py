@@ -1,8 +1,9 @@
 """Access to one named thing, a record apart from roles (feature 2.52).
 
 An **access** is one named thing a mind may reach. The list is short and
-fixed and lives here: the first and only name is `read-the-board`. The next
-is added to this list, and the record below is built for it.
+fixed and lives here: `read-the-board`, and `change-shared-rules` (feature
+1166), which only an administrator decides and which no group can be given.
+The next is added to this list, and the record below is built for it.
 
 Access sits beside roles and never inside them. Giving a mind an access
 writes nothing to `board.roles`, `board.managed_minds` or `board.mind_roles`
@@ -77,7 +78,27 @@ READ_THE_BOARD = "read-the-board"
 #: The accesses on the hive's list. The first and only name is reading the
 #: board; a name not on this list is refused here, in words, and never
 #: reaches the database. Adding a name is this line and nothing else.
-ACCESSES = (READ_THE_BOARD,)
+#: Changing the hive-wide rules every mind reads into its prompt (feature
+#: 1166): adding one, changing its wording, deleting one. The memory store
+#: asks this record on every attempt.
+CHANGE_SHARED_RULES = "change-shared-rules"
+
+ACCESSES = (READ_THE_BOARD, CHANGE_SHARED_RULES)
+
+#: Accesses only an administrator decides. Everywhere else a mind's owner and
+#: the operator mind decide an access too; for these they are refused, because
+#: the access reaches past the one mind it is given to. The record cannot see
+#: who is asking, so the console's door enforces this and reads the set here.
+ADMINISTRATOR_ONLY = frozenset({CHANGE_SHARED_RULES})
+
+#: Accesses that are one mind's single decision and nothing else: a group
+#: cannot be given one, and belonging to a group never confers one. A group
+#: grant reaches every mind that joins later, which is not a decision anybody
+#: made about that mind.
+SINGLE_ONLY = frozenset({CHANGE_SHARED_RULES})
+
+#: What a group may be given.
+GROUP_ACCESSES = tuple(a for a in ACCESSES if a not in SINGLE_ONLY)
 
 #: The two states a single decision can be in. "None" is not a state a row
 #: holds: no row is the third state, and clearing a decision is the delete.
@@ -327,6 +348,10 @@ async def give_group_access(group_id: int, access: str, *,
     """
     gid = int(group_id)
     acc = _access(access)
+    if acc in SINGLE_ONLY:
+        raise ValueRefused(
+            f"{acc} is given to one mind at a time, on that mind's page, "
+            "and never to a group.")
     now = time.time() if at is None else at
 
     async def _write(u: Unit) -> None:
@@ -603,6 +628,9 @@ async def access_of(mind_id: str, access: str, *,
         return {"mind_id": mind, "access": acc, "taken_away": True,
                 "given": False, "groups": [], "has": False}
     given = state == GIVEN
+    if acc in SINGLE_ONLY:
+        # Never through a group, even were a row to exist for one.
+        groups = []
     return {"mind_id": mind, "access": acc, "taken_away": False,
             "given": given, "groups": groups,
             "has": given or bool(groups)}

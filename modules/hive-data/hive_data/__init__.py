@@ -56,6 +56,7 @@ from .errors import (
 from . import graph
 from . import memory
 from . import roles
+from . import shared_rules
 from . import staff
 from . import tools
 from . import watches

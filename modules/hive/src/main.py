@@ -5790,6 +5790,32 @@ def _access_may_act(actor: dict, mind: dict) -> None:
     raise HTTPException(status_code=404, detail="No such mind.")
 
 
+def _access_is_administrators(access: str) -> bool:
+    return access in hive_data.access_grants.ADMINISTRATOR_ONLY
+
+
+def _access_may_decide(actor: dict, access: str) -> bool:
+    """Whether this actor decides this access at all. Most are the owner's,
+    an administrator's and the operator mind's alike; a few reach past the
+    one mind they are given to and are an administrator's alone."""
+    if not _access_is_administrators(access):
+        return True
+    return bool("user" in actor and actor["user"].get("is_admin"))
+
+
+def _access_administrators_only(actor: dict, access: str) -> None:
+    """Refuse a decision on an administrator-only access from anyone else
+    (feature 1166): the mind's owner who is not an administrator, and the
+    operator mind, which would otherwise be granting a right to itself."""
+    if _access_may_decide(actor, access):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(f"Only an administrator gives or takes away {access}. "
+                "It reaches past this one Mind: it decides what every Mind "
+                "on the hive is told."))
+
+
 def _group_id(value: str) -> int:
     try:
         return int(str(value))
@@ -5871,6 +5897,10 @@ async def api_mind_access(mind_id: str, actor: dict = Depends(access_actor)):
                and bool(answer["given"] or answer["groups"] or opening))
         accesses.append({
             "access": name,
+            # Whether the one asking may give or take this access away: the
+            # page offers the buttons only where the answer is yes.
+            "administrators_only": _access_is_administrators(name),
+            "may_decide": _access_may_decide(actor, name),
             "has": has,
             "given": answer["given"],
             "taken_away": answer["taken_away"],
@@ -5908,6 +5938,7 @@ async def api_set_mind_access(mind_id: str, access: str, body: dict,
             detail="decision must be 'given' or 'taken-away'")
     mind = await _access_mind(mind_id)
     _access_may_act(actor, mind)
+    _access_administrators_only(actor, access)
     try:
         if decision == "given":
             await store.access_give(str(mind["mind_id"]), access)
@@ -5928,6 +5959,7 @@ async def api_clear_mind_access(mind_id: str, access: str,
     roles and groups give. A mind with no decision has nothing to clear."""
     mind = await _access_mind(mind_id)
     _access_may_act(actor, mind)
+    _access_administrators_only(actor, access)
     try:
         await store.access_clear(str(mind["mind_id"]), access)
     except ValueRefused as exc:
@@ -5964,7 +5996,9 @@ async def api_access_groups(actor: dict = Depends(access_actor)):
                       for r in await store.access_group_roles(group["id"])],
         })
     return {"groups": groups,
-            "accesses": list(hive_data.access_grants.ACCESSES)}
+            # What a group may be given: an access that is one mind's single
+            # decision is not on this list and is refused if asked for.
+            "accesses": list(hive_data.access_grants.GROUP_ACCESSES)}
 
 
 @app.post("/api/access/groups")

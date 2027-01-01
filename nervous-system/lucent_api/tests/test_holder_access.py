@@ -393,18 +393,6 @@ async def test_an_unrecognised_value_writes_nothing(hive, inspector):
 
 
 @pytest.mark.asyncio
-async def test_a_mind_may_write_the_shared_sentinel(hive, inspector):
-    content = unique("a hive-wide standing rule")
-
-    memory_id = await hive.stored(hive.skippy_token, content,
-                                  mind_id=ha.SHARED)
-
-    assert (await inspector.fetchval(
-        'SELECT "mind_id" FROM memory.memories WHERE "id" = $1',
-        memory_id)) == ha.SHARED
-
-
-@pytest.mark.asyncio
 async def test_a_listing_shows_the_callers_own_mind_and_the_shared_rules(
     hive
 ):
@@ -416,7 +404,9 @@ async def test_a_listing_shows_the_callers_own_mind_and_the_shared_rules(
     rule = unique("everybodys rule")
     theirs = unique("arnolds own")
     await hive.stored(hive.skippy_token, own)
-    await hive.stored(hive.skippy_token, rule, mind_id=ha.SHARED)
+    # Filed by the gateway's service key: a mind adds a hive-wide rule only
+    # with the right to (feature 1166, `test_shared_rules_right.py`).
+    await hive.stored(hive.comms_token, rule, mind_id=ha.SHARED)
     await hive.stored(hive.arnold_token, theirs)
 
     entries = await hive.listing(hive.skippy_token)
@@ -558,7 +548,7 @@ async def test_a_mind_cannot_change_a_hive_wide_rule(hive, inspector):
     reassigning or deleting one is a mind editing the hive's behaviour, and
     a kid's box should not be able to."""
     content = unique("a hive-wide rule")
-    rule = await hive.stored(hive.skippy_token, content, mind_id=ha.SHARED)
+    rule = await hive.stored(hive.comms_token, content, mind_id=ha.SHARED)
 
     changed = await hive.client.put(
         f"/memory/{rule}", headers=hive.h(hive.arnold_token),

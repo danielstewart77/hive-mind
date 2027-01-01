@@ -23,9 +23,10 @@ import pytest
 import pytest_asyncio
 
 import hive_data
+from hive_data import migrate
 from hive_data.testing import claimed_database
 
-from .conftest import ADMIN_DSN, NO_SERVER, _SCHEMA_DIR
+from .conftest import ADMIN_DSN, NO_SERVER
 
 
 @pytest_asyncio.fixture
@@ -34,12 +35,13 @@ async def unseeded_dsn():
     if not ADMIN_DSN:
         pytest.skip(NO_SERVER)
     async with claimed_database(ADMIN_DSN, "lucent_test_") as dsn:
-        target = await asyncpg.connect(dsn)
-        try:
-            await target.execute((_SCHEMA_DIR / "core.sql").read_text())
-            await target.execute((_SCHEMA_DIR / "memory.sql").read_text())
-        finally:
-            await target.close()
+        # Through the migration, as an install applies it: the store checks
+        # at opening for every `memory` table it names, and one of them
+        # (the record of shared rule changes, step 31) is added by a
+        # numbered step rather than by the baseline files. No step seeds
+        # the type registry, which is what this test depends on and what
+        # its first assertion checks.
+        await migrate.apply(dsn)
         yield dsn
 
 

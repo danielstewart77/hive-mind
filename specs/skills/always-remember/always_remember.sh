@@ -59,6 +59,23 @@ LUCENT_EXIT=$?
 ENTRY_ID=$(printf '%s' "$LUCENT_RESP" | jq -r '.id // ""' 2>/dev/null)
 
 if [ $LUCENT_EXIT -ne 0 ] || [ -z "$ENTRY_ID" ] || [ "$ENTRY_ID" = "null" ]; then
+    # The store's own sentence is the reason. A mind adding a shared rule
+    # without the right to change shared rules is refused in words (an
+    # administrator gives the right on the mind's page in the console), and
+    # a rule that is already there is not a failed write.
+    REFUSAL=$(printf '%s' "$LUCENT_RESP" | jq -r '.detail // .error // ""' 2>/dev/null)
+    EXISTING=$(printf '%s' "$LUCENT_RESP" | jq -r 'if .deduped then "\(.existing_id) (similarity \(.score))" else "" end' 2>/dev/null)
+    if [ -n "$EXISTING" ]; then
+        # Similar is not the same: "always X" and "never X" read alike to
+        # the comparison. Say what was found and leave the judgement to
+        # whoever reads it.
+        echo "NOT WRITTEN: a rule this similar already exists (scope=$SCOPE): rule $EXISTING. Read it, then reword this one or change that one."
+        exit 1
+    fi
+    if [ -n "$REFUSAL" ]; then
+        echo "FAIL: the memory store refused the write (scope=$SCOPE): $REFUSAL"
+        exit 1
+    fi
     echo "FAIL: lucent write failed (curl exit $LUCENT_EXIT)"
     printf '%s\n' "$LUCENT_RESP"
     exit 1

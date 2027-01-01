@@ -374,3 +374,36 @@ async def test_access_of_reads_the_decision_and_the_groups_in_one_statement(conn
     assert answer["has"] is True
     assert answer["taken_away"] is False
     assert [g["id"] for g in answer["groups"]] == [gid]
+
+
+# ---- the right to change shared rules (feature 1166) ----------------------
+
+
+async def test_the_right_to_change_shared_rules_is_one_minds_and_never_a_groups(connected, inspector):
+    """Requirement 10: the right is given to one mind at a time. A group is
+    refused it in words, and a mind does not come to hold it by belonging to
+    a group, even where a row says the group has it."""
+    right = access_grants.CHANGE_SHARED_RULES
+    group = await access_grants.create_group(f"Rule Writers {_tag()}")
+    gid = group["row"]["id"]
+    member = f"mind-{_tag()}"
+    alone = f"mind-{_tag()}"
+    await access_grants.add_member(gid, member)
+
+    with pytest.raises(ValueRefused) as refused:
+        await access_grants.give_group_access(gid, right)
+    assert "never to a group" in str(refused.value)
+    assert await access_grants.group_accesses(gid) == []
+
+    # A row written past the module, as an older release or a hand might.
+    await inspector.execute(
+        "INSERT INTO board.group_access (group_id, access, given_at) "
+        "VALUES ($1, $2, 1.0)", gid, right)
+    through_the_group = await access_grants.access_of(member, right)
+    assert through_the_group["has"] is False
+    assert through_the_group["groups"] == []
+
+    await access_grants.give_access(alone, right)
+    assert (await access_grants.access_of(alone, right))["has"] is True
+    await access_grants.take_access_away(alone, right)
+    assert (await access_grants.access_of(alone, right))["has"] is False
