@@ -177,11 +177,14 @@ services:
       - /usr/src/app/modules:ro
       - /usr/src/app/.git/modules:ro
     volumes:
-      - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
       # environment block below, never from them.
+      # The mount is read-only: a compromised bot or voice server runs the
+      # hive's code but cannot rewrite the code other containers run
+      # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       - whisper-cache:/home/hivemind/.cache
@@ -236,11 +239,14 @@ services:
       - /usr/src/app/modules:ro
       - /usr/src/app/.git/modules:ro
     volumes:
-      - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
       # environment block below, never from them.
+      # The mount is read-only: a compromised bot or voice server runs the
+      # hive's code but cannot rewrite the code other containers run
+      # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       - kokoro-cache:/home/hivemind/.cache
@@ -285,11 +291,14 @@ services:
     init: true
     working_dir: /usr/src/app
     volumes:
-      - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
       # environment block below, never from them.
+      # The mount is read-only: a compromised bot or voice server runs the
+      # hive's code but cannot rewrite the code other containers run
+      # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
@@ -403,11 +412,14 @@ services:
     init: true
     working_dir: /usr/src/app
     volumes:
-      - ${HOST_PROJECT_DIR:-.}:/usr/src/app
+      - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
       # environment block below, never from them.
+      # The mount is read-only: a compromised bot or voice server runs the
+      # hive's code but cannot rewrite the code other containers run
+      # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude

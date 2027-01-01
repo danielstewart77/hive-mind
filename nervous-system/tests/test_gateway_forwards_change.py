@@ -263,16 +263,19 @@ def _scope(world, key, mind, method="POST"):
         json={"mind_name": mind, "secret_keys": ["SOME_SECRET"]})
 
 
-def test_secret_scopes_are_granted_by_the_minds_owner_or_an_administrator_and_by_no_mind(world) -> None:
-    """The secret scope routes take a person's own key: the owner of the mind
-    or an administrator. A mind's key (even the mind's own), another person
-    and a service are refused."""
-    assert _scope(world, KEYS["daniel"], "alpha").status_code == 200
+def test_secret_scopes_are_granted_by_an_administrator_and_by_no_mind_or_owner(world) -> None:
+    """The secret scope routes take an administrator's own key and nothing
+    else (review 887, J4): the keyring holds the hive's secrets and
+    `GET /secrets/{key}` serves the value to the scoped mind's container, so
+    a person who is not an administrator grants nothing — not even to a mind
+    they own. A mind's key (even the mind's own), another person, a service
+    and the owner of the mind are all refused."""
     assert _scope(world, KEYS["root"], "other").status_code == 200
-    assert _scope(world, KEYS["daniel"], "alpha", method="DELETE").status_code == 200
-    for refused in (_scope(world, KEYS["sloan"], "alpha"),
+    assert _scope(world, KEYS["root"], "alpha", method="DELETE").status_code == 200
+    for refused in (_scope(world, KEYS["daniel"], "alpha"),
+                    _scope(world, KEYS["daniel"], "other"),
+                    _scope(world, KEYS["sloan"], "alpha"),
                     _scope(world, KEYS["alpha"], "alpha"),
                     _scope(world, KEYS["ops"], "beta"),
-                    _scope(world, KEYS["bot"], "alpha"),
-                    _scope(world, KEYS["daniel"], "other")):
+                    _scope(world, KEYS["bot"], "alpha")):
         assert refused.status_code in (401, 404)

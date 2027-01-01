@@ -252,7 +252,13 @@ def create_endpoint():
     namespace = {
         "sessions": sessions, "JSONResponse": JSONResponse,
         "_caller": lambda request: "test",
-        "user_access": SimpleNamespace(owns_mind=AsyncMock(return_value=True)),
+        # `holder_keys` None is "any caller": these tests map spawn failures,
+        # so the surface-binding check a mind's key gets (review 887, J3) is
+        # not the one under test and is held open here.
+        "user_access": SimpleNamespace(
+            owns_mind=AsyncMock(return_value=True),
+            holder_keys=AsyncMock(return_value=None),
+            mind_is_named_in=lambda keys, mind: True),
         "_caller_reaches_mind": AsyncMock(return_value=True),
         "surface_claims": SimpleNamespace(sender_reaches=AsyncMock(return_value=True)),
     }
