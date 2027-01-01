@@ -113,6 +113,30 @@ async def lifespan(app: FastAPI):
         await hive_data.close(drain_timeout=5.0)
         raise
     for msg in pending:
+        # Feature 834, requirement 51: the rule is applied again at the moment
+        # a waiting message is delivered, messages sent again after a restart
+        # included. One that no longer passes is marked refused, wakes nobody,
+        # and its sender can read why off the message row.
+        try:
+            allowed, reason = await _cross_owner_message_allows(
+                msg["from_mind"], msg["to_mind"])
+        except Exception:  # noqa: BLE001 - a failed check refuses, never passes
+            log.warning("broker: cross-owner check failed for a waiting "
+                        "message; it was not woken", exc_info=True)
+            continue
+        if not allowed:
+            try:
+                await broker.update_message_status(
+                    msg["id"], "refused", response_error=reason)
+            except Exception:  # noqa: BLE001 - never silent, never fatal
+                log.warning("broker: a refused waiting message could not be "
+                            "marked refused", exc_info=True)
+            log_event(log, "broker.message.refused_on_delivery",
+                      message_id=msg["id"],
+                      conversation_id=msg["conversation_id"],
+                      from_mind=msg["from_mind"], to_mind=msg["to_mind"],
+                      reason=reason)
+            continue
         asyncio.create_task(broker.wakeup_and_collect(
             session_mgr,
             message_id=msg["id"],
@@ -3312,17 +3336,39 @@ async def broker_post_message(body: BrokerMessageRequest, request: Request):
     # and a mind holder may only name itself.
     if not await _names_own_mind(_caller(request), body.from_mind):
         return JSONResponse({"error": "Mind not found"}, status_code=404)
-    person = _caller(request)
-    if person.role == user_access.USER_KEY and not person.sees_everything():
+    caller = _caller(request)
+    # Daniel, 1 January 2027 (feature 834, requirement 48): a mind may message,
+    # and so wake, a mind that belongs to another person only when the sending
+    # mind belongs to a hive administrator. The sender is judged by the key it
+    # presents, never by the name the request gives itself.
+    if caller.role not in (user_access.MIND, user_access.USER_KEY):
+        # A key that stands for no person — a service holder, the machinery's
+        # own credential — posts no inter-mind message. The sending mind's own
+        # key or a person's own key posts, and nothing else.
+        return JSONResponse(
+            {"error": "a message between minds is sent with the sending mind's "
+                      "own key or a person's own key; this key stands for no "
+                      "person"},
+            status_code=403,
+        )
+    if caller.role == user_access.USER_KEY and not caller.sees_everything():
         # A person who is not an administrator writes only to a mind they own.
         target = await core.get_mind_by_id_or_name(str(body.to_mind or ""))
-        if target is None or not await user_access.caller_may_change(person, dict(target)):
+        if target is None or not await user_access.caller_may_change(caller, dict(target)):
             return JSONResponse({"error": "Mind not found"}, status_code=404)
     if not await _mind_exists(body.to_mind):
         return JSONResponse(
             {"error": f"Mind '{body.to_mind}' not found in broker.minds. Register via POST /broker/minds."},
             status_code=404,
         )
+    if caller.role == user_access.MIND:
+        allowed, reason = await _cross_owner_message_allows(
+            caller.holder, body.to_mind)
+        if not allowed:
+            log_event(log, "broker.message.refused_cross_owner",
+                      from_mind=body.from_mind, to_mind=body.to_mind,
+                      reason=reason)
+            return JSONResponse({"error": reason}, status_code=403)
 
     message_id = body.message_id or str(uuid.uuid4())
     # Whose request this is: the person the posting credential belongs to, not
@@ -3383,6 +3429,65 @@ async def _sender_owner(caller, from_mind: str) -> str:
 
         return admin_credential_owner()
     return user_access.normalize_username(caller.username)
+
+
+async def _cross_owner_message_allows(sender_mind: object,
+                                      to_mind: object) -> tuple[bool, str]:
+    """Whether a message from one mind to another may be delivered.
+
+    Feature 834, requirement 48, Daniel 1 January 2027: a mind may message,
+    and so wake, a mind that belongs to another person only when the sending
+    mind belongs to a hive administrator. Two minds of one person message each
+    other as they always have. A mind with no owner recorded can neither send
+    to nor be reached by another person's mind. Who is an administrator, and
+    who owns each mind, is read here on every call — the hive database's
+    administrators, the same record a person's changes to minds are judged by
+    — so a change counts from the next message with no restart.
+
+    The sender is judged on the mind it presents or the row a waiting message
+    carries, never on a name the request gives itself. Returns
+    ``(allowed, reason)``: ``reason`` is plain words for the sender when the
+    message is refused, and empty when it is allowed. A lookup that fails
+    refuses the message and says the lookup failed; it never lets it through.
+    """
+    sender_key = str(sender_mind or "").strip()
+    receiver_key = str(to_mind or "").strip()
+    if not sender_key:
+        return False, ("the mind sending this message could not be established, "
+                       "so it was not delivered and no mind was woken")
+    sender_row = await core.get_mind_by_id_or_name(sender_key)
+    if sender_row is None:
+        # The sender is not a registered mind — an inbound text's gateway, a
+        # service, the machinery. The rule is about minds messaging minds and
+        # does not reach it; it is delivered as it always has been.
+        return True, ""
+    receiver_row = await core.get_mind_by_id_or_name(receiver_key)
+    if (receiver_row is not None
+            and str(receiver_row.get("mind_id")) == str(sender_row.get("mind_id"))):
+        # A mind waking itself has no other mind to reach across.
+        return True, ""
+    sender_owner = user_access.normalize_username(sender_row.get("owner"))
+    receiver_owner = user_access.normalize_username((receiver_row or {}).get("owner"))
+    if not sender_owner or not receiver_owner:
+        return False, (
+            "the owner of one of the two minds could not be established, so "
+            "this message was not delivered and no mind was woken")
+    if sender_owner == receiver_owner:
+        return True, ""
+    try:
+        is_admin = await user_access.person_is_administrator(sender_owner)
+    except Exception:  # noqa: BLE001 - a failed lookup refuses, never passes
+        log.warning("admins group could not be read on a message; the message "
+                    "was refused", exc_info=True)
+        return False, (
+            "who is a hive administrator could not be read from the hive "
+            "database, so this message was refused")
+    if is_admin:
+        return True, ""
+    return False, (
+        "only a hive administrator's minds may message a mind that belongs to "
+        "another person; the owner of the mind sending this is not a hive "
+        "administrator, so it was not delivered and no mind was woken")
 
 
 async def _readable_conversation(request: Request, conversation_id: str) -> list[dict] | None:

@@ -326,7 +326,12 @@ def _registered_kid(app_client) -> dict:
     kid = _a_kids_credential()
     app_client.post("/broker/minds", headers=kid, json=_registration(
         mind_id="arnold", name="arnold", gateway_url="http://192.168.5.64:8433"))
-    app_client.post("/broker/minds", json=_registration(owner="daniel"))
+    # The recipient is the sender's own person's mind. Feature 834, story
+    # 1170: a mind messages a mind of another person only when the sending
+    # mind belongs to a hive administrator, so these tests — which are about
+    # what a message records, not about who may send it — keep the two minds
+    # of one person.
+    app_client.post("/broker/minds", json=_registration(owner="sloan"))
     return kid
 
 
