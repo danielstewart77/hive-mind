@@ -75,9 +75,13 @@ _REFUSALS: tuple[tuple[type[BaseException], int], ...] = (
 #: Refusals about the store's own machinery. Their text names the database's
 #: host, port, role or schema, which no caller of this route is owed: a mind
 #: holding any key would read it. The full text goes to this service's log.
+#: The floors are in it too (review 887, m5): a bare `WriteRejected` carries
+#: raw Postgres text — a role, a table — and any kind added to `hive_data`
+#: later arrives as its base until it is named.
 _INFRASTRUCTURE = (
     hive_data.Unreachable, hive_data.CredentialRefused, hive_data.DatabaseMissing,
     hive_data.NotConfigured, hive_data.SchemaMismatch,
+    hive_data.WriteRejected, hive_data.HiveDataError,
 )
 
 
@@ -97,14 +101,17 @@ async def _answered(work: Any) -> Any:
     The exception's own message is the body, because `hive_data` writes
     refusals as sentences that name the rule and the remedy — and a hook
     logging a status line plus that sentence is the only record anybody
-    reads when a nightly write stops landing.
+    reads when a nightly write stops landing. The store's own machinery is
+    the exception to that, judged on the matched entry's own kind: the narrow
+    constraint kinds keep their sentences, and a refusal whose text is the
+    database's — a role, a table, a host — goes to the log (review 887, m5).
     """
     try:
         return await work
     except hive_data.HiveDataError as exc:
         for kind, code in _REFUSALS:
             if isinstance(exc, kind):
-                if isinstance(exc, _INFRASTRUCTURE):
+                if kind in _INFRASTRUCTURE:
                     raise _infrastructure_refusal(exc, code) from exc
                 raise HTTPException(code, str(exc)) from exc
         raise _infrastructure_refusal(exc, 500) from exc

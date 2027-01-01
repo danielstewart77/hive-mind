@@ -12,7 +12,12 @@ from tests.scratch import RawSQL
 async def test_hitl_gate_mode_off_passes_through(db_conn: RawSQL) -> None:
     from hitl import _check_hitl
 
-    # No setting row means default "off"
+    # A setting row saying "off" is a decision the gate honours.
+    db_conn.execute(
+        "INSERT INTO tool_hitl_settings (tool_name, mode) VALUES (?, ?)",
+        ("calendar_list_events", "off"),
+    )
+    db_conn.commit()
     result = await _check_hitl("calendar_list_events", "ada")
     assert result == "ada"
 
@@ -90,13 +95,19 @@ async def test_hitl_gate_mode_sudo_with_expired_grant_creates_request(
         await _check_hitl("browser_navigate", "ada")
 
 
-async def test_hitl_gate_no_setting_defaults_to_off(
-    db_conn: RawSQL,
-) -> None:
+async def test_hitl_gate_no_setting_row_refuses_the_call(
+        db_conn: RawSQL) -> None:
+    """Review 887, minor: a gate with no setting row used to let the call
+    through, so a deleted row — or a seed that failed — left the gated tools
+    with no approval at all. The gate fails closed and says so."""
+    from fastapi import HTTPException
+
     from hitl import _check_hitl
 
-    result = await _check_hitl("nonexistent_tool", "ada")
-    assert result == "ada"
+    with pytest.raises(HTTPException) as caught:
+        await _check_hitl("nonexistent_tool", "ada")
+
+    assert caught.value.status_code == 503
 
 
 async def test_hitl_request_has_uuid_id(db_conn: RawSQL) -> None:

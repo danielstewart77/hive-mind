@@ -131,6 +131,20 @@ def test_rename_is_held_for_approval_then_runs_as_the_same_call_and_requires_idl
 
     async def scenario():
         from tests.held import an_app, bearer, the_waiting_request
+        from hive_data import core
+        # The registry, as the hive keeps it: the Mind being renamed and the
+        # Mind whose key asks, one owner — the reservation is the owner's
+        # own (review 887, minor: the route holds the caller to the Mind).
+        now = time.time()
+        await core.upsert_mind(
+            mind_id='uuid-original', name='original',
+            gateway_url='http://original:8420', model='model-kept',
+            harness='claude_cli', registered_at=now, last_seen=now,
+            owner='daniel')
+        await core.upsert_mind(
+            mind_id='uuid-ada', name='ada', gateway_url='http://ada:8420',
+            model='model-kept', harness='claude_cli', registered_at=now,
+            last_seen=now, owner='daniel')
         _, client = await an_app()
         caller = bearer(await generate_token('ada'))
         approved_by = bearer(await generate_person_key('daniel', admin=True))
@@ -160,6 +174,87 @@ def test_rename_is_held_for_approval_then_runs_as_the_same_call_and_requires_idl
     run(scenario())
     assert (project / 'minds/original/data/conversation.json').read_bytes() == b'original is user-authored content\x00'
     assert not (project / 'minds/renamed').exists()
+
+
+def test_a_person_who_does_not_own_the_mind_cannot_reserve_its_rename(
+        project, monkeypatch, db_conn):
+    """Review 887, minor: the reserve route held the caller to no Mind at
+    all — any valid key reserved any Mind's rename. It holds the caller to
+    the Mind's owner now, and an administrator reaches any."""
+    import time
+    from hive_data import core
+    from tests.scratch import generate_person_key, run
+    from tests.held import an_app, bearer
+
+    monkeypatch.setenv('HIVE_RENAME_PROJECT_DIR', str(project))
+
+    async def scenario():
+        now = time.time()
+        await core.upsert_mind(
+            mind_id='uuid-original', name='original',
+            gateway_url='http://original:8420', model='model-kept',
+            harness='claude_cli', registered_at=now, last_seen=now,
+            owner='daniel')
+        _, client = await an_app()
+        params = {'path': str(project)}
+        body = {'operation_id': 'op-stranger', 'mind_id': 'uuid-kept',
+                'old': 'original', 'new': 'renamed'}
+
+        stranger = bearer(await generate_person_key('sloan'))
+        refused = await client.post('/docker/mind-renames/reserve',
+                                    params=params, headers=stranger, json=body)
+        assert refused.status_code == 403
+
+        # The owner's own key reserves it, and nothing was reserved by the
+        # stranger's refusal.
+        owner = bearer(await generate_person_key('daniel'))
+        reserved = await client.post('/docker/mind-renames/reserve',
+                                     params=params, headers=owner,
+                                     json={'operation_id': 'op-owner',
+                                           'mind_id': 'uuid-kept',
+                                           'old': 'original',
+                                           'new': 'renamed'})
+        assert reserved.status_code == 200
+
+    run(scenario())
+
+
+def test_a_link_that_leaves_the_folder_is_neither_copied_nor_undone(tmp_path):
+    """Review 887, minor: the backup followed a link out of the mind's
+    folder and copied what it reached, and the undo unlinked an absent
+    path without asking whether it was the mind's own. A link that leads
+    out reaches something shared: it is left as it is."""
+    from tools import mind_rename
+
+    root = tmp_path / 'hive'
+    source = root / 'minds' / 'original'
+    (source / '.dsh').mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    shared = outside / 'settings.json'
+    shared.write_text('shared, and not the mind\'s')
+    (source / '.dsh' / 'hooks.json').symlink_to(shared)
+
+    directory = mind_rename._directory(root, 'op-link')
+    directory.mkdir(parents=True, exist_ok=True)
+    operation = {'operation_id': 'op-link', 'old': 'original',
+                 'new': 'renamed', 'stage': 'reserved'}
+
+    mind_rename._keep_start_files(source, directory, operation)
+    # Nothing of the shared file was copied into the rename's folder...
+    assert not (directory / 'start-files' / '.dsh' / 'hooks.json').exists()
+    assert '.dsh/hooks.json' not in operation['start_files']['present']
+    # ...and the link is still the mind's own.
+    assert (source / '.dsh' / 'hooks.json').is_symlink()
+
+    # The undo does not touch a path reached through a link out either: an
+    # absent path that is now a link leaving the folder stays, and the file
+    # it reaches is untouched.
+    operation['start_files'] = {'present': [], 'absent': ['.dsh/hooks.json'],
+                                'seen': {}}
+    mind_rename._put_back_start_files(source, directory, operation)
+    assert (source / '.dsh' / 'hooks.json').is_symlink()
+    assert shared.read_text() == 'shared, and not the mind\'s'
 
 
 # --- a failed rename leaves the mind running; the stack validates without the approver file (story 892) ---

@@ -13,13 +13,37 @@ import subprocess
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 import yaml
-from hive_data import core
+from hive_data import access, core
 
+import store
+from auth_api import bearer_value
 from auth_api import require_api_token_or_person as require_api_token
 from tools.docker_ops import docker_mutate_gate
 from tools import rename_names
 
 router = APIRouter(prefix='/docker/mind-renames', tags=['docker'])
+
+
+async def _calls_the_mind_their_own(request: Request, mind: str) -> bool:
+    """Whether this caller owns the Mind whose rename is being reserved:
+    the person it belongs to, or an administrator; a mind's key, a mind of
+    the same owner or an administrator's. Any valid key used to reserve any
+    Mind's rename (review 887, minor), and a Mind with no owner in the
+    registry is nobody's to reserve."""
+    owner = await store.mind_owner(mind)
+    if not owner:
+        return False
+    header = request.headers.get("Authorization", "")
+    key = (await access.key_for(bearer_value(header))
+           if header.startswith("Bearer ") else None)
+    if key is None or not key.holder:
+        return False
+    if key.role == access.USER_KEY:
+        return (str(key.username).strip().lower() == owner
+                or await access.person_is_administrator(key.username))
+    caller_owner = await store.mind_owner(str(key.holder))
+    return (caller_owner == owner
+            or await access.person_is_administrator(str(caller_owner or "")))
 
 
 def _name(value):
@@ -171,8 +195,11 @@ KEY_MOUNT = '/run/mind-key'
 #: The files a start of the mind merges its own entries into (the hook file
 #: and the Claude and Codex settings). Their contents are kept before the
 #: rename moves anything and put back by the undo, or the file is removed
-#: again when the start made it. A link is followed, as the role code does:
-#: what is kept and put back is the file the link leads to.
+#: again when the start made it. A link is followed while it leads inside
+#: the mind's folder, as the role code does: what is kept and put back is
+#: the file the link leads to. A link that leads out reaches something
+#: shared and is left as it is, not copied and not touched (review 887,
+#: minor).
 START_FILES = ('.dsh/hooks.json', '.claude/settings.json', '.codex/config.toml')
 #: Where the undo looks, after putting those back, for any other file a start wrote that still
 #: names the new folder: every folder of the mind that holds files it reads or runs (see
@@ -186,15 +213,17 @@ def _start_tree(source):
 
 
 def _keep_start_files(source, directory, operation):
-    """Before the rename: copy each of START_FILES that is a file (or a link to
-    one), and note which files of the start folders are there, so
-    the undo can tell a file the start made from one that was always there.
-    The copies are removed when the rename ends."""
+    """Before the rename: copy each of START_FILES that is a file inside the
+    mind's folder (or a link leading to one), and note which files of the
+    start folders are there, so the undo can tell a file the start made from
+    one that was always there. A link leading out of the folder is left as
+    it is: nothing of what it reaches is copied or changed (review 887,
+    minor). The copies are removed when the rename ends."""
     present, absent = [], []
     for relative in START_FILES:
         original = source / relative
         backup = directory / 'start-files' / relative
-        if original.is_file():
+        if original.is_file() and _inside(source, original, operation):
             if not backup.exists():
                 backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 shutil.copyfile(original, backup)
@@ -202,7 +231,7 @@ def _keep_start_files(source, directory, operation):
             present.append(relative)
         elif not os.path.lexists(original):
             absent.append(relative)
-        # a link that leads nowhere is left as it is: nothing to keep or remove
+        # a link that leads nowhere, or out of the folder, is left as it is
     seen = {}
     for path in _start_tree(source):
         try:
@@ -265,6 +294,11 @@ def _put_back_start_files(source, directory, operation):
             target.write_bytes(wanted)
     for relative in kept['absent']:
         target = source / relative
+        # The same line the put-back above holds: a path reached through a
+        # link that leaves the folder is not the mind's own to remove, and
+        # the undo does not touch it (review 887, minor).
+        if not _inside(source, target, operation):
+            continue
         if target.is_file() or target.is_symlink():
             target.unlink()
 
@@ -712,6 +746,10 @@ def owned(root, operation_id, caller):
 async def reserve_route(request: Request, path: str = Query(...), caller=Depends(require_api_token)):
     body = await request.json()
     root = project(path)
+    if not await _calls_the_mind_their_own(request, str(body.get('old') or '')):
+        raise HTTPException(
+            403, 'Only the owner of the Mind, or an administrator, may '
+                 'reserve its rename')
     try:
         with locked(root, 'reservations'):
             return reserve(root, str(body['operation_id']), str(body['mind_id']), str(body['old']), str(body['new']), caller)

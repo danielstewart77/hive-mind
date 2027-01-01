@@ -113,7 +113,10 @@ async def _replace(key=NEW):
     return await holder_credentials.replace_mind_key("ada", "daniel", ADA_ID, key)
 
 
-async def test_a_replaced_key_is_refused_by_all_three_services_on_the_next_request_and_bobs_keeps_working(hive):
+async def test_a_replaced_key_is_refused_by_the_gateway_and_the_memory_store_on_the_next_request_and_bobs_keeps_working(hive):
+    """The tools' end of the same claim is covered where the tools app runs:
+    `modules/hive-tools/tests/api/test_one_record_of_keys.py` probes the
+    replaced key against the real tools (review 887, minor)."""
     assert await hive.status(OLD) == {"comms": 200, "lucent": 200}
 
     result = await _replace()

@@ -182,7 +182,16 @@ async def _gate(
     row = await store.setting(tool_name)
 
     if row is None:
-        return caller_mind
+        # Fail closed. A gate whose setting row is gone — a seed that never
+        # ran, a row deleted by hand — is no gate that lets itself off: the
+        # call is refused in plain words rather than carried through without
+        # the approval the tool is gated for (review 887, minor).
+        raise HTTPException(
+            status_code=503,
+            detail=(f"the approval setting for {tool_name} is not in the "
+                    "store, so this call cannot be gated and is refused. "
+                    "The settings are seeded at startup; check the tools "
+                    "service and the store's tool_hitl_settings rows."))
 
     mode = row["mode"]
 

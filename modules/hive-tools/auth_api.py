@@ -66,8 +66,12 @@ async def validate_token(raw_token: str) -> str | None:
     """The holder (a mind) a presented key belongs to, read from the one
     record of keys on this request, or None for an unknown or cut-off key."""
     key = await access.key_for(raw_token, service="tools")
-    if key is None or key.role == access.USER_KEY:
-        # A person's own key is for administrator actions, never a tool call.
+    if key is None or key.role != access.MIND:
+        # A person's own key is for administrator actions, never a tool call;
+        # a service key is the machinery's value, and a role nobody named is
+        # no holder's — every one of these tools is a mind's call, so only a
+        # mind's key answers here (review 887, minor). A mind not yet moved
+        # to its one key still answers: its old tools key resolves as a mind.
         return None
     return key.holder
 

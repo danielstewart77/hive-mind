@@ -315,6 +315,10 @@ def _summarise(rows: list[dict[str, Any]]) -> str:
 CREDENTIAL_GROUPS: list[dict[str, Any]] = [
     {
         "key": "comms_admin_bearer_token",
+        # The last four of an administrator credential or the shared
+        # tools token are never shown, on this page or anywhere else it is
+        # read back (review 887, nit).
+        "preview": False,
         "label": "Hive Comms admin token",
         "rotatable": False,
         "manual_reason": (
@@ -334,6 +338,10 @@ CREDENTIAL_GROUPS: list[dict[str, Any]] = [
     },
     {
         "key": "lucent_admin_bearer_token",
+        # The last four of an administrator credential or the shared
+        # tools token are never shown, on this page or anywhere else it is
+        # read back (review 887, nit).
+        "preview": False,
         "label": "Lucent admin token",
         "rotatable": False,
         "manual_reason": (
@@ -349,6 +357,10 @@ CREDENTIAL_GROUPS: list[dict[str, Any]] = [
     },
     {
         "key": "hive_tools_token",
+        # The last four of an administrator credential or the shared
+        # tools token are never shown, on this page or anywhere else it is
+        # read back (review 887, nit).
+        "preview": False,
         "label": "Hive Tools API token",
         "rotatable": False,
         "manual_reason": (
@@ -636,7 +648,8 @@ def _group_status(group: dict[str, Any]) -> dict[str, Any]:
                     "env_key": env_key,
                     "present": bool(value),
                     "unreadable": unreadable,
-                    "preview": _redact(value),
+                    "preview": (_redact(value)
+                                if group.get("preview", True) else None),
                 }
             )
         in_sync = len(values_seen) <= 1 and not blank_seen and not unreadable_seen

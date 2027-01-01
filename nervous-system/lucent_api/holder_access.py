@@ -307,7 +307,13 @@ async def credential_for_token(token: str) -> Caller | None:
     key = await access.key_for(token, service="memory")
     if key is None or key.role == access.USER_KEY:
         return None
-    role = key.role if key.role in ROLES else SERVICE
+    if key.role not in ROLES:
+        # A credential whose role is not one of the three names no holder:
+        # treating an unknown role as a service reads every mind's memory,
+        # the widest hole a mis-recorded row could open (review 887, minor).
+        # Refused rather than guessed at.
+        return None
+    role = key.role
     mind_id = ""
     if role == MIND:
         known = await core.get_mind_by_id_or_name(key.holder)
