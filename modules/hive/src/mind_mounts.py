@@ -637,12 +637,17 @@ class WritableRefused(ValueError):
 #: The same list as PROTECTED_IN_CHECKOUT and PROTECTED_IN_DEV in
 #: tools/stateless/mind_mounts/mind_mounts.py, where each entry says how it was
 #: found; a test keeps the two equal. Paths are relative to the hive-mind
-#: checkout and to the Dev folder.
+#: checkout and to the Dev folder. The console's own source, the gateway and
+#: the core library are on the list because the console and the gateway run
+#: from this bind mount: a mind given a writable folder that holds the
+#: checkout could edit the code they run, and that code holds every key
+#: (review 887, J6).
 PROTECTED_IN_CHECKOUT = (
     "docker-compose*.yml", "docker-compose*.yaml",
     "compose.yaml", "compose.yml", "compose.override.yml", "compose.override.yaml",
     "modules/*/docker-compose*.yml",
-    "minds/*/container", "modules/hive-tools", "installer", "scripts",
+    "minds/*/container", "modules/hive-tools", "modules/hive/src",
+    "nervous-system", "core", "installer", "scripts",
     "tools/stateless/mind_mounts", "tools/stateless/release_record",
     "tools/stateless/key_migration", "tools/stateless/stash_recreate",
     ".git", ".gitmodules", "pre-push*",
@@ -754,7 +759,19 @@ MASK_OPTIONS = "size=1k,mode=0"
 #: mask there when it creates a mind, and a folder save never takes it away.
 IMAGE_TOOLS_MASK = f"/usr/src/app/{TOOLS_SOURCE}:{MASK_OPTIONS}"
 
-_MASK_RE = re.compile(r"^(?P<path>/\S*" + re.escape(TOOLS_SOURCE) + r"):" + re.escape(MASK_OPTIONS) + r"$")
+#: The secret places of the checkout that no folder grant brings into a mind,
+#: read-only included (review 887, J6): the install's settings file, the
+#: gateway's own, and the shared keyring. A file is masked with /dev/null laid
+#: over it — a tmpfs cannot land on a file — and a folder with an empty tmpfs,
+#: as the example stack and the check program both do.
+SECRET_FILES_IN_CHECKOUT = (".env", "nervous-system/.env")
+SECRET_FOLDERS_IN_CHECKOUT = ("data/keyring",)
+SECRET_IN_CHECKOUT = SECRET_FILES_IN_CHECKOUT + SECRET_FOLDERS_IN_CHECKOUT
+
+_MASK_RE = re.compile(
+    r"^(?P<path>/\S*(?:" + "|".join(re.escape(p) for p in
+                                     (TOOLS_SOURCE, *SECRET_FOLDERS_IN_CHECKOUT)) +
+    r")):" + re.escape(MASK_OPTIONS) + r"$")
 
 #: Variables whose value is a copy of the hive-mind checkout's root.
 _CHECKOUT_VARS = ("HOST_PROJECT_DIR", "HOST_CODE_DIR")
@@ -834,9 +851,83 @@ def required_masks(specs: list[str], env_file: Path | None = None) -> list[str]:
     return masks
 
 
+def _secret_places(var: str, env_file: Path | None) -> list[tuple[str, str]]:
+    """The checkout's secret places that exist, each as the pair
+    (checkout-relative path, path below what ``${var}`` names). Raises when a
+    declared root's variable is not set, which is a refusal and never a
+    guess, as ``_tools_below`` is. A root whose checkout sits somewhere else
+    brings no secret in, so it lists none."""
+    if var in _CHECKOUT_VARS:
+        prefix = ""
+    else:
+        root = _root_for_var(var)
+        if root is None:
+            return []
+        checkout = _checkout_rel(var, env_file)
+        if checkout is None:
+            base = _host_value(root.compose_var, env_file)
+            if not base:
+                raise ValueError(
+                    f"{root.label} is mounted through ${{{root.compose_var}}}, which is not "
+                    "set, so this console cannot tell where the checkout's secrets sit in "
+                    "it to hide them")
+            return []
+        prefix = "" if checkout == "." else checkout
+    base = Path(hive_mind_project_path())
+    found: list[tuple[str, str]] = []
+    for secret in SECRET_IN_CHECKOUT:
+        if (base / secret).exists():
+            found.append((secret, posixpath.normpath(
+                posixpath.join(prefix, secret)) if prefix else secret))
+    return found
+
+
+def required_secret_masks(
+    specs: list[str], env_file: Path | None = None
+) -> tuple[list[str], list[str]]:
+    """The masks that hide the checkout's secret places in a mind that has
+    these mounts: one at each container path where a mount would bring one in.
+    Returns the tmpfs entries (for the folders) and the /dev/null binds (for
+    the files, which a tmpfs cannot land on).
+
+    A grant of any kind is held to it, read-only included (review 887, J6) —
+    the harm is a folder granted for work that happens to hold the checkout.
+    A grant whose own folder is a secret place is an administrator's explicit
+    act and is left as it was asked."""
+    tmpfs: list[str] = []
+    binds: list[str] = []
+    for spec in specs:
+        parts = _split_spec(spec)
+        match = _SOURCE_RE.fullmatch(parts[0]) if parts else None
+        if not match:
+            continue
+        places = _secret_places(match.group("var"), env_file)
+        if not places:
+            continue
+        rel = posixpath.normpath((match.group("rel") or "").strip("/") or ".")
+        target = parts[1].rstrip("/")
+        for secret, place in places:
+            if rel != "." and not place.startswith(rel + "/"):
+                continue  # a folder beside it, not above it
+            if place == rel:
+                continue  # the grant is the secret place itself
+            rest = place if rel == "." else place[len(rel) + 1:]
+            container = f"{target}/{rest}"
+            if secret in SECRET_FOLDERS_IN_CHECKOUT:
+                entry = f"{container}:{MASK_OPTIONS}"
+                if entry not in tmpfs:
+                    tmpfs.append(entry)
+            else:
+                entry = f"/dev/null:{container}:ro"
+                if entry not in binds:
+                    binds.append(entry)
+    return tmpfs, binds
+
+
 def _apply_masks(lines: list[str], name: str, wanted: list[str]) -> list[str]:
-    """The fragment's lines with the tools-source masks it needs and no others:
-    only entries this control wrote are touched."""
+    """The fragment's lines with the masks this control owns — the tools'
+    source and the secret folders — as it needs them and no others: only
+    entries this control wrote are touched."""
     block = _list_block(lines, name, "tmpfs")
     if block is None:
         if not wanted:
@@ -1000,8 +1091,10 @@ def save_mounts(
     # not own included, and applied on every save, so a Mind made before this
     # existed gets it the next time its folders are saved.
     after_specs = [spec for spec in infrastructure] + wanted
-    candidate_lines = _apply_masks(candidate_lines, target.service,
-                                   required_masks(after_specs, target.env_file))
+    secret_tmpfs, secret_binds = required_secret_masks(after_specs, target.env_file)
+    candidate_lines = _apply_masks(
+        candidate_lines, target.service,
+        required_masks(after_specs, target.env_file) + secret_tmpfs)
     # What an operator runs is laid over, read-only, on every writable folder above
     # it, unless the mind holds the operator role. Entries already there are kept.
     overlays: list[str] = []
@@ -1015,6 +1108,19 @@ def save_mounts(
             while at > v_start and not candidate_lines[at - 1].strip():
                 at -= 1
             candidate_lines[at:at] = [f"{v_indent}- {o}{newline}" for o in overlays]
+    # The secret files a grant brings in are masked with /dev/null laid over
+    # them, whatever the grant's kind (review 887, J6). Entries already there
+    # are kept; the bind is infrastructure, so a save never rewrites or drops
+    # one it did not write.
+    have_specs = set(after_specs)
+    have_specs.update(overlays)
+    binds = [b for b in secret_binds if b not in have_specs]
+    if binds:
+        v_start, v_end, v_indent = _volume_block(candidate_lines, target.service)
+        at = v_end
+        while at > v_start and not candidate_lines[at - 1].strip():
+            at -= 1
+        candidate_lines[at:at] = [f"{v_indent}- {b}{newline}" for b in binds]
     candidate = "".join(candidate_lines)
 
     try:

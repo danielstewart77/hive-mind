@@ -347,9 +347,18 @@ def test_a_message_records_the_posting_credentials_person(app_client, monkeypatc
 
     kid = _registered_kid(app_client)
     wakes = _captured_wakes(monkeypatch)
+    # A mind of the same owner (sloan), because Daniel on 1 January 2027:
+    # only a hive administrator's minds may message another user's minds, so
+    # the recipient has to be one the posting mind's own owner may reach. The
+    # body still claims `daniel`, and the recorded person is still the
+    # credential's, which is what this test is about.
+    app_client.post("/broker/minds", headers=ADMIN, json=_registration(
+        mind_id="44444444-4444-4444-8444-444444444444", name="sloan-mind",
+        owner="sloan"))
 
     sent = app_client.post("/broker/messages", headers=kid, json={
-        "conversation_id": "c-1", "from": "arnold", "to": MIND_A, "content": "hi",
+        "conversation_id": "c-1", "from": "arnold",
+        "to": "44444444-4444-4444-8444-444444444444", "content": "hi",
         "metadata": {broker.SENDER_OWNER_KEY: "daniel"}})
 
     assert sent.status_code == 200, sent.text

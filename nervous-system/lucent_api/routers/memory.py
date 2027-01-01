@@ -346,7 +346,7 @@ async def _refuse_unless_owned(
         raise HTTPException(
             403,
             "a hive-wide rule is not one mind's to change; "
-            "use an admin credential",
+            "an administrator's own key removes it",
         )
     if allowed is not None and provenance not in allowed:
         raise HTTPException(404, "Memory not found")

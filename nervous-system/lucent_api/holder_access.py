@@ -339,6 +339,30 @@ async def resolve_caller(token: str) -> Caller:
 #: the hive site draws for them. Nothing else of the graph or of memory.
 PERSON_GRAPH_READ = ("GET", "/graph/data")
 
+#: The memory router's prefix. The one class of route an administrator's own
+#: person key opens here — see `_admin_person_caller` and review 887, J8.
+MEMORY_ROUTE_PREFIX = "/memory"
+
+
+async def _admin_person_caller(token: str) -> Caller | None:
+    """The caller for an administrator's own person key, or None for every
+    other key: a person who is not an administrator, a mind, a service, an
+    unknown one.
+
+    What an administrator does on the memory routes is done with the
+    administrator's own person key — this module has said so from the start —
+    and a hive-wide standing rule has to be removable by someone: the shared
+    rule's own refusal sends the caller to an admin credential, and a rule
+    that nobody can delete is a rule nobody can fix (review 887, J8). A mind
+    may write `shared`; that is a separate question (M13) and this answers
+    none of it — it only gives the administrator the removal the refusal
+    already promises."""
+    key = await access.administrator_for(token)
+    if key is None:
+        return None
+    return Caller(holder=key.holder, username=key.username, role=PERSON,
+                  is_admin=True)
+
 
 async def _person_graph_caller(token: str) -> Caller | None:
     """The caller for a person's own key on the graph picture: their own graph,
@@ -386,6 +410,9 @@ async def require_holder(authorization: str = Header(default=""),
     if (not caller.recognised and request is not None
             and (request.method, request.url.path) == PERSON_GRAPH_READ):
         caller = await _person_graph_caller(token) or caller
+    if (not caller.recognised and request is not None
+            and request.url.path.startswith(MEMORY_ROUTE_PREFIX)):
+        caller = await _admin_person_caller(token) or caller
     if not caller.recognised:
         raise HTTPException(401, "Invalid token")
     return caller

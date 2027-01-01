@@ -35,7 +35,7 @@ from hive_data import memory as hd_memory
 
 from lucent_api import holder_access as ha
 from lucent_api import lucent_memory
-from lucent_api.tests.conftest import put_credential, unique
+from lucent_api.tests.conftest import an_administrator, put_credential, unique
 
 ADMIN_TOKEN = "lucent-admin-credential"  # secret-guard: allow
 
@@ -806,3 +806,48 @@ async def test_a_graph_route_needs_a_credential(hive, inspector):
     assert answer.status_code == 401, answer.text
     assert (await inspector.fetchval(
         'SELECT count(*) FROM memory.nodes WHERE "name" = $1', name)) == 0
+
+
+# ---- the shared rule's removal (review 887, J8) ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_hive_wide_rule_is_removable_by_an_administrators_own_key(hive, inspector):
+    """A mind may write a hive-wide standing rule and every mind reads it,
+    but nobody was able to remove one: the memory routes took no
+    administrator credential, the shared rule's refusal named one that could
+    not be used on that route, and a rule that cannot be deleted cannot be
+    fixed. An administrator's own person key is what this module has always
+    said an administrator acts with; it removes the rule, and the mind that
+    wrote it still cannot."""
+    rule = unique("a standing rule")
+    stored = await hive.stored(hive.skippy_token, rule,
+                               mind_id="shared", tier="standing",
+                               source="always-remember")
+
+    # The mind that wrote it, a sibling of the same owner, and another
+    # person's mind are all refused.
+    for token in (hive.skippy_token, hive.mordecai_token, hive.arnold_token):
+        answer = await hive.client.request(
+            "DELETE", f"/memory/{stored}", headers=hive.h(token))
+        assert answer.status_code == 403, answer.text
+    assert (await inspector.fetchval(
+        "SELECT count(*) FROM memory.memories WHERE id = $1", stored)) == 1
+
+    person, key = await an_administrator()
+    answer = await hive.client.request(
+        "DELETE", f"/memory/{stored}", headers=hive.h(key))
+    assert answer.status_code == 200, answer.text
+    assert (await inspector.fetchval(
+        "SELECT count(*) FROM memory.memories WHERE id = $1", stored)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_person_who_is_not_an_administrator_is_still_refused_the_memory_routes(hive):
+    """The administrator's own key opens the memory routes so a shared rule
+    can be removed; a person who is not an administrator opens nothing."""
+    person, key = await an_administrator(admin=False)
+
+    answer = await hive.client.get("/memory/list", headers=hive.h(key))
+
+    assert answer.status_code == 401, answer.text
