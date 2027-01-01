@@ -67,3 +67,31 @@ def test_a_minds_key_recorded_once_is_accepted_by_the_memory_store_and_the_tools
 
     assert _memory_store_status(key) == 401
     assert _tools_status(tools_client, key) == 401
+
+
+def test_a_replaced_key_is_refused_by_the_memory_store_and_the_tools_from_the_next_request(
+    tools_client: TestClient,
+) -> None:
+    """Review 887, minor: the console's replacement test claimed all three
+    services and probed two. This is the tools' own end of that claim. A
+    replacement writes the one record once — the same holder, a new value —
+    and all three services read it on every request, so the old key is
+    refused at the memory store and the tools on their very next request,
+    and the new key works. The record is written with the write the hive
+    site makes (`core.upsert_credential`)."""
+    old = "ada-replaced-old-key-0123456789"
+    new = "ada-replaced-new-key-0123456789"
+    run(core.upsert_credential(
+        holder="ada", username="daniel", role="mind",
+        token_sha=access.digest(old), created_at=time.time(), revoked_at=None))
+    assert _memory_store_status(old) == 200
+    assert _tools_status(tools_client, old) == 404
+
+    run(core.upsert_credential(
+        holder="ada", username="daniel", role="mind",
+        token_sha=access.digest(new), created_at=time.time(), revoked_at=None))
+
+    assert _memory_store_status(old) == 401
+    assert _tools_status(tools_client, old) == 401
+    assert _memory_store_status(new) == 200
+    assert _tools_status(tools_client, new) == 404

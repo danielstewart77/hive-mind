@@ -30,7 +30,10 @@ services:
     # and its request is closed at the next start; nothing is replayed.
     stop_grace_period: 30s
     ports:
-      - "9421:9421"
+      # Loopback only: this service holds the host's Docker socket, and the
+      # bare-metal callers the port exists for run on this host (review 887,
+      # minor). Every interface used to serve it to the LAN.
+      - "127.0.0.1:9421:9421"
     volumes:
       # Read-only, and read by one thing only: `carry_over.py`, which the
       # operator runs once to carry the administrator's old Google and

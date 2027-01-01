@@ -833,7 +833,13 @@ async def notify_owner(message: str) -> bool:
             )
             response.raise_for_status()
     except httpx.HTTPError as exc:
-        log.warning("training.gpu.notify_failed error=%s", exc)
+        # The exception's text carries the request URL, and the URL carries
+        # the bot token in its path (review 887, minor): the failure is said
+        # by its kind and, when there is one, the reply's status — never by
+        # its message.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        log.warning("training.gpu.notify_failed error_type=%s status=%s",
+                    type(exc).__name__, status if status is not None else "none")
         return False
     return True
 

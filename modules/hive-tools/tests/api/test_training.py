@@ -580,3 +580,48 @@ def test_both_triggers_take_the_same_guarded_path(
             "/training/train", json=_train_body(name="console-run"), headers=auth_headers
         )
     assert agent_call.status_code == console_call.status_code == 409
+
+
+# ----------------------------------------------- a failed notice says no token
+
+
+async def test_a_failed_telegram_notice_does_not_log_the_bots_token(
+    monkeypatch, caplog
+):
+    """Review 887, minor: httpx's error text carries the request URL, and
+    the URL carries the bot token in its path. The failure is said by its
+    kind and status, never by its message. The transport is where the
+    process stops being ours, so it is the stand-in."""
+    import asyncio
+    import logging
+
+    import httpx
+
+    from tools import training_gpu
+
+    token = "123456789:AA-fake-token-value-for-the-log"  # secret-guard: allow
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", token)
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "42")
+
+    class _Unreachable:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, **_kw):
+            # What httpx's own errors say: the URL, token and all.
+            raise httpx.ConnectError(f"error connecting to {url}")
+
+    monkeypatch.setattr(training_gpu.httpx, "AsyncClient", _Unreachable)
+
+    with caplog.at_level(logging.WARNING, logger="training.gpu"):
+        sent = await training_gpu.notify_owner("the voice server is down")
+
+    assert sent is False
+    assert token not in caplog.text
+    assert "notify_failed" in caplog.text

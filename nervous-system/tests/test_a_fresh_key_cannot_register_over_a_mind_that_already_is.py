@@ -89,6 +89,19 @@ def test_a_fresh_key_cannot_take_another_minds_mind_id_as_its_name(gateway):
     assert rows[0]["n"] == 0
 
 
+def test_a_fresh_key_cannot_take_another_minds_mind_id_in_another_case(gateway):
+    """Review 887, nit: the takeover check matched `mind_id` case-sensitively,
+    so a fresh key could be given a second row a case away from a victim's,
+    answering a lookup meant for it."""
+    http = gateway
+    refused = _register(http, KIDBOX_KEY,
+                        {"mind_id": ADA.upper(), "name": "kidbox"})
+    assert refused.status_code == 403, refused.text
+    rows = asyncio.run(fetch(
+        "SELECT count(*) AS n FROM core.minds WHERE owner = 'kid'"))
+    assert rows[0]["n"] == 0
+
+
 def test_a_fresh_key_still_registers_itself(gateway):
     """The fix holds the line at another mind's identity: a key registering
     its own new row under its own name still lands."""

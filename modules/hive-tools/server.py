@@ -11,7 +11,13 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import auth_api
-from auth_api import may_decide, require_api_token_or_person, require_person
+from auth_api import (
+    bearer_value,
+    may_decide,
+    require_api_token_or_person,
+    require_person,
+)
+from hive_data import access
 import store
 from hitl import (
     HITLRefused,
@@ -29,6 +35,22 @@ from schemas import HITLRespondRequest
 from tools.docker_ops import BlockedProjectError
 
 log = configure_logging("hive-tools")
+
+async def _record_is_the_callers_to_read(
+    request: Request, caller: str, row: dict
+) -> bool:
+    """Whether this caller may read a HITL request's record: the mind that
+    asked it, on its own record, or a person who may decide it. Judged on
+    the presented key's own role, so a person is never read as the mind a
+    username happens to match (review 887, minor)."""
+    header = request.headers.get("Authorization", "")
+    key = (await access.key_for(bearer_value(header))
+           if header.startswith("Bearer ") else None)
+    if key is not None and key.role == access.MIND:
+        return (str(key.holder).strip().lower()
+                == str(row.get("caller_mind") or "").strip().lower())
+    return await may_decide(caller, str(row.get("caller_mind") or ""))
+
 
 def create_app() -> FastAPI:
     """Application factory."""
@@ -145,13 +167,21 @@ def create_app() -> FastAPI:
     @app.get("/hitl/{request_id}")
     async def hitl_status(
         request_id: str,
+        request: Request,
         caller: str = Depends(require_api_token_or_person),
     ) -> Any:
         """A request's record: who asked, for what, when, and who decided it.
         The call itself is answered on the connection that made it; this is
-        only the record. The content of the call is not in it."""
+        only the record. The content of the call is not in it.
+
+        The record belongs to the mind that asked and to the persons who may
+        decide it; every other key is told nothing of it, in the words an
+        absent row gets, so ids cannot be walked for what other minds are
+        asking (review 887, minor)."""
         row = await store.request(request_id)
         if row is None:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        if not await _record_is_the_callers_to_read(request, caller, row):
             return JSONResponse({"detail": "Not found"}, status_code=404)
         status = effective_status(row, int(time.time()))
         answer = {
@@ -276,9 +306,13 @@ def create_app() -> FastAPI:
         from tools.mind_rename import router as rename_router
         app.include_router(rename_router)
     except ImportError as exc:
-        cause = (f"mind rename is not available in this tools image: {exc}. "
-                 "Rebuild the tools image (docker compose build hive-tools), do not just restart it")
-        log.error("hive-tools rename routes missing: %s", cause)
+        cause = ("mind rename is not available in this tools image. "
+                 "Rebuild the tools image (docker compose build hive-tools), "
+                 "do not just restart it")
+        # The exception's own text — which module is missing — goes to the
+        # log, not into a body this unauthenticated route answers to any
+        # caller (review 887, nit).
+        log.error("hive-tools rename routes missing: %s", exc)
 
         @app.api_route("/docker/mind-renames/{rest:path}", methods=["GET", "POST"])
         async def rename_unavailable(rest: str) -> JSONResponse:
