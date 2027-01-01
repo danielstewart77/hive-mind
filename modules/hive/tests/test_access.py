@@ -531,3 +531,80 @@ def test_giving_and_taking_an_access_through_the_route_leaves_the_minds_containe
     assert calls == ["reader"], (
         "the spy is not wired to the attach the roles save calls, so the "
         "empty record above proves nothing: " + repr(calls))
+
+
+# ---- the right to change shared rules (feature 1166) ----------------------
+
+
+def test_only_an_administrator_gives_takes_away_and_clears_the_right_to_change_shared_rules(monkeypatch):
+    """Requirements 1 and 9: an administrator grants and withdraws the right
+    on the mind's page, and no mind holds it until then. The mind's owner
+    who is not an administrator, and the operator mind, are refused: the
+    right decides what every mind on the hive is told."""
+    right = "change-shared-rules"
+    a_mind_with_a_key("nobody-presents-this", name="writer", owner="sloan")
+    a_mind_with_a_key("an-operators-key", name="operator-mind", owner="daniel")
+    give_role("operator-mind", "operator")
+    daniel = _client(monkeypatch, admin=True)
+    sloan = _client(monkeypatch, admin=False, username="sloan")
+    operator = {"Authorization": "Bearer an-operators-key"}
+    bare = TestClient(main_mod.app)
+
+    def entry(client, **kw):
+        shown = client.get("/api/minds/id-writer/access", **kw).json()
+        return next(a for a in shown["accesses"] if a["access"] == right)
+
+    assert entry(daniel)["has"] is False
+    assert entry(daniel)["may_decide"] is True
+    assert entry(sloan)["may_decide"] is False
+    assert entry(bare, headers=operator)["may_decide"] is False
+
+    by_owner = sloan.put(f"/api/minds/id-writer/access/{right}",
+                         json={"decision": "given"})
+    by_operator = bare.put(f"/api/minds/id-writer/access/{right}",
+                           json={"decision": "given"}, headers=operator)
+    by_operator_to_itself = bare.put(
+        f"/api/minds/id-operator-mind/access/{right}",
+        json={"decision": "given"}, headers=operator)
+    for refused in (by_owner, by_operator, by_operator_to_itself):
+        assert refused.status_code == 403, refused.text
+        assert "Only an administrator" in refused.json()["detail"]
+    assert entry(daniel)["has"] is False
+
+    granted = daniel.put(f"/api/minds/id-writer/access/{right}",
+                         json={"decision": "given"})
+    assert granted.status_code == 200, granted.text
+    assert entry(daniel)["has"] is True
+
+    # The owner cannot undo it either way, though they undo any other access.
+    assert sloan.put(f"/api/minds/id-writer/access/{right}",
+                     json={"decision": "taken-away"}).status_code == 403
+    assert sloan.delete(f"/api/minds/id-writer/access/{right}").status_code == 403
+    assert entry(daniel)["has"] is True
+
+    withdrawn = daniel.delete(f"/api/minds/id-writer/access/{right}")
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert entry(daniel)["has"] is False
+
+
+def test_a_group_cannot_be_given_the_right_to_change_shared_rules(monkeypatch):
+    """Requirement 10: the right is never a group's. The groups page does
+    not offer it, and asking for it is refused with the reason."""
+    right = "change-shared-rules"
+    a_mind_with_a_key("nobody-presents-this", name="member", owner="daniel")
+    daniel = _client(monkeypatch, admin=True)
+    gid = _group(daniel, "Rule Writers")
+    joined = daniel.post(f"/api/access/groups/{gid}/members",
+                         json={"mind_id": "id-member"})
+    assert joined.status_code == 200, joined.text
+
+    offered = daniel.get("/api/access/groups").json()["accesses"]
+    refused = daniel.post(f"/api/access/groups/{gid}/access",
+                          json={"access": right})
+
+    assert right not in offered
+    assert "read-the-board" in offered
+    assert refused.status_code == 400, refused.text
+    assert "never to a group" in refused.json()["detail"]
+    shown = daniel.get("/api/minds/id-member/access").json()
+    assert next(a for a in shown["accesses"] if a["access"] == right)["has"] is False

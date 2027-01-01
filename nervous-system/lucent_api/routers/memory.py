@@ -9,6 +9,7 @@ name and read every mind's memories. See `lucent_api.holder_access`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -230,6 +231,32 @@ async def memory_recent_decayed(
     )
 
 
+@router.get("/shared-changes")
+async def memory_shared_changes(
+    caller: Caller = Depends(require_holder),
+    memory_id: int | None = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+) -> Any:
+    """The record of minds' changes to the hive-wide rules, newest first
+    (feature 1166): which mind, when, what kind of change, and the wording
+    before and after. A deleted rule is put back by adding it again from its
+    row here.
+
+    Read by a mind that holds the right to change shared rules, and by a
+    service. Any other mind is refused: the record holds wording that has
+    since been deleted from what every mind reads.
+    """
+    from hive_data import shared_rules
+
+    if caller.role == MIND:
+        await _require_shared_right(caller)
+    elif not caller.may_act_for_another_mind:
+        raise HTTPException(403, "this credential does not read the record "
+                                 "of shared rule changes")
+    rows = await _answered(shared_rules.changes(limit=limit, memory_id=memory_id))
+    return {"changes": rows}
+
+
 @router.post("/retrieve")
 async def memory_retrieve(
     body: RetrieveBody, caller: Caller = Depends(require_holder)
@@ -297,10 +324,117 @@ async def _retrieve_answer(body: RetrieveBody, caller: Caller) -> Any:
     )
 
 
+#: What a mind is told when it reaches for a hive-wide rule without the right.
+NO_RIGHT = (
+    "a hive-wide rule is not this mind's to change: it has not been given "
+    "the right to change shared rules. An administrator gives it on the "
+    "mind's page in the console."
+)
+
+
+async def _require_shared_right(caller: Caller) -> str:
+    """The id a mind's change to a hive-wide rule is recorded under, or a
+    refusal (feature 1166).
+
+    Asked of the access record on every attempt and never remembered, so a
+    right taken away is gone on the mind's next request. Keyed by the id the
+    store resolved the caller to: a mind it could not resolve has no right,
+    whatever its holder name matches. A record that cannot be read refuses
+    the attempt and says so — "could not find out" is never "yes".
+    """
+    mind_id = str(caller.mind_id or "").strip()
+    if not mind_id:
+        raise HTTPException(
+            403,
+            "a hive-wide rule is not this mind's to change: the memory store "
+            f"could not tell which mind {caller.holder!r} is, so it holds no "
+            "right to change shared rules.")
+    from hive_data import access_grants
+
+    try:
+        answer = await access_grants.access_of(
+            mind_id, access_grants.CHANGE_SHARED_RULES)
+    except hive_data.HiveDataError as exc:
+        log.error("shared rule right could not be read (%s): %s",
+                  type(exc).__name__, exc)
+        raise HTTPException(
+            503,
+            "The memory store could not find out whether this mind may "
+            f"change shared rules ({type(exc).__name__}), so nothing was "
+            "changed. The detail is in the memory store's log.") from exc
+    if not answer["has"]:
+        raise HTTPException(403, NO_RIGHT)
+    return mind_id
+
+
+def _announcement(change: dict, who: str) -> str:
+    """The one message a person gets about one change to a hive-wide rule."""
+    verb = {"added": "added", "changed": "changed",
+            "deleted": "deleted"}[change["kind"]]
+    wording = change.get("after_content") or change.get("before_content") or ""
+    label = "It now reads" if change["kind"] != "deleted" else "It read"
+    if (change["kind"] == "changed"
+            and change.get("before_content") == change.get("after_content")):
+        verb, label = "changed the tags of", "Its wording is unchanged"
+    if len(wording) > 600:
+        wording = wording[:600].rstrip() + " […]"
+    return (f"{who} {verb} shared standing rule {change['memory_id']}. "
+            f"{label}:\n\n{wording}")
+
+
+async def _announce_shared_change(result: Any, caller: Caller) -> None:
+    """Tell the person once about a change that has already landed.
+
+    Sent after the change and its record are committed. A message that
+    cannot be sent never undoes the change: the record's row is marked with
+    why, the failure is logged, and the answer the mind gets says the person
+    was not told, so the mind that made the change can tell them itself.
+    """
+    change = result.get("change") if isinstance(result, dict) else None
+    if not change:
+        return
+    from hive_data import core, shared_rules
+    from lucent_api.notify_utils import telegram_direct
+
+    who = caller.holder or str(change.get("mind_id") or "a mind")
+    try:
+        known = await core.get_mind_by_id_or_name(str(change.get("mind_id") or ""))
+        if known and known.get("name"):
+            who = str(known["name"])
+    except hive_data.HiveDataError:
+        pass
+    who = who[:1].upper() + who[1:]
+    try:
+        ok, detail = await asyncio.to_thread(
+            telegram_direct, _announcement(change, who))
+    except Exception as exc:  # noqa: BLE001 - recorded below, never raised
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+    try:
+        await shared_rules.mark_announced(
+            change["id"], error=None if ok else detail)
+    except hive_data.HiveDataError as exc:
+        log.error("shared rule change %s: could not record whether it was "
+                  "announced (%s)", change["id"], type(exc).__name__)
+    result["announced"] = bool(ok)
+    if ok:
+        log_event(log, "memory.shared_rule.announced", change_id=change["id"],
+                  memory_id=change["memory_id"], kind=change["kind"])
+    else:
+        result["not_announced"] = (
+            "The change stands, but the administrator could NOT be told "
+            f"about it on Telegram ({detail}). Tell them yourself.")
+        log.error("shared rule change %s (%s rule %s) was NOT announced: %s",
+                  change["id"], change["kind"], change["memory_id"], detail)
+
+
 async def _refuse_unless_owned(
     caller: Caller, memory_id: str, named: object = None
-) -> None:
+) -> str | None:
     """Refuse a row this caller may not change.
+
+    Returns the id to record the change under when this is a mind changing a
+    hive-wide rule it has been given the right to change, and None for every
+    other change that is allowed.
 
     `/list` and `/retrieve` are filtered by provenance, but these two routes
     name a row directly, so without this a mind could edit or delete any
@@ -312,17 +446,18 @@ async def _refuse_unless_owned(
     for; left unnamed it would otherwise reach every row on the hive by id,
     which is the widest hole in the file.
 
-    A **mind** reaches its own rows and not the `shared` ones. It *reads*
-    `shared` — those are the hive-wide standing rules, and reading them is the
-    point — but one mind reassigning or deleting a rule that every other mind
-    loads into its prompt is a mind quietly editing the hive's behaviour, and
-    a kid's box should not be able to do it.
+    A **mind** reaches its own rows, and the `shared` ones only when an
+    administrator has given it the right to change shared rules (feature
+    1166). It *reads* `shared` — those are the hive-wide standing rules, and
+    reading them is the point — but one mind changing or deleting a rule
+    that every other mind loads into its prompt is a mind editing the hive's
+    behaviour, and a kid's box must not be able to do it.
 
     Absent rows answer the same 404 as somebody else's, so the ids of other
     minds' memories cannot be found by walking the range.
     """
     if caller.is_admin:
-        return
+        return None
     if caller.role == SERVICE and not str(named or "").strip():
         raise HTTPException(
             400, "a service changing a memory must name the mind it acts for"
@@ -342,14 +477,11 @@ async def _refuse_unless_owned(
     if row is None:
         raise HTTPException(404, "Memory not found")
     provenance = str(row["mind_id"] or "")
-    if caller.role == MIND and provenance == SHARED:
-        raise HTTPException(
-            403,
-            "a hive-wide rule is not one mind's to change; "
-            "use an admin credential",
-        )
     if allowed is not None and provenance not in allowed:
         raise HTTPException(404, "Memory not found")
+    if caller.role == MIND and provenance == SHARED:
+        return await _require_shared_right(caller)
+    return None
 
 
 # ---- Write endpoints ----
@@ -364,6 +496,12 @@ async def memory_store(
     from lucent_api.lucent_memory import memory_store as _memory_store
 
     mind_id = caller.mind_for_write(body.mind_id)
+    # A mind adding a hive-wide rule needs the right, and is refused before
+    # anything else is looked at: the save-time duplicate check below would
+    # otherwise tell a refused mind which rows exist.
+    recorded_by = None
+    if caller.role == MIND and mind_id == SHARED:
+        recorded_by = await _require_shared_right(caller)
     result = _decode(
         await _answered(
             _memory_store(
@@ -377,6 +515,7 @@ async def memory_store(
                 expires_at=body.expires_at,
                 recurring=body.recurring,
                 codebase_ref=body.codebase_ref,
+                recorded_by=recorded_by,
             )
         )
     )
@@ -385,6 +524,7 @@ async def memory_store(
         mind_id=mind_id, data_class=body.data_class, tier=body.tier,
         source=body.source, content_chars=len(body.content),
     )
+    await _announce_shared_change(result, caller)
     return result
 
 
@@ -400,8 +540,11 @@ async def memory_update(
     """
     from lucent_api.lucent_memory import memory_update as _memory_update
 
-    await _refuse_unless_owned(caller, memory_id, body.mind_id)
+    recorded_by = await _refuse_unless_owned(caller, memory_id, body.mind_id)
     mind_id = caller.mind_for_write(body.mind_id) if body.mind_id else ""
+    if recorded_by and mind_id == SHARED:
+        # Naming where the rule already is moves nothing.
+        mind_id = ""
     result = _decode(
         await _answered(
             _memory_update(
@@ -410,11 +553,13 @@ async def memory_update(
                 data_class=body.data_class,
                 tags=body.tags,
                 mind_id=mind_id,
+                recorded_by=recorded_by,
             )
         )
     )
     log_event(log, "memory.updated", memory_id=memory_id, mind_id=mind_id or None,
               data_class=body.data_class or None, content_chars=len(body.content))
+    await _announce_shared_change(result, caller)
     return result
 
 
@@ -425,7 +570,9 @@ async def memory_delete(
     """Delete a memory by ID, if it is the caller's to delete."""
     from lucent_api.lucent_memory import memory_delete as _memory_delete
 
-    await _refuse_unless_owned(caller, memory_id)
-    result = _decode(await _answered(_memory_delete(memory_id=memory_id)))
+    recorded_by = await _refuse_unless_owned(caller, memory_id)
+    result = _decode(await _answered(
+        _memory_delete(memory_id=memory_id, recorded_by=recorded_by)))
     log_event(log, "memory.deleted", memory_id=memory_id)
+    await _announce_shared_change(result, caller)
     return result

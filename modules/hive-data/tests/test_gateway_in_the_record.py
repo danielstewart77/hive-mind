@@ -37,8 +37,8 @@ async def test_upgrade_enters_the_gateway_once_and_a_second_run_changes_nothing(
         # 501's 0028_stop_outcome.sql, on master and merged into this
         # branch, then the access steps of feature 2.52 closing the list.
         assert applied[:5] == [23, 24, 25, 26, 27]
-        assert applied[5:-2] == [28]
-        assert applied[-2:] == [29, 30]
+        assert applied[5:-3] == [28]
+        assert applied[-3:] == [29, 30, 31]
         rows = await _sql(dsn, "SELECT holder, role, token_sha FROM core.credentials "
                                "WHERE holder = 'hive-comms'")
         assert [(r["holder"], r["role"], r["token_sha"]) for r in rows] == [

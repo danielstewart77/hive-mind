@@ -9,8 +9,37 @@ schema step `0029_access_grants.sql`: `board.mind_groups`,
 
 An access is one named thing a mind may reach, given to one mind or to a
 named group of minds. The list of names is short, fixed, and kept in the
-module (`ACCESSES`); the first and only name is `read-the-board`. The next
+module (`ACCESSES`): `read-the-board`, and `change-shared-rules`. The next
 is added to that list and to nothing else — the record was built for it.
+
+## The one access that is an administrator's alone
+
+`change-shared-rules` (feature 1166) lets a mind add, reword and delete the
+hive-wide rules: the memories filed under `shared`, which every mind reads
+into its prompt on every turn. It reaches past the one mind it is given to,
+so two things hold for it that hold for no other access:
+
+- **Only an administrator decides it** (`ADMINISTRATOR_ONLY`). The mind's
+  owner who is not an administrator, and the operator mind, are refused at
+  the console's door with 403: a child must not be able to give their own
+  mind the right to rewrite what every mind is told, and the operator mind
+  must not be able to give it to itself. The read of a mind's access says
+  `administrators_only` and `may_decide`, and the mind page offers the
+  buttons only where `may_decide` is true.
+- **It is one mind's single decision and never a group's** (`SINGLE_ONLY`).
+  `give_group_access` refuses it in words, the groups page does not offer
+  it, and `access_of` never answers it through a group even where a row
+  says a group holds it. A group grant would reach every mind that joins
+  later, which is not a decision anybody made about that mind.
+
+The memory store is what asks: on every attempt by a mind to add, change or
+delete a shared rule it reads `access_of(<the mind's resolved id>,
+"change-shared-rules")`, so taking the access away is the answer on that
+mind's very next attempt. Each change lands together with its row in
+`memory.shared_rule_changes` (schema step 31, `hive_data.shared_rules`) and
+the administrator is told once on Telegram. A service key such as the
+console's is not governed by this access and its changes are not recorded
+there.
 
 Access is a **second record beside roles**, and the separation is the
 whole point. Roles and groups are a convenience for reaching the exact set

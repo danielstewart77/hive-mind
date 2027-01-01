@@ -1021,9 +1021,13 @@ window.addEventListener("DOMContentLoaded", async function () {
             (entry.roles || []).forEach(function (r) { sources.push("through the role " + r.name); });
             if (!sources.length) sources.push("has no access, and holds no role that opens one");
             const buttons = [];
-            if (!entry.taken_away) buttons.push('<button class="button button-quiet" type="button" data-access-action="take" data-access="' + h.escapeHtml(entry.access) + '">Take away from this Mind</button>');
-            if (entry.taken_away || entry.given) buttons.push('<button class="button button-quiet" type="button" data-access-action="clear" data-access="' + h.escapeHtml(entry.access) + '">Give back</button>');
-            if (!entry.given) buttons.push('<button class="button button-quiet" type="button" data-access-action="give" data-access="' + h.escapeHtml(entry.access) + '">Give to this Mind</button>');
+            const mayDecide = entry.may_decide !== false;
+            if (entry.administrators_only) sources.push(mayDecide
+                ? "only an administrator gives or takes this away"
+                : "only an administrator can give or take this away");
+            if (mayDecide && !entry.taken_away) buttons.push('<button class="button button-quiet" type="button" data-access-action="take" data-access="' + h.escapeHtml(entry.access) + '">Take away from this Mind</button>');
+            if (mayDecide && (entry.taken_away || entry.given)) buttons.push('<button class="button button-quiet" type="button" data-access-action="clear" data-access="' + h.escapeHtml(entry.access) + '">Give back</button>');
+            if (mayDecide && !entry.given) buttons.push('<button class="button button-quiet" type="button" data-access-action="give" data-access="' + h.escapeHtml(entry.access) + '">Give to this Mind</button>');
             return '<div class="detail-item"><dt>' + h.escapeHtml(entry.access) + " — " + (entry.has ? "has it" : "does not have it") + '</dt><dd>'
                 + h.escapeHtml(sources.join("; "))
                 + '<div class="row-actions">' + buttons.join("") + '</div></dd></div>';

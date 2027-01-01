@@ -403,10 +403,10 @@ async def test_a_database_that_already_holds_steps_18_and_19_gets_the_key_steps_
         # and the access steps, in any order.
         applied = out["applied"]
         assert applied[:8] == [20, 21, 22, 23, 24, 25, 26, 27]
-        assert applied[8:-2] == [28]
-        assert applied[-2:] == [29, 30]
-        assert [names[v] for v in applied[-2:]] == [
-            "access_grants", "group_roles"]
+        assert applied[8:-3] == [28]
+        assert applied[-3:] == [29, 30, 31]
+        assert [names[v] for v in applied[-3:]] == [
+            "access_grants", "group_roles", "shared_rule_changes"]
         assert names[28] == "stop_outcome"
         report = await migrate.check(dsn)
         assert report["ok"] and report["pending"] == []
@@ -454,8 +454,8 @@ async def test_minds_not_yet_moved_to_one_key_are_still_accepted_by_the_memory_s
         # 0028_stop_outcome.sql, on master and merged into this branch,
         # then the access steps closing the list.
         assert out["applied"][:8] == [20, 21, 22, 23, 24, 25, 26, 27]
-        assert out["applied"][8:-2] == [28]
-        assert out["applied"][-2:] == [29, 30]
+        assert out["applied"][8:-3] == [28]
+        assert out["applied"][-3:] == [29, 30, 31]
 
         monkeypatch.setenv(hive_data.config.DSN_VAR, dsn)
         await hive_data.connect()

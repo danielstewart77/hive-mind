@@ -58,6 +58,7 @@ import requests
 
 import hive_data
 from hive_data import memory as store
+from hive_data import shared_rules
 from hive_data.schema import qualified
 
 from lucent_api import model_proxy
@@ -266,12 +267,18 @@ async def memory_store_direct(
     expires_at: str | None = None,
     recurring: bool | None = None,
     codebase_ref: str | None = None,
+    recorded_by: str | None = None,
 ) -> str:
     """Write to vector memory without HITL.
 
     Tier defaults to ``contextual``. Pass ``tier="standing"`` only from
     /always-remember. Skips the insert when an entry of the same data_class
     already exists with cosine similarity >= DEDUP_THRESHOLD.
+
+    ``recorded_by`` names the mind adding a hive-wide rule (feature 1166):
+    the write is filed under ``shared`` and lands together with its row in
+    the record of shared rule changes, or not at all. The answer then carries
+    that row as ``change``.
     """
     try:
         validate_source(source)
@@ -314,7 +321,13 @@ async def memory_store_direct(
     # `DEDUP_THRESHOLD` while belonging to a different class entirely, and
     # that answers `{"deduped": true}` and never writes the turn's memory
     # while the hook records a success.
-    nearest = await store.similar(embedding, limit=1, data_class=data_class)
+    # A hive-wide rule is compared with the hive-wide rules only. Compared
+    # with everything, one mind's private memory that happens to read alike
+    # would answer "already stored", the rule would never be added, and the
+    # answer would name a row that is not the caller's to know about.
+    nearest = await store.similar(
+        embedding, limit=1, data_class=data_class,
+        **({"mind_id": shared_rules.SHARED} if recorded_by else {}))
     if nearest and float(nearest[0]["score"]) >= DEDUP_THRESHOLD:
         return json.dumps({
             "deduped": True,
@@ -322,7 +335,7 @@ async def memory_store_direct(
             "score": round(float(nearest[0]["score"]), 4),
         })
 
-    written = await store.store(
+    values = dict(
         mind_id=mind_id,
         content=content,
         embedding=embedding,
@@ -340,15 +353,25 @@ async def memory_store_direct(
         codebase_ref=codebase_ref,
         created_at=int(time.time()),
     )
+    change = None
+    if recorded_by:
+        written = await shared_rules.add(by=recorded_by, values=values)
+        change = written["change"]
+        mind_id = shared_rules.SHARED
+    else:
+        written = await store.store(**values)
     row = (written or {}).get("row") or {}
 
-    return json.dumps({
+    answer = {
         "stored": True,
         "id": row.get("id"),
         "mind_id": mind_id,
         "data_class": meta.get("data_class"),
         "tier": tier,
-    })
+    }
+    if change is not None:
+        answer["change"] = change
+    return json.dumps(answer)
 
 
 async def memory_store(
@@ -363,6 +386,7 @@ async def memory_store(
     expires_at: str | None = None,
     recurring: bool | None = None,
     codebase_ref: str | None = None,
+    recorded_by: str | None = None,
 ) -> str:
     """Store a memory as a semantic embedding.
 
@@ -400,6 +424,7 @@ async def memory_store(
         expires_at=expires_at,
         recurring=recurring,
         codebase_ref=codebase_ref,
+        recorded_by=recorded_by,
     )
 
 
@@ -480,11 +505,15 @@ async def memory_list(
                        "limit": limit, "total": total})
 
 
-async def memory_delete(memory_id: str) -> str:
+async def memory_delete(memory_id: str, recorded_by: str | None = None) -> str:
     """Delete a memory by its ID.
 
     Args:
         memory_id: The ID of the memory to delete.
+        recorded_by: The mind deleting a hive-wide rule (feature 1166). The
+            deletion lands together with its row in the record of shared
+            rule changes, wording kept, or not at all; the answer carries
+            that row as ``change``.
 
     Returns:
         JSON confirming deletion or error.
@@ -494,6 +523,15 @@ async def memory_delete(memory_id: str) -> str:
     except (TypeError, ValueError):
         return json.dumps({"deleted": False, "reason": "not found",
                            "id": memory_id})
+
+    if recorded_by:
+        removed = await shared_rules.remove(target, by=recorded_by)
+        if removed is None:
+            return json.dumps({"deleted": False, "reason": "not found",
+                               "id": memory_id})
+        return json.dumps({"deleted": True, "id": memory_id,
+                           "content": removed["row"]["content"],
+                           "change": removed["change"]})
 
     row = await store.get(target)
     if row is None:
@@ -516,6 +554,7 @@ async def memory_update(
     data_class: str = "",
     tags: str = "",
     mind_id: str = "",
+    recorded_by: str | None = None,
 ) -> str:
     """Update an existing memory.
 
@@ -527,6 +566,11 @@ async def memory_update(
         mind_id: Reassign the memory to a different mind. Pass the canonical
             UUID or the literal "shared" sentinel. Empty leaves the field
             untouched.
+        recorded_by: The mind changing a hive-wide rule (feature 1166). Only
+            its wording and tags change — never its kind, its tier or where
+            it is filed — and the change lands together with its row in the
+            record of shared rule changes, or not at all. The answer carries
+            that row as ``change``.
 
     Returns:
         JSON with updated memory details or error.
@@ -538,6 +582,41 @@ async def memory_update(
     except (TypeError, ValueError):
         return json.dumps({"updated": False, "error": "not found",
                            "id": memory_id})
+
+    if recorded_by:
+        if data_class or mind_id:
+            return json.dumps({
+                "updated": False,
+                "error": ("a hive-wide rule keeps its kind, its tier and "
+                          "where it is filed; change its wording or its "
+                          "tags, or delete it"),
+            })
+        if not content and not tags:
+            return json.dumps({"updated": False,
+                               "error": "no fields provided to update"})
+        changed = await shared_rules.change(
+            target, by=recorded_by,
+            **({"content": content,
+                "embedding": await _embedding_for(content)} if content else {}),
+            **({"tags": tags} if tags else {}))
+        if changed is None:
+            return json.dumps({"updated": False, "error": "not found",
+                               "id": memory_id})
+        after = changed["row"]
+        if changed["change"] is None:
+            return json.dumps({
+                "updated": False,
+                "error": "the rule already reads exactly this; nothing changed",
+                "id": target,
+            })
+        return json.dumps({
+            "updated": True,
+            "id": target,
+            "data_class": after["data_class"],
+            "mind_id": after["mind_id"],
+            "preview": str(after["content"])[:80],
+            "change": changed["change"],
+        })
 
     assignments: list[str] = []
     args: list[Any] = []

@@ -80,6 +80,13 @@ as shared or self-only and the current standing-tier count.
 - **Tier guard (REQ-028):** lucent enforces `tier=standing` requires
   `source=always-remember`. The script hardcodes the source. This skill
   is the only legitimate writer to the standing tier.
+- **The shared scope needs the right to change shared rules.** A mind
+  adds, rewords or deletes a hive-wide rule only when an administrator has
+  given it that right on its page in the console. Without it the store
+  refuses and the script prints the refusal: tell the operator exactly
+  that, and never rewrite the rule as a self-scope one to get it saved.
+  Every change a mind makes to a shared rule is recorded and the
+  administrator is told on Telegram.
 - **Shared rules are visible to every mind.** They show up in every
   mind's standing-rules block at session spawn. Use sparingly — too
   many shared rules and every mind's prompt bloats. this mind-specific
