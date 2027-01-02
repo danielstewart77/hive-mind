@@ -21,13 +21,25 @@ landed, and neither change is lost from the record.
 `shared`: a rule is added as one and deleted as one, so the record of what
 every mind was told has no third kind of entry to misread.
 
-Telling a person about a change is not done here. The caller sends the
-message after the unit has committed and reports the outcome with
-`mark_announced`; a message that could not be sent never undoes a change.
+**The notice is written with the change.** The person who owns the mind
+that made a change is told by that mind's own bot, the way an approval
+request is announced: nothing here, and nothing in the memory store, sends
+to Telegram. The caller passes `notice(...)`, and the change's row is
+written already saying the notice is queued, or failed and why when there
+is no chat to say it in, so a change that landed is never a row whose
+notice nobody knows about. The gateway hands a queued notice to the mind's
+bot once (`claim_notices`), the bot's report settles it (`settle_notice`),
+and `sweep_notices` records the ones that were taken and never reported on
+or waited too long to still be news. None of that ever undoes a change.
+
+A row whose `announce_state` is null was never put up: every row from
+before the notice moved here, and every row the previous release writes.
+Nothing below hands one of those out or settles it.
 """
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Sequence
 
@@ -53,6 +65,76 @@ CHANGES = "memory.shared_rule_changes"
 _MEMORY_COLUMNS = ("id", "mind_id", "content", "tags", "source",
                    "data_class", "tier")
 
+# The states a notice moves through, the same five an approval notice has.
+NOTICE_QUEUED = "queued"
+NOTICE_SENDING = "sending"
+NOTICE_DELIVERED = "delivered"
+NOTICE_FAILED = "failed"
+#: Taken by the bot and never reported on: not known sent, not known missed.
+#: It is never put up again, and a late report still settles it.
+NOTICE_UNCONFIRMED = "unconfirmed"
+
+#: How long a notice may stay "sending" before it is recorded as unconfirmed.
+NOTICE_UNCONFIRMED_AFTER_SECONDS = 60
+
+#: How long a notice may wait for its bot. Past this it is no longer news:
+#: the rule may have changed again, and a bot that comes back after days
+#: must not say a stale wording as though it were current.
+NOTICE_EXPIRES_AFTER_SECONDS = 24 * 60 * 60
+
+#: How many notices one collection hands a bot. The bot says them one after
+#: another, each with up to three tries a few seconds apart, and all of them
+#: are timed from the moment they were taken: two fit well inside the
+#: unconfirmed window even when Telegram is slow, and a backlog drains over
+#: the next polls.
+NOTICE_BATCH = 2
+
+#: What a notice is called on the gateway's announcement routes, which also
+#: carry approval requests (whose ids are UUIDs and never start like this).
+NOTICE_ID_PREFIX = "shared-rule-change-"
+_NOTICE_ID = re.compile(re.escape(NOTICE_ID_PREFIX) + r"([0-9]{1,18})", re.ASCII)
+
+_WORDING_SHOWN = 600
+
+
+def notice(who: str, cannot: str | None = None) -> Row:
+    """What a write is told about its notice: who to name as having made the
+    change, and, when there is no chat to say it in, the sentence saying why
+    (`broker_ops.announcement_chat`'s reason)."""
+    return {"who": str(who or "").strip() or "A mind",
+            "cannot": str(cannot).strip()[:500] if cannot else None}
+
+
+def notice_text(kind: str, memory_id: int, before: str | None,
+                after: str | None, who: str) -> str:
+    """The one message a person gets about one change to a hive-wide rule."""
+    verb = {ADDED: "added", CHANGED: "changed", DELETED: "deleted"}[kind]
+    wording = after or before or ""
+    label = "It read" if kind == DELETED else "It now reads"
+    if kind == CHANGED and before == after:
+        verb, label = "changed the tags of", "Its wording is unchanged"
+    if len(wording) > _WORDING_SHOWN:
+        wording = wording[:_WORDING_SHOWN].rstrip() + " […]"
+    name = who[:1].upper() + who[1:]
+    return f"{name} {verb} shared standing rule {memory_id}. {label}:\n\n{wording}"
+
+
+def notice_id(change_id: int) -> str:
+    """The id a notice travels under on the gateway's announcement routes."""
+    return f"{NOTICE_ID_PREFIX}{int(change_id)}"
+
+
+def is_notice_id(request_id: str) -> bool:
+    """Whether an id on the announcement routes claims to be one of these,
+    well formed or not. One that does is never treated as an approval's."""
+    return str(request_id or "").startswith(NOTICE_ID_PREFIX)
+
+
+def change_id_of(request_id: str) -> int | None:
+    """The change a notice id names, or None when it names none."""
+    found = _NOTICE_ID.fullmatch(str(request_id or ""))
+    return int(found.group(1)) if found else None
+
 
 def _by(value: str) -> str:
     text = str(value or "").strip()
@@ -71,25 +153,39 @@ async def _locked(unit: Unit, memory_id: int) -> Row | None:
 
 async def _record(unit: Unit, *, memory_id: int, by: str, kind: str,
                   before: str | None, after: str | None, rule: Row,
-                  at: float) -> Row:
-    sql, args = _sql.insert(CHANGES, {
+                  at: float, said: Row | None = None) -> Row:
+    values = {
         "memory_id": int(memory_id), "mind_id": by, "kind": kind,
         "before_content": before, "after_content": after,
         "tier": rule.get("tier"), "data_class": rule.get("data_class"),
         "tags": rule.get("tags"), "source": rule.get("source"), "at": at,
-    }, returning=("id",))
+    }
+    state = error = None
+    if said is not None:
+        error = said.get("cannot") or None
+        state = NOTICE_FAILED if error else NOTICE_QUEUED
+        values.update({
+            "announce_state": state, "announce_error": error,
+            "announce_text": notice_text(kind, int(memory_id), before, after,
+                                         str(said.get("who") or "A mind")),
+        })
+    sql, args = _sql.insert(CHANGES, values, returning=("id",))
     written = await unit.execute_returning(sql, *args)
     return {"id": written["row"]["id"], "memory_id": int(memory_id),
             "mind_id": by, "kind": kind, "before_content": before,
-            "after_content": after, "at": at}
+            "after_content": after, "at": at,
+            "announce_state": state, "announce_error": error}
 
 
 async def add(*, by: str, values: dict[str, Any], at: float | None = None,
-              unit: Unit | None = None) -> Row:
+              notice: Row | None = None, unit: Unit | None = None) -> Row:
     """Add a hive-wide rule and record it.
 
     `values` are `memory.store`'s own keyword arguments; the provenance is
     `shared` whatever they say. Returns `{"row": {"id"}, "change": {...}}`.
+    With `notice` (see `notice()`), the row is written with its notice
+    queued for the mind's bot, or failed and why; the same for `change` and
+    `remove`.
     """
     who = _by(by)
     now = time.time() if at is None else at
@@ -104,7 +200,7 @@ async def add(*, by: str, values: dict[str, Any], at: float | None = None,
                 for k in ("tier", "data_class", "tags", "source")}
         change = await _record(u, memory_id=rule_id, by=who, kind=ADDED,
                                before=None, after=str(content), rule=rule,
-                               at=now)
+                               at=now, said=notice)
         return {"row": {"id": rule_id}, "change": change}
 
     if unit is not None:
@@ -116,6 +212,7 @@ async def add(*, by: str, values: dict[str, Any], at: float | None = None,
 async def change(memory_id: int, *, by: str, content: Any = UNSET,
                  embedding: Sequence[float] | None = None,
                  tags: Any = UNSET, at: float | None = None,
+                 notice: Row | None = None,
                  unit: Unit | None = None) -> Row | None:
     """Change a hive-wide rule's wording (with its embedding) or its tags,
     and record it.
@@ -165,7 +262,7 @@ async def change(memory_id: int, *, by: str, content: Any = UNSET,
         recorded = await _record(
             u, memory_id=int(memory_id), by=who, kind=CHANGED,
             before=str(before["content"]), after=str(after["content"]),
-            rule=after, at=now)
+            rule=after, at=now, said=notice)
         return {"row": after, "change": recorded}
 
     if unit is not None:
@@ -175,6 +272,7 @@ async def change(memory_id: int, *, by: str, content: Any = UNSET,
 
 
 async def remove(memory_id: int, *, by: str, at: float | None = None,
+                 notice: Row | None = None,
                  unit: Unit | None = None) -> Row | None:
     """Delete a hive-wide rule and record it, wording and attributes kept.
 
@@ -193,7 +291,8 @@ async def remove(memory_id: int, *, by: str, at: float | None = None,
         await memory.delete(int(memory_id), unit=u)
         recorded = await _record(
             u, memory_id=int(memory_id), by=who, kind=DELETED,
-            before=str(before["content"]), after=None, rule=before, at=now)
+            before=str(before["content"]), after=None, rule=before, at=now,
+            said=notice)
         return {"row": before, "change": recorded}
 
     if unit is not None:
@@ -217,20 +316,94 @@ async def changes(*, limit: int = 50, memory_id: int | None = None,
         int(memory_id), size)
 
 
-async def mark_announced(change_id: int, *, error: str | None = None,
-                         at: float | None = None,
-                         unit: Unit | None = None) -> None:
-    """Say whether the person was told about one change.
+# -------------------------------------------------------------------- notices
 
-    No error: told, at this time. An error: not told, and why — the change
-    stands either way, and the row is how anybody finds out it went unsaid.
+async def claim_notices(mind_id: str, now: float, *,
+                        limit: int = NOTICE_BATCH,
+                        unit: Unit | None = None) -> list[Row]:
+    """Take the notices waiting for one mind's bot, once each.
+
+    Only changes that mind made, only ones still queued, and only ones young
+    enough to still be news. What is taken moves from queued to sending in
+    the same statement, so two polls of one bot never hand a notice to both.
+    Oldest first.
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueRefused(
+            f"a collection limit of {limit!r} is not a cap. Pass a positive "
+            f"count, or leave it out for {NOTICE_BATCH}.")
+    table = qualified(CHANGES)
+    taken = await _fetch(
+        unit,
+        f'UPDATE {table} SET "announce_state" = $3, "announce_taken_at" = $2 '
+        f'WHERE "id" IN (SELECT "id" FROM {table} '
+        'WHERE "mind_id" = $1 AND "announce_state" = $4 AND "at" > $5 '
+        'ORDER BY "id" LIMIT $6 FOR UPDATE SKIP LOCKED) '
+        'RETURNING "id", "memory_id", "kind", "mind_id", "announce_text"',
+        str(mind_id), float(now), NOTICE_SENDING, NOTICE_QUEUED,
+        float(now) - NOTICE_EXPIRES_AFTER_SECONDS, limit)
+    # The inner query picks the oldest; an UPDATE returns them in no order.
+    return sorted(taken, key=lambda row: row["id"])
+
+
+async def settle_notice(change_id: int, delivered: bool,
+                        detail: str | None = None, *,
+                        mind_id: str | None = None, at: float | None = None,
+                        unit: Unit | None = None) -> bool:
+    """Record how a notice went: delivered, or failed and why. Returns
+    whether this call settled it.
+
+    Settled once: a notice already delivered or failed is not rewritten, so
+    a late second report cannot turn a failure into a success or back. One
+    only recorded as unconfirmed is still open to the bot's late word. Only
+    a notice a bot has taken can be reported on: one still queued was never
+    handed to anybody, so a report on it is not the bot's and settles
+    nothing (the bot and its mind hold the same key). A row nobody put up is
+    never touched. With `mind_id`, only that mind's own change is.
     """
     now = time.time() if at is None else at
-    if error is None:
-        await _execute(
-            unit, f'UPDATE {qualified(CHANGES)} SET "announced_at" = $1, '
-            '"announce_error" = NULL WHERE "id" = $2', now, int(change_id))
-        return
-    await _execute(
-        unit, f'UPDATE {qualified(CHANGES)} SET "announce_error" = $1 '
-        'WHERE "id" = $2', str(error)[:500], int(change_id))
+    sql = (f'UPDATE {qualified(CHANGES)} SET "announce_state" = $2, '
+           '"announced_at" = $3, "announce_error" = $4 WHERE "id" = $1 '
+           'AND "announce_state" IN ($5, $6)')
+    args: list[Any] = [
+        int(change_id),
+        NOTICE_DELIVERED if delivered else NOTICE_FAILED,
+        now if delivered else None,
+        None if delivered else (str(detail or "").strip()[:500]
+                                or "No reason was given by the chat bot."),
+        NOTICE_SENDING, NOTICE_UNCONFIRMED]
+    if mind_id is not None:
+        sql += ' AND "mind_id" = $7'
+        args.append(str(mind_id))
+    changed = await _execute(unit, sql, *args)
+    return int(changed["rows"]) == 1
+
+
+async def sweep_notices(now: float, *,
+                        unit: Unit | None = None) -> list[Row]:
+    """Record every notice, of any mind, that can no longer simply be sent:
+    one a bot took more than a minute before `now` and never reported on
+    becomes unconfirmed, and one still queued after a day becomes failed.
+    Each says why. Returns what was changed, as it now stands."""
+    table = qualified(CHANGES)
+    returning = ('RETURNING "id", "memory_id", "mind_id", "kind", '
+                 '"announce_state", "announce_error"')
+    stuck = await _fetch(
+        unit,
+        f'UPDATE {table} SET "announce_state" = $1, "announce_error" = $2 '
+        f'WHERE "announce_state" = $3 AND "announce_taken_at" <= $4 {returning}',
+        NOTICE_UNCONFIRMED,
+        ("the mind's chat bot took the notice but did not say within "
+         f"{NOTICE_UNCONFIRMED_AFTER_SECONDS} seconds whether Telegram sent "
+         "it, so it is not known whether the owner was told."),
+        NOTICE_SENDING, float(now) - NOTICE_UNCONFIRMED_AFTER_SECONDS)
+    hours = NOTICE_EXPIRES_AFTER_SECONDS // 3600
+    stale = await _fetch(
+        unit,
+        f'UPDATE {table} SET "announce_state" = $1, "announce_error" = $2 '
+        f'WHERE "announce_state" = $3 AND "at" <= $4 {returning}',
+        NOTICE_FAILED,
+        (f"the mind's chat bot did not collect the notice within {hours} "
+         "hours, so it was not sent: the owner was not told."),
+        NOTICE_QUEUED, float(now) - NOTICE_EXPIRES_AFTER_SECONDS)
+    return [*stuck, *stale]

@@ -9,7 +9,6 @@ name and read every mind's memories. See `lucent_api.holder_access`.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from typing import Any
@@ -367,64 +366,64 @@ async def _require_shared_right(caller: Caller) -> str:
     return mind_id
 
 
-def _announcement(change: dict, who: str) -> str:
-    """The one message a person gets about one change to a hive-wide rule."""
-    verb = {"added": "added", "changed": "changed",
-            "deleted": "deleted"}[change["kind"]]
-    wording = change.get("after_content") or change.get("before_content") or ""
-    label = "It now reads" if change["kind"] != "deleted" else "It read"
-    if (change["kind"] == "changed"
-            and change.get("before_content") == change.get("after_content")):
-        verb, label = "changed the tags of", "Its wording is unchanged"
-    if len(wording) > 600:
-        wording = wording[:600].rstrip() + " […]"
-    return (f"{who} {verb} shared standing rule {change['memory_id']}. "
-            f"{label}:\n\n{wording}")
+async def _shared_notice(caller: Caller, recorded_by: str | None) -> dict | None:
+    """What a change to a hive-wide rule is told about its notice, looked up
+    before the change so the two are written together.
 
-
-async def _announce_shared_change(result: Any, caller: Caller) -> None:
-    """Tell the person once about a change that has already landed.
-
-    Sent after the change and its record are committed. A message that
-    cannot be sent never undoes the change: the record's row is marked with
-    why, the failure is logged, and the answer the mind gets says the person
-    was not told, so the mind that made the change can tell them itself.
+    The memory store sends nothing to Telegram and holds no bot's token. The
+    person who owns the mind is told by that mind's own bot, which collects
+    the notice from the gateway the way it collects an approval request's.
+    All that is decided here is whether there is a chat to say it in: with
+    one the notice is queued on the change's row, and with none the row says
+    why from the start.
     """
-    change = result.get("change") if isinstance(result, dict) else None
-    if not change:
-        return
-    from hive_data import core, shared_rules
-    from lucent_api.notify_utils import telegram_direct
+    if not recorded_by:
+        return None
+    from hive_data import broker_ops, core, shared_rules
 
-    who = caller.holder or str(change.get("mind_id") or "a mind")
+    who = caller.holder or "A mind"
+    cannot = None
     try:
-        known = await core.get_mind_by_id_or_name(str(change.get("mind_id") or ""))
+        known = await core.get_mind_by_id_or_name(recorded_by)
         if known and known.get("name"):
             who = str(known["name"])
-    except hive_data.HiveDataError:
-        pass
-    who = who[:1].upper() + who[1:]
-    try:
-        ok, detail = await asyncio.to_thread(
-            telegram_direct, _announcement(change, who))
-    except Exception as exc:  # noqa: BLE001 - recorded below, never raised
-        ok, detail = False, f"{type(exc).__name__}: {exc}"
-    try:
-        await shared_rules.mark_announced(
-            change["id"], error=None if ok else detail)
-    except hive_data.HiveDataError as exc:
-        log.error("shared rule change %s: could not record whether it was "
-                  "announced (%s)", change["id"], type(exc).__name__)
-    result["announced"] = bool(ok)
-    if ok:
-        log_event(log, "memory.shared_rule.announced", change_id=change["id"],
-                  memory_id=change["memory_id"], kind=change["kind"])
-    else:
-        result["not_announced"] = (
-            "The change stands, but the administrator could NOT be told "
-            f"about it on Telegram ({detail}). Tell them yourself.")
-        log.error("shared rule change %s (%s rule %s) was NOT announced: %s",
-                  change["id"], change["kind"], change["memory_id"], detail)
+        where = await broker_ops.announcement_chat(recorded_by)
+        if not where["chat_ref"]:
+            cannot = str(where["reason"])
+    except Exception as exc:  # noqa: BLE001 - recorded and said, never raised
+        # Whatever went wrong finding the chat, the change is not held up
+        # for it: it lands, its row says the owner was not told and why,
+        # and so does the mind's own answer.
+        cannot = ("the memory store could not look up the chat to say it in "
+                  f"({type(exc).__name__})")
+    return shared_rules.notice(who, cannot)
+
+
+def _say_how_the_notice_stands(result: Any) -> None:
+    """Put into the mind's own answer whether its owner will be told.
+
+    A queued notice is not a told owner, and the answer does not say it is.
+    One with nowhere to go is an error, logged where it will be seen and
+    said to the mind, which is the only one left who can tell the person.
+    """
+    change = result.get("change") if isinstance(result, dict) else None
+    if not change or not change.get("announce_state"):
+        return
+    result["notice"] = change["announce_state"]
+    if change["announce_state"] == "queued":
+        result["notice_detail"] = (
+            "The owner has not been told yet: the notice is waiting for "
+            "this mind's Telegram bot to send it.")
+        log_event(log, "memory.shared_rule.notice_queued",
+                  change_id=change["id"], memory_id=change["memory_id"],
+                  kind=change["kind"])
+        return
+    reason = str(change.get("announce_error") or "no reason was recorded")
+    result["not_announced"] = (
+        "The change stands, but this mind's owner could NOT be told about "
+        f"it on Telegram ({reason.rstrip('.')}). Tell them yourself.")
+    log.error("shared rule change %s (%s rule %s) was NOT announced: %s",
+              change["id"], change["kind"], change["memory_id"], reason)
 
 
 async def _refuse_unless_owned(
@@ -502,6 +501,7 @@ async def memory_store(
     recorded_by = None
     if caller.role == MIND and mind_id == SHARED:
         recorded_by = await _require_shared_right(caller)
+    notice = await _shared_notice(caller, recorded_by)
     result = _decode(
         await _answered(
             _memory_store(
@@ -516,6 +516,7 @@ async def memory_store(
                 recurring=body.recurring,
                 codebase_ref=body.codebase_ref,
                 recorded_by=recorded_by,
+                notice=notice,
             )
         )
     )
@@ -524,7 +525,7 @@ async def memory_store(
         mind_id=mind_id, data_class=body.data_class, tier=body.tier,
         source=body.source, content_chars=len(body.content),
     )
-    await _announce_shared_change(result, caller)
+    _say_how_the_notice_stands(result)
     return result
 
 
@@ -545,6 +546,7 @@ async def memory_update(
     if recorded_by and mind_id == SHARED:
         # Naming where the rule already is moves nothing.
         mind_id = ""
+    notice = await _shared_notice(caller, recorded_by)
     result = _decode(
         await _answered(
             _memory_update(
@@ -554,12 +556,13 @@ async def memory_update(
                 tags=body.tags,
                 mind_id=mind_id,
                 recorded_by=recorded_by,
+                notice=notice,
             )
         )
     )
     log_event(log, "memory.updated", memory_id=memory_id, mind_id=mind_id or None,
               data_class=body.data_class or None, content_chars=len(body.content))
-    await _announce_shared_change(result, caller)
+    _say_how_the_notice_stands(result)
     return result
 
 
@@ -571,8 +574,10 @@ async def memory_delete(
     from lucent_api.lucent_memory import memory_delete as _memory_delete
 
     recorded_by = await _refuse_unless_owned(caller, memory_id)
+    notice = await _shared_notice(caller, recorded_by)
     result = _decode(await _answered(
-        _memory_delete(memory_id=memory_id, recorded_by=recorded_by)))
+        _memory_delete(memory_id=memory_id, recorded_by=recorded_by,
+                       notice=notice)))
     log_event(log, "memory.deleted", memory_id=memory_id)
-    await _announce_shared_change(result, caller)
+    _say_how_the_notice_stands(result)
     return result

@@ -268,6 +268,7 @@ async def memory_store_direct(
     recurring: bool | None = None,
     codebase_ref: str | None = None,
     recorded_by: str | None = None,
+    notice: dict | None = None,
 ) -> str:
     """Write to vector memory without HITL.
 
@@ -355,7 +356,8 @@ async def memory_store_direct(
     )
     change = None
     if recorded_by:
-        written = await shared_rules.add(by=recorded_by, values=values)
+        written = await shared_rules.add(by=recorded_by, values=values,
+                                         notice=notice)
         change = written["change"]
         mind_id = shared_rules.SHARED
     else:
@@ -387,6 +389,7 @@ async def memory_store(
     recurring: bool | None = None,
     codebase_ref: str | None = None,
     recorded_by: str | None = None,
+    notice: dict | None = None,
 ) -> str:
     """Store a memory as a semantic embedding.
 
@@ -425,6 +428,7 @@ async def memory_store(
         recurring=recurring,
         codebase_ref=codebase_ref,
         recorded_by=recorded_by,
+        notice=notice,
     )
 
 
@@ -505,7 +509,8 @@ async def memory_list(
                        "limit": limit, "total": total})
 
 
-async def memory_delete(memory_id: str, recorded_by: str | None = None) -> str:
+async def memory_delete(memory_id: str, recorded_by: str | None = None,
+                        notice: dict | None = None) -> str:
     """Delete a memory by its ID.
 
     Args:
@@ -525,7 +530,8 @@ async def memory_delete(memory_id: str, recorded_by: str | None = None) -> str:
                            "id": memory_id})
 
     if recorded_by:
-        removed = await shared_rules.remove(target, by=recorded_by)
+        removed = await shared_rules.remove(target, by=recorded_by,
+                                            notice=notice)
         if removed is None:
             return json.dumps({"deleted": False, "reason": "not found",
                                "id": memory_id})
@@ -555,6 +561,7 @@ async def memory_update(
     tags: str = "",
     mind_id: str = "",
     recorded_by: str | None = None,
+    notice: dict | None = None,
 ) -> str:
     """Update an existing memory.
 
@@ -595,7 +602,7 @@ async def memory_update(
             return json.dumps({"updated": False,
                                "error": "no fields provided to update"})
         changed = await shared_rules.change(
-            target, by=recorded_by,
+            target, by=recorded_by, notice=notice,
             **({"content": content,
                 "embedding": await _embedding_for(content)} if content else {}),
             **({"tags": tags} if tags else {}))

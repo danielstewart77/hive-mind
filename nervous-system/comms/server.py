@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 import hive_data
-from hive_data import broker_ops, core, staff
+from hive_data import broker_ops, core, shared_rules, staff
 from hive_data import tools as tools_ops
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -1584,9 +1584,50 @@ async def _settle_failed_announcement(request_id: str, mind_name: str,
     return settled
 
 
+async def _settle_failed_rule_notice(change_id: int, mind_name: str,
+                                     mind_id: str, detail: str,
+                                     chat_ref: str | None = None) -> bool:
+    """Record that the notice of a change to a hive-wide rule was not
+    delivered and, only if this settled it, put one error on the Hive Errors
+    page. Returns whether it settled."""
+    words = _announcement_words(detail, chat_ref)
+    try:
+        settled = await shared_rules.settle_notice(
+            change_id, False, words or None, mind_id=mind_id)
+    except Exception as exc:  # noqa: BLE001 - said here, and the rest go on
+        log.error("%s changed a shared standing rule (change %s), its owner "
+                  "was not told on chat, and that could not be recorded "
+                  "(%s). %s", mind_name, change_id, type(exc).__name__, words)
+        return False
+    if settled:
+        log.error("%s changed a shared standing rule (change %s), and its "
+                  "owner was not told on chat. %s", mind_name, change_id,
+                  words or "No reason was given by the chat bot.")
+    return settled
+
+
+async def _waiting_rule_notices(mind_id: str, mind_name: str) -> list[dict]:
+    """The notices of this mind's changes to hive-wide rules, taken for its
+    bot. Kept apart from the approval notices in the same collection: a
+    failure here is logged and costs these notices one poll, and never an
+    approval request its announcement."""
+    try:
+        for row in await shared_rules.sweep_notices(time.time()):
+            log.error("the notice of shared rule change %s (rule %s) is %s: "
+                      "%s", row["id"], row["memory_id"],
+                      row["announce_state"], row["announce_error"])
+        return await shared_rules.claim_notices(mind_id, time.time())
+    except Exception as exc:  # noqa: BLE001 - the approval notices still go
+        log.error("could not collect the notices of %s's changes to shared "
+                  "standing rules (%s); they stay waiting", mind_name,
+                  type(exc).__name__)
+        return []
+
+
 @app.get("/minds/{mind_id}/announcements")
 async def get_mind_announcements(request: Request, mind_id: str):
-    """The approval notices waiting to be said on this mind's own bot.
+    """The notices waiting to be said on this mind's own bot: its approval
+    requests, and its changes to hive-wide rules (feature 1166).
 
     Asked by the mind's own bot with the mind's own key, and answered only for
     that mind. Every other key is refused 401, twice over: the gate refuses a
@@ -1608,7 +1649,8 @@ async def get_mind_announcements(request: Request, mind_id: str):
         log.warning("approval notice %s for %s was taken by a bot and never "
                     "reported on", stuck["id"], stuck["caller_mind"])
     waiting = await tools_ops.claim_announcements(str(row["name"]), int(time.time()))
-    if not waiting:
+    rules = await _waiting_rule_notices(str(row["mind_id"]), str(row["name"]))
+    if not waiting and not rules:
         return []
     try:
         where = await broker_ops.announcement_chat(row["mind_id"])
@@ -1620,6 +1662,9 @@ async def get_mind_announcements(request: Request, mind_id: str):
         for item in waiting:
             await _settle_failed_announcement(
                 item["id"], str(row["name"]), reason)
+        for item in rules:
+            await _settle_failed_rule_notice(
+                item["id"], str(row["name"]), str(row["mind_id"]), reason)
         # Answered with nothing to send, not a 500: the middleware would log
         # one more error on top of the one each notice already has.
         return []
@@ -1630,6 +1675,17 @@ async def get_mind_announcements(request: Request, mind_id: str):
                 item["id"], str(row["name"]), where["reason"])
             continue
         out.append({"request_id": item["id"], "chat_id": where["chat_ref"],
+                    "text": item["announce_text"]})
+    for item in rules:
+        # The chat is the one read now, not when the rule was changed: a bot
+        # released or an owner changed since then is not announced to.
+        if not where["chat_ref"]:
+            await _settle_failed_rule_notice(
+                item["id"], str(row["name"]), str(row["mind_id"]),
+                where["reason"])
+            continue
+        out.append({"request_id": shared_rules.notice_id(item["id"]),
+                    "chat_id": where["chat_ref"],
                     "text": item["announce_text"]})
     return out
 
@@ -1650,6 +1706,14 @@ async def post_mind_announcement_result(
     row = await core.get_mind_by_id_or_name(mind_id)
     if not row or not user_access.mind_is_named_in(keys, row["mind_id"]):
         raise HTTPException(404, "No such mind")
+    rule_notice = shared_rules.is_notice_id(request_id)
+    change_id = shared_rules.change_id_of(request_id)
+    if rule_notice and change_id is None:
+        # Shaped like a rule notice and naming none: never an approval's.
+        return {"settled": False}
+    if rule_notice and body.delivered:
+        return {"settled": await shared_rules.settle_notice(
+            change_id, True, mind_id=str(row["mind_id"]))}
     if body.delivered:
         changed = await tools_ops.settle_announcement(
             request_id, True, None, caller_mind=str(row["name"]))
@@ -1660,6 +1724,10 @@ async def post_mind_announcement_result(
         log.warning("could not look up the chat to scrub from a failed notice "
                     "(%s)", type(exc).__name__)
         chat_ref = None
+    if rule_notice:
+        return {"settled": await _settle_failed_rule_notice(
+            change_id, str(row["name"]), str(row["mind_id"]),
+            body.detail or "", chat_ref)}
     settled = await _settle_failed_announcement(
         request_id, str(row["name"]), body.detail or "", chat_ref)
     return {"settled": settled}

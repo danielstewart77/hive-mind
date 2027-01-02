@@ -3,17 +3,17 @@
 Every mind reads the rules filed under `shared` into its prompt. A mind an
 administrator has given the `change-shared-rules` access adds one, changes
 its wording and deletes one; every other mind is refused and the rule is
-left as it was. Each change is recorded and the person is told once.
+left as it was. Each change is recorded, and its notice is written with it
+for the mind's own bot to say: the memory store sends nothing to Telegram.
 
 Driven over ASGI against this suite's own scratch database, as the other
-route suites are. Two boundaries are stood in for and nothing else: the
-embedder, and Telegram's HTTP endpoint — `telegram_direct` itself runs and
-what is asserted on is the request it sent.
+route suites are. One boundary is stood in for and nothing else: the
+embedder.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import httpx
 import pytest
@@ -22,23 +22,11 @@ import pytest_asyncio
 from hive_data import access_grants
 
 from lucent_api import holder_access as ha
-from lucent_api import lucent_memory, notify_utils
+from lucent_api import lucent_memory
 from lucent_api.tests.conftest import put_credential, unique
 from lucent_api.tests.test_holder_access import _fake_embed
 
 RIGHT = access_grants.CHANGE_SHARED_RULES
-
-
-class _Telegram:
-    """Telegram's endpoint: keeps what was sent, answers as told."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-        self.status = 200
-
-    def post(self, url, json=None, timeout=None):
-        self.sent.append(json["text"])
-        return httpx.Response(self.status, json={"ok": self.status == 200})
 
 
 @dataclass
@@ -51,7 +39,8 @@ class Rules:
     unresolved: str
     unresolved_token: str
     service_token: str
-    telegram: _Telegram = field(default_factory=_Telegram)
+    granted_name: str
+    granted_owner: str
 
     def h(self, token: str) -> dict:
         return {"Authorization": f"Bearer {token}"}
@@ -79,7 +68,8 @@ async def rules(store, registered_types, monkeypatch):
     tokens = {k: unique(f"{k}-token")
               for k in ("granted", "plain", "unresolved", "service")}
     unresolved = unique("nameless")
-    await put_credential(unique("skippy"), owner, tokens["granted"],
+    granted_name = unique("skippy")
+    await put_credential(granted_name, owner, tokens["granted"],
                          mind_id=granted_id)
     await put_credential(unique("arnold"), unique("sloan"), tokens["plain"],
                          mind_id=plain_id)
@@ -89,11 +79,7 @@ async def rules(store, registered_types, monkeypatch):
                          role=ha.SERVICE)
     await access_grants.give_access(granted_id, RIGHT)
 
-    telegram = _Telegram()
     monkeypatch.setattr(lucent_memory, "_embed", _fake_embed)
-    monkeypatch.setattr(notify_utils, "httpx", telegram)
-    monkeypatch.setattr(notify_utils, "get_credential",
-                        lambda name: f"test-{name.lower()}")
 
     from lucent_api.server import create_app
 
@@ -105,7 +91,8 @@ async def rules(store, registered_types, monkeypatch):
                     granted_token=tokens["granted"], plain_id=plain_id,
                     plain_token=tokens["plain"], unresolved=unresolved,
                     unresolved_token=tokens["unresolved"],
-                    service_token=tokens["service"], telegram=telegram)
+                    service_token=tokens["service"],
+                    granted_name=granted_name, granted_owner=owner)
 
 
 async def _rule_row(inspector, rule: int):
@@ -158,7 +145,6 @@ async def test_a_mind_without_the_right_is_refused_all_three_and_the_rule_is_lef
 ):
     wording = unique("a hive-wide rule")
     rule = int((await rules.add(rules.granted_token, wording)).json()["id"])
-    told_so_far = len(rules.telegram.sent)
     planted = unique("a rule nobody approved")
 
     added = await rules.add(rules.plain_token, planted)
@@ -176,7 +162,6 @@ async def test_a_mind_without_the_right_is_refused_all_three_and_the_rule_is_lef
         wording, ha.SHARED, "standing", "feedback")
     assert await _record(inspector, rule) == [
         ("added", rules.granted_id, None, wording)]
-    assert len(rules.telegram.sent) == told_so_far
 
 
 @pytest.mark.asyncio
@@ -224,48 +209,98 @@ async def test_a_mind_changes_and_deletes_its_own_standing_rule_without_the_righ
     assert await _rule_row(inspector, rule) is None
 
     assert await _record(inspector, rule) == []
-    assert rules.telegram.sent == []
+
+
+async def _owner_opens_the_bot(inspector, rules) -> None:
+    """The granted mind's owner opens that mind's Telegram bot: the chat a
+    notice for them is said in."""
+    chat = unique("chat")
+    await inspector.execute(
+        'INSERT INTO core.surface_claims (mind_id, surface, claimed_ref, '
+        "claimed_at) VALUES ($1, 'telegram', $2, 0)", rules.granted_id, chat)
+    await inspector.execute(
+        'INSERT INTO core.surface_accounts (surface, account_ref, username, '
+        "linked_at) VALUES ('telegram', $1, $2, 0)", chat, rules.granted_owner)
+
+
+async def _notices(inspector, rule: int) -> list[tuple]:
+    rows = await inspector.fetch(
+        'SELECT "announce_state", "announce_text", "announce_error" '
+        'FROM memory.shared_rule_changes WHERE "memory_id" = $1 '
+        'ORDER BY "id"', rule)
+    return [tuple(r) for r in rows]
 
 
 @pytest.mark.asyncio
-async def test_each_change_tells_the_person_once_naming_the_rule_and_what_was_done(
+async def test_each_change_puts_up_one_notice_for_the_minds_bot_naming_the_rule_and_what_was_done(
     rules, inspector
 ):
+    await _owner_opens_the_bot(inspector, rules)
     first, second = unique("tell him about this"), unique("and about this")
+    who = rules.granted_name[:1].upper() + rules.granted_name[1:]
 
-    rule = int((await rules.add(rules.granted_token, first)).json()["id"])
+    added = await rules.add(rules.granted_token, first)
+    rule = int(added.json()["id"])
     await rules.change(rules.granted_token, rule, content=second)
     await rules.delete(rules.granted_token, rule)
 
-    sent = rules.telegram.sent
-    assert len(sent) == 3
-    assert f"added shared standing rule {rule}" in sent[0] and first in sent[0]
-    assert f"changed shared standing rule {rule}" in sent[1] and second in sent[1]
-    assert f"deleted shared standing rule {rule}" in sent[2] and second in sent[2]
-    told = await inspector.fetch(
-        'SELECT "announced_at", "announce_error" FROM memory.shared_rule_changes '
-        'WHERE "memory_id" = $1', rule)
-    assert all(r["announced_at"] is not None and r["announce_error"] is None
-               for r in told)
+    assert await _notices(inspector, rule) == [
+        ("queued", f"{who} added shared standing rule {rule}. "
+                   f"It now reads:\n\n{first}", None),
+        ("queued", f"{who} changed shared standing rule {rule}. "
+                   f"It now reads:\n\n{second}", None),
+        ("queued", f"{who} deleted shared standing rule {rule}. "
+                   f"It read:\n\n{second}", None),
+    ]
+    # Waiting for the bot is not a told owner, and the answer says which.
+    body = added.json()
+    assert body["notice"] == "queued"
+    assert "has not been told yet" in body["notice_detail"]
+    assert "not_announced" not in body
 
 
 @pytest.mark.asyncio
-async def test_a_message_that_cannot_be_sent_leaves_the_change_standing_and_marked_untold(
+async def test_a_mind_whose_owner_has_not_opened_its_bot_is_told_its_owner_was_not_told_and_the_change_stands(
     rules, inspector
 ):
-    rules.telegram.status = 502
-    wording = unique("changed while telegram was down")
+    wording = unique("changed with no chat to say it in")
+
+    added = await rules.add(rules.granted_token, wording)
+
+    assert added.status_code == 200, added.text
+    body = added.json()
+    assert body["stored"] is True
+    rule = int(body["id"])
+    assert (await _rule_row(inspector, rule))["content"] == wording
+    state, _text, error = (await _notices(inspector, rule))[0]
+    assert state == "failed"
+    assert "telegram bot has not been opened by" in error
+    assert body["notice"] == "failed"
+    assert "could NOT be told" in body["not_announced"]
+    assert "telegram bot has not been opened by" in body["not_announced"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_lookup_that_fails_leaves_the_change_standing_and_says_so_to_the_mind(
+    rules, inspector, monkeypatch
+):
+    from hive_data import broker_ops
+    from hive_data.errors import Unreachable
+
+    async def _down(*_a, **_k):
+        raise Unreachable("the lookup is down")
+
+    monkeypatch.setattr(broker_ops, "announcement_chat", _down)
+    wording = unique("changed while the lookup was down")
 
     added = await rules.add(rules.granted_token, wording)
 
     assert added.status_code == 200, added.text
     rule = int(added.json()["id"])
     assert (await _rule_row(inspector, rule))["content"] == wording
-    row = await inspector.fetchrow(
-        'SELECT "announced_at", "announce_error" FROM memory.shared_rule_changes '
-        'WHERE "memory_id" = $1', rule)
-    assert row["announced_at"] is None
-    assert "502" in row["announce_error"]
+    state, _text, error = (await _notices(inspector, rule))[0]
+    assert (state, "Unreachable" in error) == ("failed", True)
+    assert "could NOT be told" in added.json()["not_announced"]
 
 
 @pytest.mark.asyncio
@@ -350,50 +385,23 @@ async def test_a_new_shared_rule_is_compared_only_with_shared_rules_for_duplicat
 
 
 @pytest.mark.asyncio
-async def test_the_mind_is_told_when_the_person_could_not_be_told(
-    rules, inspector, monkeypatch
-):
-    """The sender itself failing is the same outcome as Telegram refusing:
-    the change stands, the record says untold, and the answer tells the mind
-    so, since it is the only one left who can tell the person."""
-    def _no_secrets(name):
-        raise RuntimeError("the secret store is not answering")
-
-    monkeypatch.setattr(notify_utils, "get_credential", _no_secrets)
-    wording = unique("changed while the sender was broken")
-
-    added = await rules.add(rules.granted_token, wording)
-
-    assert added.status_code == 200, added.text
-    body = added.json()
-    assert body["stored"] is True
-    assert body["announced"] is False
-    assert "could NOT be told" in body["not_announced"]
-    rule = int(body["id"])
-    assert (await _rule_row(inspector, rule))["content"] == wording
-    error = await inspector.fetchval(
-        'SELECT "announce_error" FROM memory.shared_rule_changes '
-        'WHERE "memory_id" = $1', rule)
-    assert error.startswith("RuntimeError")
-
-
-@pytest.mark.asyncio
-async def test_a_change_that_alters_nothing_is_neither_recorded_nor_announced(
+async def test_a_change_that_alters_nothing_is_neither_recorded_nor_put_up(
     rules, inspector
 ):
+    await _owner_opens_the_bot(inspector, rules)
     wording = unique("a rule sent back unchanged")
     rule = int((await rules.add(rules.granted_token, wording)).json()["id"])
-    told = len(rules.telegram.sent)
 
     same = await rules.change(rules.granted_token, rule, content=wording)
 
     assert same.status_code == 200, same.text
     assert same.json()["updated"] is False
+    assert "notice" not in same.json()
     assert await _record(inspector, rule) == [
         ("added", rules.granted_id, None, wording)]
-    assert len(rules.telegram.sent) == told
 
     tagged = await rules.change(rules.granted_token, rule, tags="planning")
     assert tagged.json()["updated"] is True, tagged.text
-    assert "changed the tags of" in rules.telegram.sent[-1]
-    assert len(rules.telegram.sent) == told + 1
+    notices = await _notices(inspector, rule)
+    assert len(notices) == 2
+    assert f"changed the tags of shared standing rule {rule}" in notices[1][1]

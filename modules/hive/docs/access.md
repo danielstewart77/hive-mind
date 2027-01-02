@@ -36,8 +36,15 @@ The memory store is what asks: on every attempt by a mind to add, change or
 delete a shared rule it reads `access_of(<the mind's resolved id>,
 "change-shared-rules")`, so taking the access away is the answer on that
 mind's very next attempt. Each change lands together with its row in
-`memory.shared_rule_changes` (schema step 31, `hive_data.shared_rules`) and
-the administrator is told once on Telegram. A service key such as the
+`memory.shared_rule_changes` (schema step 31, `hive_data.shared_rules`),
+and the row carries the notice of it (step 32). The memory store sends
+nothing to Telegram and holds no bot's token: the person who owns the mind
+is told once by that mind's own bot, which collects the notice from the
+gateway's announcement routes the way it collects an approval request's and
+reports whether Telegram took it. With no chat to say it in, the row says
+why from the start and the mind's own answer says its owner was not told. A
+notice a bot took and never reported on is recorded as unconfirmed after a
+minute, and one no bot collected within a day as not sent. A service key such as the
 console's is not governed by this access and its changes are not recorded
 there.
 
