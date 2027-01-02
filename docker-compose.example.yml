@@ -178,7 +178,12 @@ services:
       - /usr/src/app/.git/modules:ro
       # And the hive's whole shared keyring: this server speaks to no mind's
       # secrets and reads none, so the folder it would see through the
-      # checkout is an empty folder instead (review 887, J5).
+      # checkout is an empty folder instead (review 887, J5). The mount
+      # point is the folder the checkout itself carries — data/keyring/.gitkeep
+      # ships with the repository — because a tmpfs cannot be laid over a
+      # folder the read-only checkout bind does not have, and a fresh
+      # install with no keyring yet would fail to start this server, and the
+      # bots that depend on it, never (review 887, N3).
       - /usr/src/app/data/keyring
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
@@ -248,7 +253,12 @@ services:
       - /usr/src/app/.git/modules:ro
       # And the hive's whole shared keyring: this server speaks to no mind's
       # secrets and reads none, so the folder it would see through the
-      # checkout is an empty folder instead (review 887, J5).
+      # checkout is an empty folder instead (review 887, J5). The mount
+      # point is the folder the checkout itself carries — data/keyring/.gitkeep
+      # ships with the repository — because a tmpfs cannot be laid over a
+      # folder the read-only checkout bind does not have, and a fresh
+      # install with no keyring yet would fail to start this server, and the
+      # bots that depend on it, never (review 887, N3).
       - /usr/src/app/data/keyring
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
@@ -323,12 +333,16 @@ services:
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       # The surfaces write two places inside the checkout — the photo drop
       # folder and the per-mind state directory holding the picker claim
-      # file, the double-tap guard — so the host's data/ is bound
-      # read-write for the bot and the rest of the checkout stays
-      # read-only. The shared keyring is bound read-only over it: the bot
+      # file, the double-tap guard — so those two folders of the host's
+      # data/ are bound read-write for the bot and no more: the rest of
+      # data/ (the hive's SQLite files, training sets, reminders, another
+      # mind's surface state, backups) stays out of a compromised bot's
+      # reach, and the rest of the checkout stays read-only (review 887,
+      # J5, N2). The shared keyring is bound read-only over it: the bot
       # reads its own token from it, and the hive's keys stay the hive's
       # (review 887, J5).
-      - ${HOST_PROJECT_DIR:-.}/data:/usr/src/app/data
+      - ${HOST_PROJECT_DIR:-.}/data/telegram_photos:/usr/src/app/data/telegram_photos
+      - ${HOST_PROJECT_DIR:-.}/data/surfaces:/usr/src/app/data/surfaces
       - ${HOST_PROJECT_DIR:-.}/data/keyring:/usr/src/app/data/keyring:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped
@@ -457,12 +471,16 @@ services:
       - /dev/null:/usr/src/app/nervous-system/.env:ro
       # The surfaces write two places inside the checkout — the photo drop
       # folder and the per-mind state directory holding the picker claim
-      # file, the double-tap guard — so the host's data/ is bound
-      # read-write for the bot and the rest of the checkout stays
-      # read-only. The shared keyring is bound read-only over it: the bot
+      # file, the double-tap guard — so those two folders of the host's
+      # data/ are bound read-write for the bot and no more: the rest of
+      # data/ (the hive's SQLite files, training sets, reminders, another
+      # mind's surface state, backups) stays out of a compromised bot's
+      # reach, and the rest of the checkout stays read-only (review 887,
+      # J5, N2). The shared keyring is bound read-only over it: the bot
       # reads its own token from it, and the hive's keys stay the hive's
       # (review 887, J5).
-      - ${HOST_PROJECT_DIR:-.}/data:/usr/src/app/data
+      - ${HOST_PROJECT_DIR:-.}/data/telegram_photos:/usr/src/app/data/telegram_photos
+      - ${HOST_PROJECT_DIR:-.}/data/surfaces:/usr/src/app/data/surfaces
       - ${HOST_PROJECT_DIR:-.}/data/keyring:/usr/src/app/data/keyring:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped

@@ -127,6 +127,11 @@ venv.bak/
 sessions.db
 data/*
 !data/.gitkeep
+# The keyring folder ships with the checkout: the voice servers' mask
+# is a tmpfs over it, and a tmpfs needs the folder to exist (N3).
+!data/keyring/
+data/keyring/*
+!data/keyring/.gitkeep
 
 # Nervous-system runtime data — lucent SQLite store + WAL/SHM, broker db,
 # prune logs, backups
