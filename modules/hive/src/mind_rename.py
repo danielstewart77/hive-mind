@@ -224,9 +224,18 @@ def copy_key_folder(operation):
             if value:
                 mind_key_files.write(new, value, inference=inference)
                 made = True
+        # Story 1172, requirement 3: the recorded list beside the key travels
+        # with it. A renamed mind whose folder held the hive's list holds it
+        # under its new name too; without it the renamed mind's program reads
+        # no list and refuses its inference until the console writes one
+        # again, at the next registry change or console start.
+        addresses = mind_key_files.read_inference_list(old)
+        if addresses is not None:
+            mind_key_files.write_inference_list(new, addresses)
+            made = True
     except mind_key_files.KeyFileError as exc:
         remove_new_key_folder(operation, made_here=True)
-        raise ValueError(f'This mind\'s key could not be copied to the new name: {_words(exc)}') from None
+        raise ValueError(f'This mind\'s key or recorded proxy list could not be copied to the new name: {_words(exc)}') from None
     return made
 
 

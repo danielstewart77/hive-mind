@@ -230,6 +230,32 @@ def test_a_mind_made_in_the_console_is_renamed_with_its_key_under_the_new_name_a
     assert not mind_key_files.folder('original').exists()
 
 
+def test_a_renamed_mind_carries_the_recorded_proxy_list_its_folder_held(
+        rename_setup, monkeypatch):
+    """Story 1172, requirement 3: the recorded list beside the key travels
+    with a rename. A renamed mind whose folder held the hive's list holds it
+    under its new name; without it the renamed mind's program reads no list
+    and refuses its inference until the console writes one again, at the next
+    registry change or console start."""
+    import mind_key_files
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    mind_key_files.write('original', 'the-minds-key-0123456789')
+    mind_key_files.write_inference_list('original', ['http://proxy.test'])
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    assert response.status_code == 202, response.text
+
+    operation = testing.run(mind_rename.advance(response.json()['operation_id'], 'a-sign-in-key'))
+
+    assert operation['status'] == 'success'
+    assert mind_key_files.read_inference_list('renamed') == ['http://proxy.test']
+    # The old folder is gone whole: the key and the list beside it, or the
+    # folder stays behind holding a list nothing mounts.
+    assert not mind_key_files.folder('original').exists()
+
+
 def test_an_old_key_folder_that_cannot_be_removed_is_said_on_the_renamed_minds_page_record(
         rename_setup, monkeypatch):
     import mind_key_files

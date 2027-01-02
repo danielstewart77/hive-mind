@@ -153,7 +153,10 @@ def _hand_over(target: Path, owner: tuple[int, int]) -> None:
 
 
 #: A temporary key file the writer leaves only if it was killed mid-write.
-_TEMPORARY = re.compile(r"\.(?:key|inference-key)\.[0-9a-f]{12}\.tmp")
+#: The recorded list's temporaries are named the same way and swept the same
+#: way (story 1172, requirement 3).
+_TEMPORARY = re.compile(
+    r"\.(?:key|inference-key|recorded-inference\.json)\.[0-9a-f]{12}\.tmp")
 
 
 #: A temporary key file younger than this may be another writer's, mid-write.
@@ -279,16 +282,43 @@ def write_inference_list(name: str, addresses: list[str]) -> Path:
     return target
 
 
+def read_inference_list(name: str) -> list[str] | None:
+    """The recorded inference proxies written for this mind, or None when the
+    list is not there.
+
+    Raises `KeyFileError` for a file that is there and is not the shape the
+    console writes: that is not "no list", and the caller must not treat it as
+    one (story 1172, requirement 3)."""
+    import json as _json
+    target = folder(name) / INFERENCE_LIST_FILE_NAME
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise KeyFileError(f"{target} could not be read ({type(exc).__name__})") from None
+    try:
+        document = _json.loads(text)
+    except ValueError:
+        raise KeyFileError(f"{target} is not the JSON shape the hive writes") from None
+    addresses = document.get("addresses") if isinstance(document, dict) else None
+    if not isinstance(addresses, list) or not all(
+            isinstance(a, str) and a.strip() for a in addresses):
+        raise KeyFileError(f"{target} is not the shape the hive writes")
+    return addresses
+
+
 def remove(name: str) -> bool:
-    """Take this mind's key file, any leftover temporary key file, and its
-    folder away. True when a key file was there.
+    """Take this mind's key file, its recorded proxy list, any leftover
+    temporary key file, and its folder away. True when a key file was there.
 
     Used when a mind is unmade: a key left behind in a folder nothing mounts is
-    still a key on the host. A folder holding anything else is left."""
+    still a key on the host, and so is the list beside it (story 1172,
+    requirement 3). A folder holding anything else is left."""
     stem = _checked(name)
     directory = KEY_ROOT / stem
     gone = False
-    for filename in (FILE_NAME, INFERENCE_FILE_NAME):
+    for filename in (FILE_NAME, INFERENCE_FILE_NAME, INFERENCE_LIST_FILE_NAME):
         try:
             (directory / filename).unlink()
             gone = True
