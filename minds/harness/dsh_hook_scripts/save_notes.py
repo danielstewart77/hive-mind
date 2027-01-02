@@ -39,19 +39,17 @@ def self_started(env: dict | None = None) -> bool:
     return any(env.get(name) for name in _SELF_STARTED)
 
 
-def conversation_key(env: dict | None = None) -> str:
-    """Which conversation a note belongs to: the gateway's own id for it, which
-    survives a rotation. Where none is known (or it is not made only of letters,
-    digits, hyphen and underscore, so it could not be a real one and must never
-    become part of a file path), the install folder's shared key ``install``.
-    That shares notes between that mind's conversations, which only over-reports
-    a failed save; it never hides one, and a mind with no identity at all still
-    gets the note that says so."""
+def conversation_key(env: dict | None = None) -> str | None:
+    """Which conversation a note belongs to: the gateway's own id for it
+    (``HIVE_SESSION_ID``), which survives a rotation. The gateway hands it to
+    every conversation it runs for a mind, Claude, codex and dsh alike, and a
+    person's own interactive session lacks it. A run without a usable id (one
+    made only of letters, digits, hyphen and underscore, so it can never become
+    part of a path) is not a mind's conversation: it neither writes, shows nor
+    clears notes, and ``None`` says so."""
     env = os.environ if env is None else env
     named = (env.get("HIVE_SESSION_ID") or "").strip()
-    if _KEY.fullmatch(named):
-        return named
-    return "install"
+    return named if _KEY.fullmatch(named) else None
 
 
 def now_iso() -> str:
@@ -233,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args or self_started():
         return 0
     key = conversation_key()
+    if key is None:
+        return 0     # not a mind's conversation: nothing written, nothing cleared
     try:
         if args[0] == "write" and len(args) >= 3:
             write_note(notes_dir(), key, args[1], " ".join(args[2:]))
