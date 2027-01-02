@@ -9,22 +9,8 @@ registered with either service.
 
 from __future__ import annotations
 
-import os
-import sys
 import time
 from collections.abc import Generator
-
-# The memory store's own app, in-process: the nervous-system folder joins the
-# import path at its end, so the tools' modules keep their names and
-# `lucent_api` is found as the fallback. Without it this file's tests — the
-# replaced-key one this review added and the recorded-once one before it —
-# cannot reach the memory store on a bare host, and a test that cannot run
-# protects nothing.
-_NERVOUS_SYSTEM = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..",
-                 "nervous-system"))
-if _NERVOUS_SYSTEM not in sys.path:
-    sys.path.append(_NERVOUS_SYSTEM)
 
 import httpx
 import pytest
