@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -10,9 +11,12 @@ import subprocess
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 
-from auth_api import require_api_token, require_api_token_or_person
+from auth_api import bearer_value, require_api_token, require_api_token_or_person
+from hive_data import access
 from hitl import _check_hitl, hitl_gate
+import store
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +24,108 @@ router = APIRouter(prefix="/docker", tags=["docker"])
 
 # Basenames whose mutating operations are permanently blocked.
 MUTATE_BLOCKED = {"hive_mind_mcp", "hive-tools"}
+
+# --- Who may restart, rebuild or change a container (feature 834, story 1183,
+# --- requirements 76 to 78; behaviour B35). A person who is not an
+# --- administrator may act only on the container of a mind they own, read
+# --- from the hive's record of owners at the moment of the request, never
+# --- from what the request says about itself; the plain restart of their own
+# --- mind needs nobody's approval (Daniel, 2 January 2027: "Yes"). Every
+# --- refusal says why, in plain words (Daniel's standing rule of 29 November
+# --- 2026: errors are never silent).
+
+NO_MIND_NAMED = (
+    "This call names no mind, so it is not yours to restart: a person who is "
+    "not an administrator may act only on the container of a mind they own, "
+    "and a whole project — every container at once — is an administrator's. "
+    "The call did not run."
+)
+
+NOT_A_MIND = (
+    "{service} is not a mind of the hive, so it is not yours to restart. A "
+    "person who is not an administrator may restart, rebuild or change only "
+    "the container of a mind they own; a container that is not a mind — a "
+    "part of the hive itself — is an administrator's. The call did not run."
+)
+
+MIND_NO_OWNER = (
+    "{service} has no owner recorded, so it is nobody's to restart but an "
+    "administrator's. The call did not run."
+)
+
+MIND_SOMEONE_ELSE = (
+    "{service} belongs to {owner}, not to you, so it is not yours to restart. "
+    "A person who is not an administrator may restart, rebuild or change only "
+    "the container of a mind they own. The call did not run."
+)
+
+
+async def _caller_kind(request: Request, caller: str) -> tuple[str, str]:
+    """Whether the presented key is a person's own or a mind's, as `("person",
+    username)` or `("mind", holder)`. Read from the one record of keys on this
+    call, the same record the caller dependency took the key from: the gate
+    needs to tell a person from a mind, and the record is what says which."""
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        key = await access.key_for(bearer_value(header))
+        if key is not None and key.role == access.USER_KEY:
+            return "person", key.username
+    return "mind", caller
+
+
+async def _own_mind_refusal(person: str, service: str) -> str | None:
+    """Why a person who is not an administrator may not act on the container
+    this call names, or None when the container is a mind they own. Whose mind
+    it is comes from the hive's record of owners, read now. Raises 503 when
+    the record cannot be read: fail closed, said why."""
+    if not service.strip():
+        return NO_MIND_NAMED
+    try:
+        owner = await store.mind_owner(service)
+    except Exception as exc:  # noqa: BLE001 - fail closed, said why
+        raise ContainerRefused(
+            f"hive-tools could not read whose mind {service} is, so the "
+            "request is refused. Nothing ran.",
+            status_code=503,
+        ) from exc
+    if owner is None:
+        return NOT_A_MIND.format(service=service)
+    if not owner:
+        return MIND_NO_OWNER.format(service=service)
+    if owner != person.strip().lower():
+        return MIND_SOMEONE_ELSE.format(service=service, owner=owner)
+    return None
+
+
+#: The containers a mutating call is carrying right now, by project path and
+#: service: a second ask for the same container while one is under way is
+#: answered plainly, not run twice (story 1183's done-means).
+_IN_FLIGHT: set[tuple[str, str]] = set()
+
+#: What each mutating route calls its action, for the plain answer.
+_ACTION_WORD = {
+    "docker_compose_up": "rebuild",
+    "docker_compose_restart": "restart",
+    "docker_compose_down": "take down",
+}
+
+
+def _in_flight_key(path: str, service: str) -> tuple[str, str]:
+    return (os.path.normpath(os.path.abspath(path)), service.strip().lower())
+
+
+def _already_under_way(tool_name: str, service: str) -> JSONResponse:
+    """The plain answer to a second ask while one is under way. 403 and not
+    409 because the hive site carries the tools' own words to the person only
+    at 403 and 408; widening that is an edit to the site's main.py, which
+    story 1183 defers to story 1173 (same file)."""
+    target = service or "the whole project"
+    return JSONResponse(
+        {"error": (f"A {_ACTION_WORD.get(tool_name, 'change')} of {target} is "
+                   "already under way; this second one was not run. Ask again "
+                   "once it has finished.")},
+        status_code=403,
+    )
 
 
 class BlockedProjectError(Exception):
@@ -33,6 +139,21 @@ class BlockedProjectError(Exception):
     service restarting itself mid-request, which is a refusal and not a
     fault.
     """
+
+
+class ContainerRefused(Exception):
+    """A container the caller may not touch (feature 834, story 1183).
+
+    `status_code` is 403 when the container is not the caller's to act on,
+    and 503 when the hive's record could not be read to find out. The words
+    ride in `error`, the shape the hive site carries to the person; the gate
+    raises this rather than answering it, because a dependency's return value
+    is the route's argument, not a short-circuit.
+    """
+
+    def __init__(self, message: str, status_code: int = 403) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _run_subprocess(
@@ -87,12 +208,21 @@ def _result_json(rc: int, stdout: str, stderr: str) -> dict[str, Any]:
     }
 
 
-def docker_mutate_gate(tool_name: str):
+def docker_mutate_gate(tool_name: str, *, mind_target: bool = False):
     """Dependency for mutating docker endpoints.
 
     A mind's key, or a person's own key: the hive site restarts a mind for a
     signed-in person with that person's key, and the request waits on an
-    approval as theirs."""
+    approval as theirs.
+
+    `mind_target` marks the routes that restart, rebuild or otherwise change
+    the container a compose service names (story 834, 1183): for those, a
+    person who is not an administrator is refused for anything that is not a
+    mind they own — read from the hive's record at the moment of the request —
+    and the plain restart of their own mind runs without waiting for anyone's
+    approval. The refusal comes before any approval is raised, so a stranger's
+    ask is answered, not held.
+    """
 
     # Register for default approval seeding just like other gated tools.
     # Keep the Docker dependency below: it records the query string that
@@ -102,6 +232,7 @@ def docker_mutate_gate(tool_name: str):
     async def _check(
         request: Request,
         path: str = Query(...),
+        service: str = Query(""),
         caller_mind: str = Depends(require_api_token_or_person),
     ) -> str:
         if os.path.basename(os.path.normpath(path)) in MUTATE_BLOCKED:
@@ -109,6 +240,27 @@ def docker_mutate_gate(tool_name: str):
                 f"Mutating operations on '{path}' are blocked. This project "
                 "runs the service handling the request, so composing it "
                 "down or up from here would end the request that asked.")
+        if mind_target:
+            kind, _ = await _caller_kind(request, caller_mind)
+            if kind == "person":
+                try:
+                    admins = await store.admin_usernames()
+                except Exception as exc:  # noqa: BLE001 - fail closed, said why
+                    raise ContainerRefused(
+                        "hive-tools could not read who the hive's "
+                        "administrators are, so the request is refused. "
+                        "Nothing ran.",
+                        status_code=503,
+                    ) from exc
+                if caller_mind not in admins:
+                    refusal = await _own_mind_refusal(caller_mind, service)
+                    if refusal:
+                        raise ContainerRefused(refusal)
+                    if tool_name == "docker_compose_restart":
+                        # The plain restart of one's own mind: it happens
+                        # without waiting for anyone's approval (requirement
+                        # 76). A rebuild keeps the approval it needs today.
+                        return caller_mind
         body_bytes = await request.body()
         qs = str(request.query_params)
         tool_path = f"{request.url.path}?{qs}" if qs else request.url.path
@@ -131,15 +283,23 @@ def docker_mutate_gate(tool_name: str):
 async def compose_up(
     path: str = Query(...),
     service: str = "",
-    caller: str = Depends(docker_mutate_gate("docker_compose_up")),
+    caller: str = Depends(docker_mutate_gate("docker_compose_up", mind_target=True)),
 ) -> Any:
     """Build and start a Docker Compose project."""
     err = _validate_path(path) or _validate_service(service)
     if err:
         return {"error": err}
-    subcmd = ["up", "-d", "--build"] + ([service] if service else [])
-    cmd, cwd = _compose_cmd(path, subcmd)
-    rc, stdout, stderr = _run_subprocess(cmd, cwd=cwd, timeout=300)
+    key = _in_flight_key(path, service)
+    if key in _IN_FLIGHT:
+        return _already_under_way("docker_compose_up", service)
+    _IN_FLIGHT.add(key)
+    try:
+        subcmd = ["up", "-d", "--build"] + ([service] if service else [])
+        cmd, cwd = _compose_cmd(path, subcmd)
+        rc, stdout, stderr = await asyncio.to_thread(
+            _run_subprocess, cmd, cwd, timeout=300)
+    finally:
+        _IN_FLIGHT.discard(key)
     return _result_json(rc, stdout, stderr)
 
 
@@ -147,29 +307,47 @@ async def compose_up(
 async def compose_restart(
     path: str = Query(...),
     service: str = "",
-    caller: str = Depends(docker_mutate_gate("docker_compose_restart")),
+    caller: str = Depends(docker_mutate_gate(
+        "docker_compose_restart", mind_target=True)),
 ) -> Any:
     """Restart a Docker Compose service or whole project."""
     err = _validate_path(path) or _validate_service(service)
     if err:
         return {"error": err}
-    subcmd = ["restart"] + ([service] if service else [])
-    cmd, cwd = _compose_cmd(path, subcmd)
-    rc, stdout, stderr = _run_subprocess(cmd, cwd=cwd)
+    key = _in_flight_key(path, service)
+    if key in _IN_FLIGHT:
+        return _already_under_way("docker_compose_restart", service)
+    _IN_FLIGHT.add(key)
+    try:
+        subcmd = ["restart"] + ([service] if service else [])
+        cmd, cwd = _compose_cmd(path, subcmd)
+        rc, stdout, stderr = await asyncio.to_thread(
+            _run_subprocess, cmd, cwd)
+    finally:
+        _IN_FLIGHT.discard(key)
     return _result_json(rc, stdout, stderr)
 
 
 @router.post("/down")
 async def compose_down(
     path: str = Query(...),
-    caller: str = Depends(docker_mutate_gate("docker_compose_down")),
+    caller: str = Depends(docker_mutate_gate(
+        "docker_compose_down", mind_target=True)),
 ) -> Any:
     """Stop and remove all containers in a project."""
     err = _validate_path(path)
     if err:
         return {"error": err}
-    cmd, cwd = _compose_cmd(path, ["down"])
-    rc, stdout, stderr = _run_subprocess(cmd, cwd=cwd)
+    key = _in_flight_key(path, "")
+    if key in _IN_FLIGHT:
+        return _already_under_way("docker_compose_down", "")
+    _IN_FLIGHT.add(key)
+    try:
+        cmd, cwd = _compose_cmd(path, ["down"])
+        rc, stdout, stderr = await asyncio.to_thread(
+            _run_subprocess, cmd, cwd)
+    finally:
+        _IN_FLIGHT.discard(key)
     return _result_json(rc, stdout, stderr)
 
 

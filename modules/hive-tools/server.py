@@ -32,7 +32,7 @@ from hitl import (
 )
 from hive_logging import configure_logging, install_fastapi_logging, log_event
 from schemas import HITLRespondRequest
-from tools.docker_ops import BlockedProjectError
+from tools.docker_ops import BlockedProjectError, ContainerRefused
 
 log = configure_logging("hive-tools")
 
@@ -268,6 +268,19 @@ def create_app() -> FastAPI:
         exception class this application's own code raises is not.
         """
         return JSONResponse({"error": str(exc)}, status_code=403)
+
+    @app.exception_handler(ContainerRefused)
+    async def container_refused_handler(
+        request: Request, exc: ContainerRefused,
+    ) -> JSONResponse:
+        """A container the caller may not touch (feature 834, story 1183).
+
+        403 when the container is not the caller's to act on — a mind that is
+        not theirs, a container that is not a mind, a whole project — and 503
+        when the hive's record could not be read to find out. The words ride
+        in `error`, the shape the hive site carries to the person at 403."""
+        return JSONResponse({"error": str(exc)},
+                            status_code=exc.status_code)
 
     # Include tool routers
     try:
