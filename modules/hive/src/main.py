@@ -2819,6 +2819,23 @@ async def _build_edge_mind_bootstrap(body: dict) -> dict:
             + shlex.quote(f"s|{placeholder}|{proxy_url}|g")
             + " config.yaml"
         )
+    # The replacement is verified, not assumed: a sed whose placeholder the
+    # example no longer spells matches nothing and exits clean, leaving the
+    # set-up pointing at a placeholder address the mind on the other machine
+    # would dial. A set-up that cannot write the recorded proxy's address
+    # fails here, in words, never silently.
+    runtime_commands.append(
+        "grep -qF " + shlex.quote(proxy_url) + " config.yaml"
+        + " || { echo "
+        + shlex.quote(
+            "Edge set-up refused: config.yaml does not carry the recorded "
+            "inference proxy address after the replacement, so the example "
+            "settings no longer hold the placeholder this set-up replaces. "
+            "Update the edge repository's example settings or record the "
+            "proxy again."
+        )
+        + " >&2; exit 1; }"
+    )
     configure_runtime = " && ".join(runtime_commands)
     commands = [
         {

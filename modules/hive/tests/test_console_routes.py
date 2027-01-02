@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from unittest.mock import AsyncMock, patch
 
@@ -577,6 +578,48 @@ def test_edge_setup_with_no_recorded_inference_proxy_is_refused(tmp_path, monkey
     )
     assert response.status_code == 400
     assert "recorded inference proxy" in response.json()["detail"].lower()
+
+
+def test_the_edge_set_up_fails_loudly_when_the_address_is_not_written(
+        tmp_path, monkeypatch):
+    """Story 1172, requirement 6: the replacement is verified, not assumed.
+    A sed whose placeholder the example no longer spells matches nothing and
+    exits clean, leaving the set-up pointing at a placeholder address the
+    mind on the other machine would dial. The set-up's own commands fail in
+    words when the recorded proxy's address is not in the file afterwards."""
+    client = _authed_client(tmp_path, monkeypatch)
+    response = client.post(
+        "/api/edge-minds/bootstrap",
+        json=_bootstrap_body(provider="ollama", default_model="qwen3:8b"),
+    )
+    assert response.status_code == 200
+    providers = client.get("/api/settings/providers").json()["providers"]
+    proxy = next(p for p in providers if p["id"] == "hive-proxy")
+    root = proxy["base_url"].rstrip("/")
+    segments = [seg for seg in response.json()["command"].split(" && ")
+                if "config.yaml" in seg]
+
+    # The example holding the placeholder: the seds write the recorded
+    # proxy's address, and the verification finds it.
+    work = tmp_path / "edge"
+    work.mkdir()
+    (work / "config.yaml").write_text("ollama: http://your-ollama-host:11434\n")
+    for seg in segments:
+        done = subprocess.run(["sh", "-c", seg], cwd=work,
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+    written = (work / "config.yaml").read_text()
+    assert root in written
+    assert "your-ollama-host" not in written
+
+    # The example without the placeholder: the seds match nothing, and the
+    # verification fails the set-up in words instead of leaving it pointing
+    # at a placeholder.
+    (work / "config.yaml").write_text("ollama: http://elsewhere:11434\n")
+    last = subprocess.run(["sh", "-c", segments[-1]], cwd=work,
+                          capture_output=True, text=True)
+    assert last.returncode != 0
+    assert "Edge set-up refused" in last.stderr
 
 
 def test_edge_mind_bootstrap_preserves_an_empty_surface_selection(
