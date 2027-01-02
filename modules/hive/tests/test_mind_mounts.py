@@ -951,14 +951,18 @@ def test_a_backup_of_the_gateways_settings_file_is_masked_too(
 
 def test_a_folder_that_cannot_be_read_says_so_and_masks_what_it_can(
         tmp_path, monkeypatch, caplog):
-    """Review 887, N9: a folder the masks cannot read no longer answers in
-    silence, and no longer breaks the save. The gateway's folder is made
-    unreadable: the log says the folder could not be listed and what waits
-    on it; the fixed place inside it is masked anyway, because a grant's
-    contract is to hide it and a mask over a path that is not there harms
-    nothing, and the log says so; the backup the listing could not name is
-    not masked; and the readable root's backup still is."""
+    """Review 887, N9, N12: a folder the masks cannot read no longer answers
+    in silence, and no longer breaks the save. The gateway's folder cannot
+    be read — injected as a failure at the filesystem boundary rather than a
+    chmod 0o000, because chmod stops nobody who is root and the test must
+    fail for the same reason on every host: the log says the folder could
+    not be listed and what waits on it; the fixed place inside it is masked
+    anyway, because a grant's contract is to hide it and the mask is laid at
+    the container's own path from a source that always exists; the backup
+    the listing could not name is not masked; and the readable root's
+    backup still is."""
     import logging
+    from pathlib import Path
 
     _dev, checkout = _a_checkout_with_secret_places(tmp_path, monkeypatch)
     (checkout / ".env.before-classifier-20261230T022816Z").write_text(
@@ -966,13 +970,28 @@ def test_a_folder_that_cannot_be_read_says_so_and_masks_what_it_can(
     (checkout / "nervous-system" / ".env.before-gateway-20261230T022816Z").write_text(
         "COMMS_BEARER_TOKEN=y\n")
     gateway_folder = checkout / "nervous-system"
-    gateway_folder.chmod(0o000)
-    try:
-        with caplog.at_level(logging.ERROR, logger="hive-control-plane"):
-            tmpfs, binds = mind_mounts_module.required_secret_masks(
-                ["${HOST_PROJECT_DIR:-.}:/usr/src/app:ro"], None)
-    finally:
-        gateway_folder.chmod(0o755)
+
+    def _under_gateway(place) -> bool:
+        here = str(place)
+        return here == str(gateway_folder) or here.startswith(str(gateway_folder) + os.sep)
+
+    real_iterdir, real_exists = Path.iterdir, Path.exists
+
+    def _unreadable_iterdir(self):
+        if _under_gateway(self):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    def _unreadable_exists(self):
+        if _under_gateway(self):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "iterdir", _unreadable_iterdir)
+    monkeypatch.setattr(Path, "exists", _unreadable_exists)
+    with caplog.at_level(logging.ERROR, logger="hive-control-plane"):
+        tmpfs, binds = mind_mounts_module.required_secret_masks(
+            ["${HOST_PROJECT_DIR:-.}:/usr/src/app:ro"], None)
 
     listed = [r.getMessage() for r in caplog.records
               if "could not be listed" in r.getMessage()]
