@@ -1,0 +1,132 @@
+{
+  "nodes": [
+    {
+      "id": "282769743a76cde5",
+      "x": -520,
+      "y": -360,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Universal Testing Standard.md"
+    },
+    {
+      "id": "a1req00000000001",
+      "x": -2020,
+      "y": 300,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Refute Requirements.md"
+    },
+    {
+      "id": "a2edg00000000002",
+      "x": -1520,
+      "y": 300,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Refute Edges.md"
+    },
+    {
+      "id": "8e6416e960819d1e",
+      "x": -1020,
+      "y": 300,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Unit Test Standard.md"
+    },
+    {
+      "id": "542300d5fff650aa",
+      "x": -520,
+      "y": 300,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Integration Test Standard.md"
+    },
+    {
+      "id": "eebed286cc9d808b",
+      "x": -20,
+      "y": 300,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/End-to-End Test Standard.md"
+    },
+    {
+      "id": "a3tst00000000003",
+      "x": -520,
+      "y": 900,
+      "width": 400,
+      "height": 400,
+      "type": "file",
+      "file": "specs/skills/test-standards/Refute Tests.md"
+    }
+  ],
+  "edges": [
+    {
+      "id": "5a6b5d5d43114538",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "bottom",
+      "toNode": "542300d5fff650aa",
+      "toSide": "top"
+    },
+    {
+      "id": "c6dffa7aed8c7e1a",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "bottom",
+      "toNode": "eebed286cc9d808b",
+      "toSide": "top"
+    },
+    {
+      "id": "b3a0f1b0dfe3c515",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "bottom",
+      "toNode": "8e6416e960819d1e",
+      "toSide": "top"
+    },
+    {
+      "id": "e1req0000000001a",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "bottom",
+      "toNode": "a1req00000000001",
+      "toSide": "top"
+    },
+    {
+      "id": "e2edg0000000002a",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "bottom",
+      "toNode": "a2edg00000000002",
+      "toSide": "top"
+    },
+    {
+      "id": "e3tst0000000003a",
+      "fromNode": "282769743a76cde5",
+      "fromSide": "right",
+      "toNode": "a3tst00000000003",
+      "toSide": "right"
+    },
+    {
+      "id": "e4tst0000000004a",
+      "fromNode": "8e6416e960819d1e",
+      "fromSide": "bottom",
+      "toNode": "a3tst00000000003",
+      "toSide": "top"
+    },
+    {
+      "id": "e5tst0000000005a",
+      "fromNode": "542300d5fff650aa",
+      "fromSide": "bottom",
+      "toNode": "a3tst00000000003",
+      "toSide": "top"
+    },
+    {
+      "id": "e6tst0000000006a",
+      "fromNode": "eebed286cc9d808b",
+      "fromSide": "bottom",
+      "toNode": "a3tst00000000003",
+      "toSide": "top"
+    }
+  ]
+}
