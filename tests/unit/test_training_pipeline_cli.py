@@ -237,7 +237,10 @@ def test_export_redact_writes_placeholders(capsys, corpus, ledger, tmp_path):
     assert "REDACTED" in body
 
 
-def test_train_dry_run_plans_without_launching(capsys, corpus, ledger, tmp_path):
+def test_train_dry_run_plans_without_launching(
+        capsys, corpus, ledger, tmp_path, hive_folder):
+    # The hive_folder fixture holds the hive's training folder to this test's
+    # own root (requirement 54), so the train file below lies inside it.
     train_file = tmp_path / "train.jsonl"
     train_file.write_text('{"messages": []}\n')
     code, payload = _run(
@@ -253,7 +256,11 @@ def test_train_dry_run_plans_without_launching(capsys, corpus, ledger, tmp_path)
     assert runs["runs"] == []
 
 
-def test_failures_are_reported_as_json_with_a_nonzero_exit(capsys, tmp_path, ledger):
+def test_failures_are_reported_as_json_with_a_nonzero_exit(
+        capsys, tmp_path, ledger, hive_folder):
+    # A plan for a file that is missing is a plan, not a crash — but the file
+    # must lie inside the hive's training folder for the plan to be reached
+    # at all (requirement 54); the fixture holds the folder to tmp_path.
     code, payload = _run(
         capsys,
         ["--ledger", str(ledger), "train", "--train-file", str(tmp_path / "x"), "--dry-run"],
@@ -285,7 +292,8 @@ def test_base_models_lists_the_catalog_with_a_default(capsys, corpus, ledger):
     assert all(model["note"] for model in payload["models"])
 
 
-def test_train_passes_every_knob_into_the_spec(capsys, corpus, ledger, tmp_path):
+def test_train_passes_every_knob_into_the_spec(
+        capsys, corpus, ledger, tmp_path, hive_folder):
     """The console exposes these; a knob that never reaches the spec is a lie."""
     train_file = tmp_path / "train.jsonl"
     train_file.write_text('{"messages": []}\n')
@@ -334,7 +342,7 @@ def test_train_passes_every_knob_into_the_spec(capsys, corpus, ledger, tmp_path)
 
 
 def test_an_explicit_lora_alpha_overrides_the_derived_one(
-    capsys, corpus, ledger, tmp_path
+    capsys, corpus, ledger, tmp_path, hive_folder
 ):
     train_file = tmp_path / "train.jsonl"
     train_file.write_text('{"messages": []}\n')
@@ -355,7 +363,8 @@ def test_an_explicit_lora_alpha_overrides_the_derived_one(
     assert payload["spec"]["lora_alpha"] == 128
 
 
-def test_deploy_records_a_refusal_in_the_ledger(capsys, corpus, ledger, tmp_path):
+def test_deploy_records_a_refusal_in_the_ledger(
+        capsys, corpus, ledger, tmp_path, hive_folder):
     """A deploy that never reached Ollama still has to be visible as history."""
     code, payload = _run(
         capsys,
@@ -378,7 +387,8 @@ def test_deploy_records_a_refusal_in_the_ledger(capsys, corpus, ledger, tmp_path
     assert runs["runs"][0]["status"] == "failed"
 
 
-def test_deploy_takes_the_serve_tag_from_the_catalog(capsys, corpus, ledger, tmp_path):
+def test_deploy_takes_the_serve_tag_from_the_catalog(
+        capsys, corpus, ledger, tmp_path, hive_folder):
     adapter = tmp_path / "adapter"
     adapter.mkdir()
     (adapter / "adapter_model.safetensors").write_bytes(b"weights")
@@ -445,3 +455,136 @@ def test_status_lists_exported_datasets_and_trained_adapters(
     assert adapter["name"] == "skippy-lora"
     assert adapter["trained"] is True
     assert adapter["base_model"] == "Qwen/Qwen3-8B"
+
+
+# --- Feature 834, story 1171, requirement 54: the command-line door -------
+#
+# The tools service holds its requests to the hive's own trainer and folder;
+# these tests hold the operator's own door to the same two things. Each one
+# calls the real CLI through its real entry point and asserts on what it
+# produced — the refusal in plain words, the ledger left unopened — with the
+# launch and deploy calls guarded: that is where the process stops being the
+# test's and a container or a served model would go out, and a refusal that
+# stopped refusing must not reach it.
+
+
+@pytest.fixture
+def hive_folder(tmp_path, monkeypatch):
+    """The hive's own training folder, at a filesystem root of the test's
+    own, with a training file inside it in its own subfolder — so a folder
+    chosen from the training file's parent is a different folder from the
+    hive's own. Tests whose own paths must sit inside the hive's folder take
+    this fixture and use their tmp_path as the folder."""
+    folder = tmp_path.resolve()
+    train = folder / "corpus" / "train.jsonl"
+    train.parent.mkdir(exist_ok=True)
+    train.write_text('{"messages": []}\n')
+    monkeypatch.setattr(cli, "HIVE_TRAINING_FOLDER", folder)
+    monkeypatch.setattr(cli, "DEFAULT_SETS_DIR", folder / "training_sets")
+    return folder
+
+
+def _guard_launch_or_deploy(monkeypatch, name):
+    calls = []
+
+    def guarded(*a, **k):
+        calls.append((a, k))
+        return {"launched": False, "blockers": ["test guard"],
+                "error": "test guard"}
+
+    monkeypatch.setattr(cli, name, guarded)
+    return calls
+
+
+def test_the_command_line_trainer_refuses_a_program_of_its_own(
+        capsys, ledger, hive_folder, monkeypatch):
+    """Requirement 54. A training run uses the hive's own training program;
+    the command-line tool refuses a request that names one, in plain words,
+    before anything is written or run — an operator at a shell included."""
+    calls = _guard_launch_or_deploy(monkeypatch, "launch")
+    code, payload = _run(
+        capsys,
+        ["--ledger", str(ledger), "train",
+         "--train-file", str(hive_folder / "corpus" / "train.jsonl"),
+         "--image", "a-mind-s-own-trainer:latest", "--dry-run"],
+    )
+    assert code == 1
+    assert "hive's own training program" in payload["error"]
+    assert not ledger.exists()
+    assert calls == []
+
+
+def test_the_command_line_deployer_refuses_a_program_of_its_own(
+        capsys, ledger, hive_folder, monkeypatch):
+    """Requirement 54. The step that puts a trained model into service uses
+    the hive's own program too; the command-line tool refuses a request that
+    names one, whoever sits at the shell."""
+    calls = _guard_launch_or_deploy(monkeypatch, "deploy")
+    code, payload = _run(
+        capsys,
+        ["--ledger", str(ledger), "deploy", "--name", "x-lora",
+         "--adapter-dir", str(hive_folder / "corpus"),
+         "--image", "a-mind-s-own-trainer:latest"],
+    )
+    assert code == 1
+    assert "hive's own training program" in payload["error"]
+    assert not ledger.exists()
+    assert calls == []
+
+
+def test_the_command_line_trainer_refuses_a_folder_outside_the_hive_s(
+        capsys, ledger, hive_folder, monkeypatch):
+    """Requirement 54. Every file and folder a run reads or writes lies
+    inside the hive's training folder; the command-line tool refuses a named
+    one outside it — the training file, the evaluation file and the output
+    folder alike — before anything is written or run."""
+    calls = _guard_launch_or_deploy(monkeypatch, "launch")
+    inside = hive_folder / "corpus" / "train.jsonl"
+    outside = "/outside-the-hive"
+    for extra in (
+        ["--train-file", f"{outside}/train.jsonl"],
+        ["--train-file", str(inside), "--eval-file", f"{outside}/eval.jsonl"],
+        ["--train-file", str(inside), "--out-dir", outside],
+    ):
+        code, payload = _run(
+            capsys,
+            ["--ledger", str(ledger), "train", *extra, "--dry-run"],
+        )
+        assert code == 1, extra
+        assert "hive's own training folder" in payload["error"], extra
+        assert not ledger.exists()
+    assert calls == []
+
+
+def test_the_command_line_deployer_refuses_a_folder_outside_the_hive_s(
+        capsys, ledger, hive_folder, monkeypatch):
+    """Requirement 54. The step that puts a trained model into service reads
+    its adapter from the hive's own folder; the command-line tool refuses an
+    adapter folder outside it, before anything is written or run."""
+    calls = _guard_launch_or_deploy(monkeypatch, "deploy")
+    code, payload = _run(
+        capsys,
+        ["--ledger", str(ledger), "deploy", "--name", "x-lora",
+         "--adapter-dir", "/outside-the-hive/adapter"],
+    )
+    assert code == 1
+    assert "hive's own training folder" in payload["error"]
+    assert not ledger.exists()
+    assert calls == []
+
+
+def test_the_command_line_trainer_writes_into_the_hive_s_folder_when_no_folder_is_named(
+        capsys, ledger, hive_folder):
+    """Requirement 54. A command-line request that names no output folder is
+    not given one chosen from where its training file happens to be: the
+    hive's own, named after the run, is what the plan writes into — as the
+    tools service's request that names none is."""
+    code, payload = _run(
+        capsys,
+        ["--ledger", str(ledger), "train",
+         "--train-file", str(hive_folder / "corpus" / "train.jsonl"),
+         "--name", "my-run", "--dry-run"],
+    )
+    assert code == 0, payload
+    planned = Path(payload["spec"]["output_dir"])
+    assert planned == hive_folder / "training_sets" / "my-run" / "adapter"
