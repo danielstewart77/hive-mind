@@ -578,6 +578,13 @@ async def advance(operation_id, key):
             if (operation['status'] == 'success'
                     and operation.get('edge_list') == 'not-updated'):
                 await asyncio.to_thread(_note_edge_list, operation)
+                # The redo's own word is the record's latest, and the page
+                # shows `detail`: it is recomputed from the step's new state
+                # and note, so a retry that put the list right takes the old
+                # reason off the page's text and a retry that failed for a
+                # new reason carries the new one (story 1056 re-review,
+                # major 3).
+                operation['detail'] = _renamed_detail(operation)
                 save(operation)
             return public(operation)
         if operation['status'] in ('recovering', 'recovery_required'):
