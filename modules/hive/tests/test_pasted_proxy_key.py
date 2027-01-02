@@ -97,6 +97,46 @@ def test_rejected_key_leaves_an_existing_minds_key_unchanged(creation):
     assert env.read_text() == before
 
 
+def test_replacing_the_key_of_a_mind_with_no_owner_is_refused(creation):
+    """Story 1173, Done means: no action on the hive site gives a mind an
+    owner as a side effect. A mind on its older per-service lines with no
+    owner: the replacement is refused until an administrator sets the owner,
+    and nothing is written and nothing of the key shown."""
+    client, minds, env, _, _ = creation
+    (minds / "existing/runtime.yaml").write_text("name: existing\nremote: false\n")
+    env.write_text(env.read_text() + "PROXY_TOKEN_EXISTING=previous-key\n")
+
+    response = client.put("/api/minds/existing/proxy-key", json={"proxy_key": KEY})
+
+    assert response.status_code == 409, response.text
+    assert "no owner" in response.json()["detail"]
+    # Nothing was written: the mind's older line stands as it was.
+    assert credentials_data._read_env_value(env, "PROXY_TOKEN_EXISTING") == "previous-key"
+    assert KEY not in response.text
+
+
+def test_a_mind_on_its_key_with_no_owner_in_the_record_is_refused_too(creation):
+    """The same refusal on the one-key path: an administrator replacing the
+    key of a mind the record holds no owner for is refused — recording the
+    key under the administrator's name would make the mind theirs."""
+    from hive_data import core
+    from hive_site import testing
+
+    client, minds, env, _, _ = creation
+    (minds / "existing/runtime.yaml").write_text("name: existing\nremote: false\n")
+    mind_key_files.write("existing", "existing-key-0123456789")
+    testing.run(core.upsert_mind(
+        mind_id="11111111-1111-1111-1111-111111111111", name="existing",
+        gateway_url="http://existing:8420", model="fixture-model",
+        harness="codex_cli", registered_at=1, last_seen=1, owner=""))
+
+    response = client.put("/api/minds/existing/proxy-key", json={"proxy_key": KEY})
+
+    assert response.status_code == 409, response.text
+    assert "no owner" in response.json()["detail"]
+    assert KEY not in response.text
+
+
 @pytest.mark.parametrize("harness,provider", [
     ("codex_cli", "openai"), ("claude_cli", "anthropic"),
     ("dsh", "openai"), ("dsh", "anthropic"), ("dsh", "ollama"),

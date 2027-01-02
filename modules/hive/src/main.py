@@ -4754,6 +4754,18 @@ async def api_mind_voice_update(
     }
 
 
+#: Why replacing the key of a mind with no owner is refused (story 1173,
+#: Done means): no action on the hive site gives a mind an owner as a side
+#: effect, and a key recorded under the replacer's name would make the mind
+#: theirs. An administrator sets the owner with the move-to-another-owner
+#: action first.
+_NO_OWNER_KEY_REFUSAL = (
+    "This Mind has no owner. Replacing its key is refused until an "
+    "administrator sets its owner with the move-to-another-owner action; a "
+    "key recorded under the name of whoever replaces it would make this "
+    "their own Mind.")
+
+
 @app.get("/api/minds/{name}/proxy-key")
 async def api_mind_proxy_key_status(name: str, user: dict = Depends(require_auth)):
     """What a key replacement left undone for this mind, in words; nothing
@@ -4800,15 +4812,21 @@ async def api_mind_proxy_key_update(
                 "next_step": "The Mind will use the new inference key on its next request.",
             }
         if older:
+            owner = str(configuration.get("owner") or "").strip()
+            if not owner:
+                raise HTTPException(status_code=409, detail=_NO_OWNER_KEY_REFUSAL)
             await holder_credentials.store_mind_proxy_key(
-                name, str(configuration.get("owner") or user["username"]), key,
+                name, owner, key,
             )
             return {"saved": True, "restart_required": True, "warning": warning}
         row = await core.get_mind_by_id_or_name(name)
         if not row:
             raise HTTPException(status_code=404, detail="Mind not found")
+        owner = str(row.get("owner") or "").strip()
+        if not owner:
+            raise HTTPException(status_code=409, detail=_NO_OWNER_KEY_REFUSAL)
         replaced = await holder_credentials.replace_mind_key(
-            str(row["name"]), str(row.get("owner") or user["username"]),
+            str(row["name"]), owner,
             str(row["mind_id"]), key, started_by=str(user["username"]))
     except holder_credentials.KeyHeldByAnother as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
