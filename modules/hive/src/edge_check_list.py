@@ -305,18 +305,22 @@ def _host_home_env(uid: int) -> dict[str, str]:
     return env
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+def _git(root: Path, *args: str, input: str | None = None) -> subprocess.CompletedProcess:
     """One git command in the working copy. A git that is not there, or a
     command that hangs, raises: the caller says it in the record. Run as the
     host user when this console runs as root over the operator's own
     checkout, so git's own ownership rule is met and the git objects the
-    commit makes are the operator's own (_host_identity)."""
+    commit makes are the operator's own (_host_identity) — with that user's
+    groups and none of root's extra ones, so the operator's repository hooks
+    never run under the console's supplementary groups (story 1056 review,
+    nit)."""
     identity = _host_identity()
-    as_host = {} if identity is None else {"user": identity[0], "group": identity[1]}
+    as_host = ({} if identity is None
+               else {"user": identity[0], "group": identity[1], "extra_groups": []})
     env = None if identity is None else _host_home_env(identity[0])
     return subprocess.run(["git", "-C", str(root), *args],
                           capture_output=True, text=True, timeout=_GIT_TIMEOUT,
-                          env=env, **as_host)
+                          env=env, input=input, **as_host)
 
 
 def _git_reason(done: subprocess.CompletedProcess) -> str:
