@@ -34,6 +34,10 @@ KEY_ROOT = Path(os.environ.get("HIVE_KEY_ROOT", "/mind_keys"))
 #: The file's name in a mind's folder, and where its folder appears in the mind.
 FILE_NAME = "key"
 INFERENCE_FILE_NAME = "inference-key"
+#: The recorded inference proxies, written beside the key (story 1172,
+#: requirement 3). The shape is kept equal by hand with the reader in
+#: core/mind_key.py, as the key shape is: {"addresses": [root URL, ...]}.
+INFERENCE_LIST_FILE_NAME = "recorded-inference.json"
 MOUNT = "/run/mind-key"
 
 #: What a key looks like. The same rule `core/mind_key.py` reads by (the mind
@@ -211,6 +215,55 @@ def write(name: str, value: str, *, inference: bool = False) -> Path:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(value + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _hand_over(temporary, owner)
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, target)
+    except OSError as exc:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise KeyFileError(f"{target} could not be written ({exc.strerror or exc})") from None
+    _fsync_directory(directory)
+    return target
+
+
+def write_inference_list(name: str, addresses: list[str]) -> Path:
+    """Write the recorded inference proxies for this mind, atomically. Returns
+    the file's path.
+
+    The same folder, the same ownership and the same atomicity as the key: the
+    list is the hive's own record of which addresses are recorded inference
+    proxies, written where the mind's program reads it and the mind's folder
+    cannot rewrite it (story 1172, requirement 3). The addresses are the
+    console's own record, not a key: they are checked to be text and written
+    as the JSON shape core/mind_key.py reads."""
+    stem = _checked(name)
+    if not isinstance(addresses, list) or not all(isinstance(a, str) and a.strip()
+                                                  for a in addresses):
+        raise KeyFileError("the recorded proxies are not a list of addresses, so they are not written")
+    if not KEY_ROOT.is_dir():
+        raise KeyFileError(f"{KEY_ROOT} is not there: this console was given no folder for mind keys")
+    directory = KEY_ROOT / stem
+    owner = _owner()
+    if owner is None:
+        raise KeyFileError("HIVE_MIND_UID or HIVE_MIND_GID is not a number, so the list is not written")
+    stale_temporaries(directory)
+    try:
+        directory.mkdir(mode=0o750, exist_ok=True)
+        _hand_over(directory, owner)
+        os.chmod(directory, 0o750)
+    except OSError as exc:
+        raise KeyFileError(f"{directory} could not be made ({exc.strerror or exc})") from None
+    import json as _json
+    target = directory / INFERENCE_LIST_FILE_NAME
+    temporary = directory / f".{target.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(_json.dumps({"addresses": addresses}, indent=2) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
         _hand_over(temporary, owner)

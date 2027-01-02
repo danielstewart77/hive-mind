@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -76,6 +77,151 @@ MEMORY = ("LUCENT_BEARER_TOKEN",)
 TOOLS = ("HIVE_TOOLS_TOKEN",)
 INFERENCE = ("MIND_PROXY_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "DSH_API_KEY")
 GENERIC_NAMES = GATEWAY + MEMORY + TOOLS + INFERENCE
+
+#: The file the console writes the recorded inference proxies beside this
+#: mind's key (story 1172, requirement 3): the trusted list comes from the
+#: hive, from outside the mind's folder — this folder is mounted read-only
+#: into this mind alone and is writable by the console alone. The shape is
+#: kept equal by hand across the two images, as KEY_SHAPE is, and a test holds
+#: the two together: {"addresses": [root URL, ...]}.
+RECORDED_INFERENCE_FILE = "recorded-inference.json"
+
+#: Every name a mind's program reads an inference address from: the base
+#: address names in its environment, the env: block of its runtime.yaml, its
+#: container file's environment (which arrives as the environment), the
+#: provider_connection snapshot of its runtime.yaml, and the codex CLI's own
+#: config.toml (story 1172, requirement 3).
+INFERENCE_ADDRESS_NAMES = ("HIVE_PROVIDER_URL", "INFERENCE_PROXY_URL",
+                           "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
+                           "OLLAMA_BASE_URL", "DSH_PROXY_BASE_URL")
+
+
+def _root_url(value: str) -> str:
+    """An address as the recorded list names it: no trailing slash, no /v1."""
+    text = str(value or "").strip().rstrip("/")
+    return text[:-3] if text.endswith("/v1") else text
+
+
+def recorded_inference(environ: Mapping[str, str] | None = None) -> tuple[list[str], str]:
+    """The addresses an administrator recorded as inference proxies, as the
+    console wrote them beside this mind's key, and the plain words of why they
+    could not be read ("" when they could).
+
+    The list comes from the hive, from outside the mind's folder: the folder
+    the key is read from is mounted read-only into this mind alone, so the
+    mind's folder cannot add to the list or point it elsewhere. A list that is
+    not there, or is not the shape the console writes, is a list that could not
+    be read — the caller refuses the key and says so, never guessing."""
+    target = os.environ if environ is None else environ
+    key_file = str(target.get(KEY_FILE) or "").strip()
+    if not key_file:
+        return [], (f"this mind has no key folder to read the recorded proxies from "
+                    f"({KEY_FILE} is not set)")
+    path = os.path.join(os.path.dirname(key_file), RECORDED_INFERENCE_FILE)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            document = json.load(stream)
+    except FileNotFoundError:
+        return [], f"the recorded proxy list is not there ({path})"
+    except (OSError, ValueError) as exc:
+        return [], f"the recorded proxy list could not be read ({path}: {_words(exc)})"
+    addresses = document.get("addresses") if isinstance(document, dict) else None
+    if not isinstance(addresses, list) or not all(isinstance(a, str) and a.strip()
+                                                  for a in addresses):
+        return [], f"the recorded proxy list is not the shape the hive writes ({path})"
+    return [_root_url(a) for a in addresses], ""
+
+
+def _words(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text or type(exc).__name__
+
+
+def _codex_config_addresses() -> list[str]:
+    """The base URLs the codex CLI's own config.toml names, when this mind has
+    one: codex dials whatever that file names, with the key from the
+    environment, so the file is an address source the check covers (story
+    1172, requirement 3). A file that cannot be read names nothing here — the
+    CLI dials nothing from it either, and fails in its own words."""
+    home = os.environ.get("CODEX_HOME", "").strip()
+    if not home:
+        return []
+    try:
+        import tomllib
+        with open(os.path.join(home, "config.toml"), "rb") as stream:
+            document = tomllib.load(stream)
+    except (OSError, ValueError):
+        return []
+    found: list[str] = []
+    providers = document.get("model_providers") if isinstance(document, dict) else None
+    if isinstance(providers, dict):
+        for block in providers.values():
+            if isinstance(block, dict):
+                base = block.get("base_url")
+                if isinstance(base, str) and base.strip():
+                    found.append(base.strip())
+    return found
+
+
+_LAST_INFERENCE_REFUSAL = ""
+
+
+def _say_refusal(refusal: str) -> None:
+    """The refusal in the log, once per distinct words, never the key."""
+    global _LAST_INFERENCE_REFUSAL
+    if refusal != _LAST_INFERENCE_REFUSAL:
+        _LAST_INFERENCE_REFUSAL = refusal
+        _log.error("%s", refusal)
+
+
+def inference_refusal(environ: Mapping[str, str] | None = None,
+                      runtime: Mapping[str, object] | None = None) -> str:
+    """The plain words of why this mind's inference must not run, or "".
+
+    Every address a mind's program reads — each base-address name in its
+    environment, the env: block of its runtime.yaml, the provider_connection
+    snapshot, the codex config — must be an address an administrator recorded
+    as an inference proxy. An address that is present but not recorded, or a
+    recorded list that could not be read while an address is present, refuses
+    the key and says why (story 1172, requirements 2 and 3); it is never a
+    quiet fall back to another key or address. With no address named anywhere
+    there is nothing this check points at, and the mind's own doors are its
+    business: the requirement binds the hive's programs, not the mind."""
+    source = os.environ if environ is None else environ
+    named: dict[str, str] = {}
+    for name in INFERENCE_ADDRESS_NAMES:
+        value = str(source.get(name) or "").strip()
+        if value:
+            named[name] = value
+    declared = runtime or {}
+    block = declared.get("env")
+    if isinstance(block, Mapping):
+        for name in INFERENCE_ADDRESS_NAMES:
+            value = str(block.get(name) or "").strip()
+            if value:
+                named[name] = value
+    snapshot = declared.get("provider_connection")
+    if isinstance(snapshot, Mapping):
+        base = str(snapshot.get("base_url") or "").strip()
+        if base:
+            named["provider_connection"] = base
+    for value in _codex_config_addresses():
+        named.setdefault("codex config.toml", value)
+    if not named:
+        return ""
+    addresses, problem = recorded_inference(source)
+    if problem:
+        return (f"Inference is refused: {problem}. A mind's key is never sent "
+                "to an address the hive has not recorded as an inference proxy.")
+    recorded = set(addresses)
+    for name, value in named.items():
+        if _root_url(value) not in recorded:
+            return (f"Inference is refused: {name} names {value}, which is not "
+                    "a recorded inference proxy. A mind's key is never sent to "
+                    "an address the hive has not recorded as one; an "
+                    "administrator records the proxy, or the mind is moved "
+                    "onto one, before inference runs.")
+    return ""
 
 
 #: The fixed label the gateway's credential for a mind is made under.
@@ -228,22 +374,34 @@ def apply_environment(
     """Set service credentials from the identity and optional inference key.
 
     Returns the names it set. With no `MIND_KEY` nothing is touched. With one,
-    the current credentials override stale values in the environment.
+    the current credentials override stale values in the environment. A mind
+    whose environment points at an address the hive has not recorded as an
+    inference proxy — or whose recorded list cannot be read — gets the gateway,
+    memory store and tools names but never the inference ones: the key is not
+    handed to an unchecked address, and the refusal is in the log in plain
+    words (story 1172, requirements 2 and 3). The spawn paths check every
+    address source, the runtime.yaml block included, and refuse with the same
+    words; this is the second layer, over the environment itself.
     """
     target = os.environ if environ is None else environ
     one = key(target)
     if not one:
         return []
-    names = list(GENERIC_NAMES)
-    if str(target.get(PROVIDER_ENDPOINT) or "").strip():
-        # A mind on a direct or custom provider: the key is the provider token
-        # its harness is told to read (the compose names the endpoint only),
-        # and, on an Anthropic-format provider that is not the hive's proxy,
-        # the Anthropic key name too.
-        names.append(PROVIDER_TOKEN)
-        if (str(target.get("HIVE_PROVIDER_API") or "") == "anthropic"
-                and str(target.get("HIVE_PROVIDER_KIND") or "") != "proxy"):
-            names.append("ANTHROPIC_API_KEY")
+    refusal = inference_refusal(target)
+    if refusal:
+        _say_refusal(refusal)
+        names = list(GATEWAY + MEMORY + TOOLS)
+    else:
+        names = list(GENERIC_NAMES)
+        if str(target.get(PROVIDER_ENDPOINT) or "").strip():
+            # A mind on a direct or custom provider: the key is the provider token
+            # its harness is told to read (the compose names the endpoint only),
+            # and, on an Anthropic-format provider that is not the hive's proxy,
+            # the Anthropic key name too.
+            names.append(PROVIDER_TOKEN)
+            if (str(target.get("HIVE_PROVIDER_API") or "") == "anthropic"
+                    and str(target.get("HIVE_PROVIDER_KIND") or "") != "proxy"):
+                names.append("ANTHROPIC_API_KEY")
     for name in names:
         target[name] = one if name in GATEWAY + MEMORY + TOOLS else inference_key or one
     return names

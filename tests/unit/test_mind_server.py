@@ -125,6 +125,16 @@ def homes(monkeypatch, tmp_path):
     codex_cli.THREADS.clear()
     mind_server.HARNESS_OF.clear()
     monkeypatch.setenv("MIND_KEY", ADMIN_TOKEN)
+    # Story 1172, requirement 3: the recorded proxies are the hive's own list,
+    # written beside the key in the folder mounted read-only into the mind. The
+    # suite's proxy is one of them, so the mind's check passes here as it does
+    # on a hive that has written the list.
+    key_folder = tmp_path / "mind-key"
+    key_folder.mkdir(parents=True, exist_ok=True)
+    (key_folder / "key").write_text(ADMIN_TOKEN)
+    (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+        json.dumps({"addresses": ["http://proxy.test"]}))
+    monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
     # A harness process running this suite carries its own model's figures,
     # and a spawn inherits the environment it runs in.
     for var in ("HIVE_MODEL_CONTEXT_WINDOW", "HIVE_ROTATION_THRESHOLD_TOKENS"):

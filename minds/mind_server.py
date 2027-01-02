@@ -383,6 +383,24 @@ def _login_check(harness: str) -> str | None:
     return "dsh has no login: no " + " and no ".join(missing) if missing else None
 
 
+def _current_runtime() -> dict:
+    """The runtime.yaml as it stands now. The mind's folder is its own to
+    write, so the inference check reads the file at the moment it checks, not
+    as it stood at boot (story 1172)."""
+    try:
+        return runtime_api.load_runtime(RUNTIME_PATH) or {}
+    except Exception:  # noqa: BLE001 - an unreadable runtime is its own fault
+        return {}
+
+
+def _inference_check(harness: str) -> str | None:
+    """Why this harness cannot run inference here, or None (story 1172,
+    requirements 2 and 3): every address the mind's program reads must be an
+    address an administrator recorded as an inference proxy, and the refusal
+    is the plain words the person is told."""
+    return mind_key.inference_refusal(os.environ, _current_runtime()) or None
+
+
 #: The checks a harness must pass to be offered, in the order their reasons
 #: are worth reading. Replaceable: a deployment whose login lives elsewhere
 #: swaps the one check rather than forking the route.
@@ -391,6 +409,7 @@ CHECKS: list[tuple[str, Callable[[str], str | None]]] = [
     ("cli", _cli_check),
     ("hooks", _hooks_check),
     ("login", _login_check),
+    ("inference", _inference_check),
 ]
 
 
@@ -531,6 +550,16 @@ async def create_session(req: Request) -> Any:
         )
     sid = str(body.get("session_id") or "")
     model = str(body.get("model") or "").strip()
+    # Story 1172, requirement 2: a mind pointed at an address the hive has not
+    # recorded as an inference proxy does not run inference and does not hand
+    # its key there — on every harness, claude included. The refusal reaches
+    # whoever asked, in plain words, and nothing is started.
+    refusal = mind_key.inference_refusal(os.environ, _current_runtime())
+    if refusal:
+        log_event(log, "session.refused", level=logging.WARNING, mind_id=MIND_ID,
+                  session_id=sid or None, harness=harness, reason="inference_refused")
+        return JSONResponse({"error": refusal, "reason": "inference_refused",
+                             "spawn_started": False}, status_code=503)
     if harness in PREFLIGHT_HARNESSES:
         # Answered now, while the gateway can still undo a switch: a codex or
         # dsh spawn holds nothing until the first turn, and a 200 here would
@@ -566,6 +595,12 @@ async def send_message(sid: str, req: Request) -> Any:
     adapter = _adapter_for(sid)
     if adapter is None:
         return JSONResponse({"error": f"Session {sid} not found"}, status_code=404)
+    # Story 1172, requirement 2: a per-turn harness spawns on the message; the
+    # address it would spawn at is checked before the key goes with it.
+    refusal = mind_key.inference_refusal(os.environ, _current_runtime())
+    if refusal:
+        return JSONResponse({"error": refusal, "reason": "inference_refused"},
+                            status_code=503)
     return await adapter.send(sid, await req.json())
 
 
@@ -689,10 +724,23 @@ async def handover(request: Request) -> Any:
     return {"text": text}
 
 
+def _gated_pane(call):
+    """The inference refusal at the pane boundary too (story 1172, requirement
+    2): a pane is a spawn, and a pane running on an unrecorded address would
+    send the key there — at attach and at every rotation that respawns it."""
+    def gated(*args, **kwargs):
+        refusal = mind_key.inference_refusal(os.environ, _current_runtime())
+        if refusal:
+            raise ValueError(refusal)
+        return call(*args, **kwargs)
+    return gated
+
+
 install_pty_attach(
     app, mind_name=NAME, mind_dir=MIND_DIR,
     adapters={
-        name: PaneAdapter(adapter.TERMINALS, adapter._spawn_pty, adapter._rotate_pty)
+        name: PaneAdapter(adapter.TERMINALS, _gated_pane(adapter._spawn_pty),
+                          _gated_pane(adapter._rotate_pty))
         for name, adapter in ADAPTERS.items()
     },
     default_harness=default_harness,

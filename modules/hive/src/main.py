@@ -69,6 +69,7 @@ import operator_attachment
 import operator_host
 import mind_soul
 import mind_symbols
+import inference_list
 import provider_data
 import remote_access_data
 import roles_data
@@ -169,6 +170,21 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the console
         log_event(log, "roles.seed_failed", level=logging.ERROR,
                   component="hive-control-plane", error=str(exc))
+    # The recorded inference proxies, written beside every Mind's key at start
+    # (story 1172, requirement 3): the list the Mind's program checks against
+    # is the hive's own record, and a Mind that boots before the console has
+    # written it refuses its inference and says so until the list is there.
+    # A task of its own, as the seed is; a failure is logged, never fatal.
+    async def _write_and_log_lists():
+        try:
+            for warning in await _the_recorded_list_reaches_every_mind():
+                log_event(log, "inference_list.startup_warning",
+                          component="hive-control-plane", **warning)
+        except Exception as exc:  # noqa: BLE001 - reported, never fatal
+            log_event(log, "inference_list.startup_failed", level=logging.ERROR,
+                      component="hive-control-plane", error=str(exc))
+
+    inference_lists = asyncio.create_task(_write_and_log_lists())
     # Needs nobody's key, unlike the work left waiting above: it only takes
     # away a host login whose Mind is gone. Nothing runs where host access
     # was never set up.
@@ -1450,13 +1466,35 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         raise HTTPException(409, 'That name is reserved by a pending rename')
     harness = str(body.get("harness") or "dsh")
     provider = str(body.get("provider") or "")
-    connection = None
-    if body.get("provider_id"):
-        try:
+    # Story 1172, requirement 1: a mind is created only onto a recorded
+    # inference proxy. A named connection must be a recorded inference proxy;
+    # the legacy path — a provider word and a pasted key, no connection named
+    # — is bound to the hive's own recorded proxy, so the mind is created onto
+    # one there too. A request to connect a mind straight to an outside
+    # provider, or to a made-up address, is refused with the reason.
+    named = bool(body.get("provider_id"))
+    try:
+        if named:
             connection = await provider_data.get_connection(str(body["provider_id"]))
+            if connection["kind"] != "proxy":
+                raise ValueError(
+                    f"{connection['name']} is a {connection['kind']} connection, not "
+                    "a recorded inference proxy. A mind is created only onto a "
+                    "recorded inference proxy; an administrator records the proxy, "
+                    "or a recorded one is chosen, first.")
             provider = provider_data.harness_provider(connection, harness)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+        else:
+            proxies = [p for p in await provider_data.list_connections()
+                       if p["kind"] == "proxy"]
+            connection = next((p for p in proxies if p["id"] == "hive-proxy"), None) \
+                or (proxies[0] if proxies else None)
+            if connection is None:
+                raise ValueError(
+                    "A mind is created only onto a recorded inference proxy. This "
+                    "hive records none; an administrator records one in Settings, "
+                    "Providers, first.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,31}", name):
         raise HTTPException(
             status_code=400,
@@ -1468,7 +1506,7 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        if connection:
+        if named:
             proxy_key, _ = await holder_credentials.accept_mind_provider_token(body.pop("provider_token", body.pop("proxy_key", None)), for_mind=name, allow_shared=True)
         else:
             proxy_key, _ = await holder_credentials.validate_mind_proxy_key(body.pop("proxy_key", None), for_mind=name, allow_shared=True)
@@ -1478,9 +1516,9 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
     default_model = str(
-        body.get("default_model") or ("" if connection else _INTERNAL_MIND_DEFAULT_MODELS[provider])
+        body.get("default_model") or ("" if named else _INTERNAL_MIND_DEFAULT_MODELS[provider])
     ).strip()
-    if connection and not configuration_data_module._MODEL_NAME_RE.fullmatch(default_model):
+    if named and not configuration_data_module._MODEL_NAME_RE.fullmatch(default_model):
         raise HTTPException(status_code=400, detail="Select an initial model from the provider's model list")
     mind_id = str(body.get("mind_id") or uuid.uuid4())
     try:
@@ -1583,7 +1621,7 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
             owner=owner,
             description=str(body.get("description") or ""),
             ollama_base_url=ollama_base_url,
-            **({"connection": connection} if connection else {}),
+            **({"connection": connection} if named else {}),
         )
         if connection:
             step = "Recording its provider connection"
@@ -1600,6 +1638,19 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         )
         if credential_error:
             raise _CreationStepFailed(credential_error)
+
+        # Story 1172, requirement 3: the recorded inference proxies are written
+        # beside the Mind's key at creation, so the Mind's program holds the
+        # hive's list from its first check. A Mind whose list could not be
+        # written refuses its inference and says so until the list is there;
+        # the creation says so too, never silent (feature 1093).
+        step = "Writing its recorded proxies"
+        creation.mark("inference_list")
+        list_problem = await inference_list.write_for(name)
+        if list_problem:
+            log_event(log, "inference_list.creation_warning",
+                      component="hive-control-plane", mind_name=name,
+                      problem=list_problem)
 
         # The fragment the scaffold wrote is invisible to `docker compose`
         # until the stack file lists it. Recorded whether or not a line was
@@ -1709,6 +1760,7 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
         "credentials": minted,
         "warning": (holder_credentials.SHARED_INFERENCE_WARNING
                     if any(entry.get("shared") for entry in minted) else None),
+        "list_warning": list_problem or None,
         "registration": {
             "name": name,
             "mind_id": mind_id,
@@ -2678,17 +2730,22 @@ async def _build_edge_mind_bootstrap(body: dict) -> dict:
     for key, value in endpoint_settings.items():
         if value:
             endpoint_settings[key] = normalize_endpoint(value)
-    ollama_url = ""
-    if provider == "ollama":
-        ollama_url = str(
-            body.get("ollama_url")
-            or os.getenv("OLLAMA_URL")
-            or await get_capability_endpoint("ollama")
-            or ""
-        )
-        if not ollama_url:
-            raise ValueError("Ollama URL is required for the Ollama provider")
-        ollama_url = normalize_endpoint(ollama_url)
+    # Story 1172, requirement 6: the hive site's set-up of a mind on another
+    # machine writes a recorded inference proxy as that mind's address — never
+    # a bare Ollama server, never nothing. The way of talking (the provider
+    # word) stays the operator's choice; the address is the hive's recorded
+    # proxy, written for every provider. With no recorded proxy there is
+    # nothing to write, and the set-up is refused with the reason.
+    proxy_connections = [p for p in await provider_data.list_connections()
+                         if p["kind"] == "proxy"]
+    proxy_connection = next((p for p in proxy_connections if p["id"] == "hive-proxy"),
+                            None) or (proxy_connections[0] if proxy_connections else None)
+    if proxy_connection is None:
+        raise ValueError(
+            "No recorded inference proxy: this hive records none, and a mind on "
+            "another machine is set up only onto a recorded inference proxy. An "
+            "administrator records one in Settings, Providers, first.")
+    proxy_url = provider_data.root_url(proxy_connection)
     owner = str(body.get("owner") or "")
     if not OWNER_RE.fullmatch(owner):
         raise ValueError("Every Mind needs an owner")
@@ -2743,12 +2800,14 @@ async def _build_edge_mind_bootstrap(body: dict) -> dict:
         + shlex.quote(f"s|^default_model:.*|default_model: {default_model}|")
         + " config.yaml",
     ]
-    if ollama_url:
+    # The address the set-up writes is the recorded inference proxy, for every
+    # provider: the placeholder the edge repository's example settings carry is
+    # replaced with it, in whichever spelling the example holds.
+    for placeholder in ("http://your-ollama-host:11434",
+                        "http://your-inference-proxy:8899"):
         runtime_commands.append(
             "sed -i "
-            + shlex.quote(
-                f"s|http://your-ollama-host:11434|{ollama_url}|g"
-            )
+            + shlex.quote(f"s|{placeholder}|{proxy_url}|g")
             + " config.yaml"
         )
     configure_runtime = " && ".join(runtime_commands)
@@ -3894,6 +3953,19 @@ async def api_remote_access_global(request: Request, user: dict = Depends(requir
         raise HTTPException(400, str(exc)) from None
 
 
+async def _the_recorded_list_reaches_every_mind() -> list[dict]:
+    """After the recorded list changed, every Mind's copy of it is rewritten
+    beside its key, so a running Mind reads the list the hive holds on its
+    next check (story 1172, requirements 3 and 9 of the review round). The
+    plain words of any Mind the list could not reach are returned, never
+    silent (feature 1093)."""
+    problems = await inference_list.write_all()
+    for name, problem in problems:
+        log_event(log, "inference_list.unwritten", component="hive-control-plane",
+                  mind_name=name, problem=problem)
+    return [{"mind": name, "problem": problem} for name, problem in problems]
+
+
 @app.get("/api/settings/providers")
 async def api_provider_connections(user: dict = Depends(require_auth)):
     return {"providers": await provider_data.list_connections()}
@@ -3905,7 +3977,8 @@ async def api_provider_create(request: Request, user: dict = Depends(require_aut
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("Provider must be an object")
-        return await provider_data.save_connection(body)
+        saved = await provider_data.save_connection(body)
+        return {**saved, "list_warnings": await _the_recorded_list_reaches_every_mind()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -3916,7 +3989,8 @@ async def api_provider_update(provider_id: str, request: Request, user: dict = D
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("Provider must be an object")
-        return await provider_data.save_connection(body, provider_id)
+        saved = await provider_data.save_connection(body, provider_id)
+        return {**saved, "list_warnings": await _the_recorded_list_reaches_every_mind()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -3925,7 +3999,8 @@ async def api_provider_update(provider_id: str, request: Request, user: dict = D
 async def api_provider_delete(provider_id: str, user: dict = Depends(require_auth)):
     try:
         await provider_data.delete_connection(provider_id)
-        return {"deleted": True}
+        return {"deleted": True,
+                "list_warnings": await _the_recorded_list_reaches_every_mind()}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
@@ -3937,6 +4012,14 @@ async def api_provider_models(provider_id: str, request: Request, user: dict = D
         if not isinstance(body, dict):
             raise ValueError("Request must be an object")
         connection = await provider_data.get_connection(provider_id)
+        if connection["kind"] != "proxy":
+            # Story 1172, requirement 4: the site sends no pasted token to an
+            # address that is not a recorded inference proxy — listing models
+            # included.
+            raise ValueError(
+                "The site lists models only for recorded inference proxies: it "
+                "sends no pasted token to an address the hive has not recorded "
+                "as one.")
         harness = str(body.get("harness") or "dsh")
         provider_data.harness_provider(connection, harness)
         return {"models": await provider_data.fetch_models(connection, provider_data.normalize_token(body.get("token")), harness)}
@@ -4234,6 +4317,23 @@ async def api_mind_configuration(name: str, user: dict = Depends(require_auth)):
             "known" if selected_window is not None else "unavailable"
         ),
     })
+    # Story 1172, requirement 10: a Mind on a connection that is not a recorded
+    # inference proxy — or naming none — is shown on its page as stopped for
+    # that reason, in plain words, until it is moved to one. Its inference is
+    # stopped; the Mind itself still runs, and the words say exactly that.
+    connection = await provider_data.connection_for_mind(name)
+    if connection is not None and connection.get("kind") == "proxy":
+        inference_stopped = ""
+    elif connection is not None:
+        inference_stopped = (
+            f"Inference is stopped: this Mind points at {connection['name']}, "
+            "which is not a recorded inference proxy. An administrator moves "
+            "the Mind onto a recorded inference proxy to restore it.")
+    else:
+        inference_stopped = (
+            "Inference is stopped: this Mind names no recorded inference proxy. "
+            "An administrator moves the Mind onto a recorded inference proxy "
+            "to restore it.")
     return {
         "configuration": {
             "name": configuration.get("name") or name,
@@ -4241,6 +4341,7 @@ async def api_mind_configuration(name: str, user: dict = Depends(require_auth)):
             "provider": configuration.get("provider"),
             "default_model": configuration.get("default_model"),
             "deployment": configuration.get("deployment") or "container",
+            "inference_stopped": inference_stopped,
         },
         "models": models,
     }
@@ -4673,6 +4774,48 @@ async def api_mind_proxy_key_update(
             "Put the new key in the file this mind reads its key from, on the machine "
             "it runs on (its MIND_KEY_FILE); it takes it at its next request."),
     }
+
+
+@app.put("/api/minds/{name}/provider")
+async def api_mind_provider_move(name: str, request: Request, user: dict = Depends(require_auth)):
+    """Move a Mind onto a recorded inference proxy (story 1172, requirement 10).
+
+    A Mind shown as stopped because it names no recorded inference proxy is
+    moved here: an administrator chooses the recorded proxy the Mind is bound
+    to, the binding is recorded, the Mind's endpoint fields are rewritten to
+    that proxy, and its copy of the recorded list is written beside its key.
+    The Mind reads the new address at its next reload. Nothing is dropped
+    silently, and the move is an administrator's action, as recording the
+    proxy is.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be an object")
+    provider_id = str(body.get("provider_id") or "").strip()
+    if not provider_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose the recorded inference proxy this Mind is moved onto.")
+    try:
+        connection = await provider_data.get_connection(provider_id)
+        if connection["kind"] != "proxy":
+            raise ValueError(
+                f"{connection['name']} is a {connection['kind']} connection, not "
+                "a recorded inference proxy. A Mind is moved only onto a "
+                "recorded inference proxy.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    row = await core.get_mind_by_id_or_name(name)
+    if not row:
+        raise HTTPException(status_code=404, detail="Mind not found")
+    mind_name = str(row["name"])
+    await provider_data.bind_mind(mind_name, connection["id"])
+    moved = await provider_data.apply_pending_url(mind_name)
+    warnings = await _the_recorded_list_reaches_every_mind()
+    log_event(log, "mind.provider_moved", **_actor_fields(user), mind=mind_name,
+              provider=connection["name"])
+    return {"saved": True, "mind": mind_name, "provider": connection["name"],
+            "reloaded": bool(moved), "list_warnings": warnings}
 
 
 @app.get("/api/minds/{name}/cut-off")
