@@ -1566,8 +1566,17 @@ async def api_create_mind(request: Request, user: dict = Depends(require_auth)):
     # (story 2.1.9, DECIDED 2026-11-15 by Daniel), so an Ollama mind's base is
     # the proxy, never a bare daemon: there its calls go unmetered and its
     # proxy key is sent to a host that is not the proxy.
+    # Story 1172, requirement 1: the scaffold address comes from the recorded
+    # connection the mind is created onto — the hive's own record, which an
+    # administrator may have moved since the install's environment named it —
+    # never from the environment alone; a scaffold written against a stale
+    # environment address names an address the mind's own check refuses. The
+    # environment is the fallback where a scaffold is made without a
+    # route-chosen connection.
     ollama_base_url = (
-        configuration_data_module.mind_proxy_base_url() if provider == "ollama" else "")
+        (provider_data.root_url(connection) if connection
+         else configuration_data_module.mind_proxy_base_url())
+        if provider == "ollama" else "")
 
     # Created from a role (story 10.18.2): the roles are checked before
     # anything is written, and held before the Mind's first turn.

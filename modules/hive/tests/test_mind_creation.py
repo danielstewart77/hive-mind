@@ -247,6 +247,27 @@ def test_an_ollama_mind_calls_the_proxy_even_where_the_hive_names_a_bare_daemon(
     assert runtime["env"]["ANTHROPIC_BASE_URL"] == os.environ["INFERENCE_PROXY_URL"]
 
 
+def test_the_legacy_scaffold_address_is_the_recorded_connection(client):
+    """Story 1172, requirement 1: the scaffold address comes from the recorded
+    connection the mind is created onto, never from the install's environment
+    alone. An administrator who moved the recorded proxy leaves the
+    environment's address stale; a scaffold written against it names an
+    address the mind's own check refuses, so the new mind is scaffolded onto
+    the record."""
+    # The same fixture server under the other local spelling: the record says
+    # localhost, the install's environment still says 127.0.0.1, and the
+    # scaffold must follow the record.
+    moved = os.environ["INFERENCE_PROXY_URL"].replace("127.0.0.1", "localhost")
+    saved = client.put("/api/settings/providers/hive-proxy",
+                       json={"name": "Hive Proxy", "kind": "proxy",
+                             "base_url": moved})
+    assert saved.status_code == 200, saved.text
+    assert _create(client, provider="ollama").status_code == 200
+
+    runtime = yaml.safe_load((client.minds_dir / "atlas" / "runtime.yaml").read_text())
+    assert runtime["env"]["ANTHROPIC_BASE_URL"] == moved
+
+
 def test_rejects_pairs_the_cli_cannot_serve(client):
     for harness, provider in [("claude_cli", "openai"), ("codex_cli", "anthropic")]:
         response = _create(client, harness=harness, provider=provider)
