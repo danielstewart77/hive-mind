@@ -165,6 +165,22 @@ _STORE_REFUSALS: tuple[tuple[type[Exception], str, int], ...] = (
 )
 
 
+#: The kinds whose exception text is the store's own machinery — a Postgres
+#: error naming a role or a table, a host, a port, a database name, a config
+#: value — and no caller of these functions is owed: the graph routes answer
+#: every key on the hive, and a mind holds any one (review 887, m5). The
+#: full text goes to the log `_store_refusal` already writes, and the body
+#: says the kind and where the detail lives. Judged on the matched entry's
+#: own kind: the two floors catch what has no narrower class, and the narrow
+#: constraint kinds — WriteRejected's children — keep their sentences.
+_INFRASTRUCTURE_TEXT = frozenset({
+    hive_data.Unreachable, hive_data.CredentialRefused,
+    hive_data.DatabaseMissing, hive_data.NotConfigured,
+    hive_data.SchemaMismatch, hive_data.WriteRejected,
+    hive_data.HiveDataError,
+})
+
+
 def _store_refusal(exc: BaseException, *, doing: str,
                    extra: dict | None = None) -> dict | None:
     """What a database refusal is called, or None if this is not one.
@@ -177,10 +193,18 @@ def _store_refusal(exc: BaseException, *, doing: str,
     for kind, code, status in _STORE_REFUSALS:
         if isinstance(exc, kind):
             logger.warning("graph.%s refused by the store: %s", doing, exc)
+            # The matched entry's own kind, not an isinstance over the whole
+            # set: the narrow constraint kinds are WriteRejected's children,
+            # and their sentences are what a caller is owed.
+            machinery = kind in _INFRASTRUCTURE_TEXT
             return {
                 "ok": False,
                 "code": code,
-                "detail": f"{doing}: {exc}",
+                "detail": (
+                    f"{doing}: {exc}" if not machinery else
+                    f"{doing}: the store refused it ({code}); the detail is "
+                    "in the store's log"
+                ),
                 "http_status": status,
                 **(extra or {}),
             }

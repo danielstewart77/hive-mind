@@ -105,6 +105,37 @@ def test_get_hitl_status_unknown_id_returns_404(
     assert resp.status_code == 404
 
 
+def test_a_request_record_belongs_to_the_mind_that_asked_and_to_its_deciders(
+    client: TestClient, auth_header: dict[str, str]
+) -> None:
+    """Review 887, minor: the record route answered any request's record to
+    any key. It belongs to the mind that asked, and to the persons who may
+    decide it; every other key is told nothing of it, in the words an absent
+    row gets."""
+    request_id = _insert_hitl_request(app=None, status="pending")
+
+    other_mind = run(generate_token("bob"))
+    resp = client.get(f"/hitl/{request_id}",
+                      headers={"Authorization": f"Bearer {other_mind}"})
+    assert resp.status_code == 404
+
+    other_person = run(generate_person_key("sloan"))
+    resp = client.get(f"/hitl/{request_id}",
+                      headers={"Authorization": f"Bearer {other_person}"})
+    assert resp.status_code == 404
+
+    # The mind that asked still reads its own, and an administrator reads it.
+    resp = client.get(f"/hitl/{request_id}", headers=auth_header)
+    assert resp.status_code == 202
+    resp = client.get(f"/hitl/{request_id}", headers=approver_header_of(client))
+    assert resp.status_code == 202
+
+
+def approver_header_of(client: TestClient) -> dict[str, str]:
+    raw = run(generate_person_key("root-admin-887", admin=True))
+    return {"Authorization": f"Bearer {raw}"}
+
+
 def test_post_hitl_respond_approve_updates_status(
     app: FastAPI, client: TestClient, approver_header: dict[str, str]
 ) -> None:

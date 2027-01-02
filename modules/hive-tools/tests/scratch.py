@@ -239,6 +239,23 @@ async def generate_token(name: str) -> str:
     return raw
 
 
+async def generate_machine_key(name: str, role: str) -> str:
+    """Record a key of any role other than a mind's — a service's, or a role
+    nobody named — in the one record of keys, and return it. The closed tools
+    answer a mind's key and nothing else (review 887, minor)."""
+    import secrets
+    import time
+
+    from hive_data import access, core
+
+    raw = secrets.token_urlsafe(32)
+    await core.upsert_credential(
+        holder=name.strip().lower(), username=name.strip().lower(),
+        role=role, token_sha=access.digest(raw), created_at=time.time(),
+        revoked_at=None)
+    return raw
+
+
 async def generate_person_key(username: str, *, admin: bool = False) -> str:
     """A person's own key in the one record of keys; an administrator when
     `admin`. Returns the key."""

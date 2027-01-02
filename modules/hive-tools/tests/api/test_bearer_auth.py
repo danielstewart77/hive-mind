@@ -70,6 +70,23 @@ def test_endpoint_with_valid_token_returns_200(client: TestClient) -> None:
     assert resp.json()["caller"] == "ada"
 
 
+def test_a_service_key_is_not_a_minds_key_on_a_closed_tool(client: TestClient) -> None:
+    """Review 887, minor: every tool here is a mind's call. A service's key —
+    the machinery's value, held by surface bots and services alike — and a
+    role nobody named used to pass every closed tool as the holder it named."""
+    from tests.scratch import generate_machine_key
+
+    service = run(generate_machine_key("a-service", "service"))
+    resp = client.get("/protected",
+                      headers={"Authorization": f"Bearer {service}"})
+    assert resp.status_code == 401
+
+    unknown = run(generate_machine_key("a-thing", "wizard"))
+    resp = client.get("/protected",
+                      headers={"Authorization": f"Bearer {unknown}"})
+    assert resp.status_code == 401
+
+
 # ---------------------------------------------------------------------------
 # DECIDED 2026-11-15 (Daniel): his integrations are usable by his minds only.
 # Until a user connects their own (story 2.1.16), a call from a mind whose

@@ -900,6 +900,21 @@ async def create_session(body: CreateSessionRequest, request: Request):
             return JSONResponse(
                 {"error": "Session not found"}, status_code=404
             )
+        # A brief is the conversation and nothing else. A mind's key opening
+        # a sibling's conversation may not carry a prompt, a set of allowed
+        # directories or a model of its own: those would shape a conversation
+        # on a mind that is not the caller's, which is more than a brief
+        # (review 887, minor). Refused in plain words rather than dropped,
+        # and only for a mind that is not the caller's own — a mind's own
+        # conversation is its own settings to choose.
+        if (not user_access.mind_is_named_in(keys, body.mind_id)
+                and (body.surface_prompt or body.allowed_directories
+                     or body.model)):
+            return JSONResponse(
+                {"error": "a brief carries no prompt, directories or model; "
+                          "the sibling's own settings stand"},
+                status_code=422,
+            )
     # A name or colour on a create is asked with the key of whoever is asking
     # (a person's or a mind's): the gate and the checks above have already
     # held them to a mind they may reach, and no second credential exists.
@@ -1529,13 +1544,76 @@ async def send_message(session_id: str, body: MessageRequest, request: Request):
             status_code=202)
     log.info("message: session=%s chars=%d", session_id, len(body.content))
     t0 = time.monotonic()
+    caller = _caller(request)
 
     async def event_stream():
-        async for event in session_mgr.send_message(
-            session_id, body.content, images=images, goal_rounds=body.goal_rounds,
-        ):
-            yield f"data: {json.dumps(event)}\n\n"
-        log.info("message: done session=%s elapsed=%.1fs", session_id, time.monotonic() - t0)
+        # The turn ends when the sign-in this stream was opened with ends
+        # (feature 834, requirement 41): a message streaming on a key that
+        # has been cut off stops with the key, as the events stream and both
+        # sockets already do (review 887, minor). A key that never ends —
+        # the admin credential, a service — never cuts, as before.
+        turn = session_mgr.send_message(
+            session_id, body.content, images=images,
+            goal_rounds=body.goal_rounds).__aiter__()
+        ended = asyncio.ensure_future(user_access.watch_sign_in(caller))
+        try:
+            while True:
+                step = asyncio.ensure_future(turn.__anext__())
+                await asyncio.wait({step, ended},
+                                   return_when=asyncio.FIRST_COMPLETED)
+                if ended.done():
+                    step.cancel()
+                    with contextlib.suppress(BaseException):
+                        await step
+                    # The cut is said, not swallowed: a stream that only ends
+                    # leaves the surface holding a reply that stops
+                    # mid-sentence with no word of why, against the standing
+                    # rule that errors are never silent (review 887, minor).
+                    # The frame is the shape the rest of this stream's errors
+                    # already carry.
+                    # A cut blames no revoked key when the watch itself
+                    # failed: the watch can end in an error — the gateway
+                    # could not read the key's state, which says nothing
+                    # about whether the key stands — and then the real error
+                    # is retrieved and logged where it will be seen, never
+                    # left to asyncio at garbage collection, and the frame
+                    # says the truth (review 887, N6).
+                    watch_failed = (not ended.cancelled()
+                                    and ended.exception() is not None)
+                    if watch_failed:
+                        exc = ended.exception()
+                        log.error(
+                            "message: sign-in watch failed, stream stopped "
+                            "session=%s (%s: %s)", session_id,
+                            type(exc).__name__, exc)
+                        result = ("the gateway could no longer follow whether "
+                                  "the key this conversation streams on still "
+                                  "stands, so the turn stopped; the reason is "
+                                  "in the gateway's log")
+                    else:
+                        log.info("message: sign-in ended, stream cut "
+                                 "session=%s", session_id)
+                        result = ("the key this conversation streams on was "
+                                  "cut off, so the turn stopped with it")
+                    yield (
+                        "data: " + json.dumps({
+                            "type": "result", "subtype": "error",
+                            "is_error": True,
+                            "result": result,
+                        }) + "\n\n"
+                    )
+                    return
+                try:
+                    event = step.result()
+                except StopAsyncIteration:
+                    log.info("message: done session=%s elapsed=%.1fs",
+                             session_id, time.monotonic() - t0)
+                    return
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            ended.cancel()
+            with contextlib.suppress(BaseException):
+                await turn.aclose()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -1826,6 +1904,38 @@ async def stream_session_events(session_id: str, request: Request):
                     step.cancel()
                     with contextlib.suppress(BaseException):
                         await step
+                    # The cut is said here too, not swallowed (review 887,
+                    # N5 — minor 9 said it for the message stream only, and
+                    # this stream ended in the same silence otherwise): the
+                    # frame is the error shape the gateway's streams already
+                    # carry, so an observer reading this stream is told the
+                    # stream stopped and why, as every other surface is.
+                    # As in the message stream, a cut blames no revoked key
+                    # when the watch itself failed (review 887, N6): the
+                    # real error is retrieved and logged where it will be
+                    # seen, and the frame says the truth.
+                    watch_failed = (not ended.cancelled()
+                                    and ended.exception() is not None)
+                    if watch_failed:
+                        exc = ended.exception()
+                        log.error(
+                            "events: sign-in watch failed, stream stopped "
+                            "session=%s (%s: %s)", session_id,
+                            type(exc).__name__, exc)
+                        result = ("the gateway could no longer follow whether "
+                                  "the key this stream was opened with still "
+                                  "stands, so the stream stopped; the reason "
+                                  "is in the gateway's log")
+                    else:
+                        log.info("events: sign-in ended, stream cut "
+                                 "session=%s", session_id)
+                        result = ("the key this stream was opened with was "
+                                  "cut off, so the stream stopped with it")
+                    yield ("data: " + json.dumps({
+                        "type": "result", "subtype": "error",
+                        "is_error": True,
+                        "result": result,
+                    }) + "\n\n")
                     return
                 try:
                     event = step.result()
@@ -2715,7 +2825,17 @@ async def _handle_command(
         active = await _active_for(body)
         active_id = active["id"] if active else None
         rows = await session_mgr.list_sessions(surface_id=body.surface_id)
-        keys = await user_access.visible_minds(caller)
+        own = await user_access.holder_keys(caller)
+        if own is not None:
+            # A mind's key ends its own mind's conversations only. The owner
+            # may hold nine minds, and one call from a compromised box must
+            # not end every conversation of every one of them (review 887,
+            # minor); an ownerless row is nobody's to end from a mind's key.
+            rows = [s for s in rows
+                    if user_access.mind_is_named_in(own, s.get("mind_id"))]
+            keys = own
+        else:
+            keys = await user_access.visible_minds(caller)
         known = await user_access.all_mind_keys()
         sessions = user_access.filter_sessions(rows, caller, keys, known)
         killed: list[str] = []
@@ -2866,13 +2986,13 @@ async def _refuse_foreign_registration(caller, body) -> None:
     existing = [
         (row["mind_id"], row["name"])
         for row in await core.list_minds()
-        if row["mind_id"] == asked_id
+        if str(row["mind_id"] or "").lower() == asked_id.lower()
         or (row["name"] or "").lower() == asked_name
         or (row["name"] or "").lower() == asked_id.lower()
         or str(row["mind_id"] or "").lower() == asked_name
     ]
     for mind_id, name in existing:
-        if str(mind_id or "") == asked_id:
+        if str(mind_id or "").lower() == asked_id.lower():
             # A row keyed on the identity being asked for: whose it is, and
             # whether this is a rename, is decided here.
             keys = {str(mind_id or ""), user_access.normalize_username(name)}

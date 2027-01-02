@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from tests import scratch
+# The memory store's own app, in-process: a test of the one record of keys
+# drives both services' real route handlers, and the nervous-system folder is
+# not on the import path when this suite runs on a bare host. It joins the
+# path at its end — the tools' own modules keep their names, and `lucent_api`
+# is found as the fallback. Without it the two tests in
+# `tests/api/test_one_record_of_keys.py`, and the sign-in key's three-service
+# test, cannot run at all, and a test that cannot run protects nothing. As
+# the hive module's own conftest does for its src folder.
+_NERVOUS_SYSTEM = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "nervous-system"))
+if _NERVOUS_SYSTEM not in sys.path:
+    sys.path.append(_NERVOUS_SYSTEM)
+
+from tests import scratch  # noqa: E402
 
 
 @pytest.fixture(scope="session")

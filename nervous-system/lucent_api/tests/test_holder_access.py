@@ -296,6 +296,24 @@ async def test_no_credential_at_all_is_refused(hive):
     assert caught.value.status_code == 401
 
 
+@pytest.mark.asyncio
+async def test_a_credential_whose_role_is_not_one_of_the_three_names_no_holder(
+        hive):
+    """Review 887, minor: a credential whose role is none of the three names
+    no holder. The old code read an unknown role as a service, and a service
+    reaches every mind's memory — the widest hole a single mis-recorded row
+    could open — so an unknown role is refused rather than guessed at. The
+    resolver names no holder for it, and the route refuses it as it refuses
+    every unrecognised key."""
+    token = unique("wizard-token")
+    await put_credential(unique("wizard"), "daniel", token, role="wizard")
+
+    assert await ha.credential_for_token(token) is None
+    with pytest.raises(HTTPException) as caught:
+        await ha.require_holder(authorization=f"Bearer {token}")
+    assert caught.value.status_code == 401
+
+
 
 
 @pytest_asyncio.fixture

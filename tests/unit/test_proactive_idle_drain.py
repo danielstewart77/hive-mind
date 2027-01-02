@@ -232,6 +232,57 @@ def test_endpoint_requires_bearer_when_token_set():
     assert buffer == []
 
 
+async def _proactive_status(app, header_bytes):
+    """Drive the ASGI app with a raw header value — past the test client's
+    ASCII-only headers, which is the only way a non-ASCII token reaches the
+    route here — and answer with the response's status."""
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "GET", "path": "/proactive", "raw_path": b"/proactive",
+        "query_string": b"", "root_path": "",
+        "headers": [(b"authorization", header_bytes)],
+        "client": ("127.0.0.1", 1234), "server": ("test", 80), "scheme": "http",
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    await app(scope, receive, send)
+    return next(m["status"] for m in messages
+                if m["type"] == "http.response.start")
+
+
+async def test_a_token_that_is_not_ascii_safe_still_gets_a_clean_401():
+    """Review 887, minor: the proactive comparison runs on bytes, encoded
+    with surrogateescape, precisely so a presented token that is not
+    ASCII-safe cannot make the route answer anything but a clean 401. A
+    comparison that raised on the value — the header's bytes encoded as
+    strict ASCII, or the raw value handed to `secrets.compare_digest`, which
+    takes ASCII only — surfaces here as a 500, and the buffer must not drain
+    for a token that is not the mind's. (The constant-time property itself
+    has no observable behaviour a test can reach, and a plain `!=` agrees
+    with the byte comparison on every input the route can receive; what this
+    pins is the encoding the fix added, which is the part that keeps an
+    unusual token at a 401.)"""
+    buffer = [{"chat_id": 1, "text": "secret"}]
+    app = FastAPI()
+    app.include_router(make_proactive_router(buffer, token="sekret"))
+
+    status = await _proactive_status(app, b"Bearer s\xc3\xa9krat")
+    assert status == 401
+    assert buffer == [{"chat_id": 1, "text": "secret"}]
+
+
 def test_endpoint_empty_buffer_returns_empty_list():
     client = _client([], token=None)
     resp = client.get("/proactive")

@@ -160,9 +160,12 @@ class TestWhoHoldsWhat:
         assert str(nervous) in row["where"]
         assert "COMMS_ADMIN_BEARER_TOKEN" in row["where"]
 
-    def test_a_present_value_shows_only_its_last_four_characters(
+    def test_an_administrator_credential_shows_no_preview_at_all(
         self, tmp_path, monkeypatch
     ) -> None:
+        """Review 887, nit: the last four characters of an administrator
+        credential were left on the page. They are shown nowhere now — the
+        value is still reported present."""
         skippy_env = tmp_path / "skippy.env"
         _write_env(skippy_env, COMMS_ADMIN_BEARER_TOKEN="aaaabbbbccccwxyz")
         _patch_env_files(monkeypatch, tmp_path, skippy=skippy_env)
@@ -173,7 +176,7 @@ class TestWhoHoldsWhat:
             if r["credential"] == "comms_admin_bearer_token" and r["holder"] == "skippy"
         )
 
-        assert row["preview"] == "...wxyz"
+        assert not row["preview"]
         assert row["present"] is True
 
     def test_the_rows_come_back_in_a_stable_order(

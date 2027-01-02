@@ -29,6 +29,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 
 from fastapi import APIRouter, Header
 from fastapi.responses import JSONResponse
@@ -186,7 +187,14 @@ def make_proactive_router(buffer: list[dict], token) -> APIRouter:
         wanted = token() if callable(token) else token
         if wanted:
             expected = f"Bearer {wanted}"
-            if authorization != expected:
+            # Constant-time, on bytes: the presented value is a raw client
+            # header, and a plain `!=` both leaks the comparison in time and
+            # answers a non-ASCII header with a 500 instead of a clean 401
+            # (review 887, minor; the same reading `minds.runtime_api`
+            # applies to its own tokens).
+            presented = (authorization or "").encode("utf-8", "surrogateescape")
+            if not secrets.compare_digest(
+                    presented, expected.encode("utf-8", "surrogateescape")):
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
         # Pop-all: hand the buffered items to the caller and empty the buffer.
         items = buffer[:]

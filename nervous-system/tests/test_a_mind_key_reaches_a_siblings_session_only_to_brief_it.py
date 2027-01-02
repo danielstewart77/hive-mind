@@ -84,6 +84,25 @@ def test_a_mind_key_cannot_open_a_siblings_terminal(gateway):
             ws.receive_bytes()
 
 
+def test_a_mind_key_still_opens_its_own_minds_terminal(gateway):
+    """The refusal above only says the connection drops. This is the other
+    half (review 887, minor): the mind's own key reaches the route past the
+    gate, and the drop it then sees is the route's own — the seeded mind is
+    a dead address, so the bridge fails at the transport and answers with
+    the route's unreachable code, not the gate's refusal code."""
+    http, server = gateway
+
+    async def adopt(_session_id):
+        return {"client_ref": "bound-ref", "surface": "web", "surface_id": "u1"}
+
+    with patch.object(server.session_mgr, "adopt_into_terminal", new=adopt):
+        with pytest.raises(WebSocketDisconnect) as caught:
+            with http.websocket_connect(
+                    "/sessions/beta-session/attach", headers=_as(BETA_KEY)) as ws:
+                ws.receive_bytes()
+    assert caught.value.code == 1011  # the route's own: mind unreachable
+
+
 def test_a_mind_key_still_reads_a_siblings_answer_to_a_briefing(gateway):
     http, server = gateway
     answer = {"state": "idle", "answer": "done"}
@@ -171,6 +190,22 @@ def test_a_mind_key_cannot_open_a_siblings_message_stream(gateway):
         with http.websocket_connect(
                 "/sessions/beta-session/stream", headers=_as(ALPHA_KEY)) as ws:
             ws.receive_json()
+
+
+def test_a_mind_key_still_opens_its_own_minds_message_stream(gateway):
+    """The refusal above only says the connection drops. This is the other
+    half (review 887, minor): the mind's own key's stream carries the turn
+    the mind answers, as a frame on the socket the route itself sent."""
+    http, server = gateway
+
+    async def events(_session_id, _content, images=None):
+        yield {"type": "token", "content": "hello back"}
+
+    with patch.object(server.session_mgr, "send_message", new=events):
+        with http.websocket_connect(
+                "/sessions/beta-session/stream", headers=_as(BETA_KEY)) as ws:
+            ws.send_json({"content": "hi"})
+            assert ws.receive_json() == {"type": "token", "content": "hello back"}
 
 
 @pytest.mark.parametrize("path, body", [
