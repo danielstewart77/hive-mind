@@ -2857,14 +2857,19 @@ async def _refuse_foreign_registration(caller, body) -> None:
     # resolves a lookup against either field of every row: an asked `mind_id`
     # that is another row's name, or an asked `name` that is another row's
     # `mind_id`, would leave two rows answering one lookup, and which one it
-    # meant would be the database's answer (review 887, C2).
+    # meant would be the database's answer (review 887, C2). The last cross
+    # weighs cases alike, as the lookup's name side does: a row whose
+    # `mind_id` carries capitals — the registration route stores it as given
+    # — would otherwise not meet a fresh key asking that id in lower case as
+    # its name, and the second row would answer the mixed-case lookup the
+    # victim's id makes (review 887, N8).
     existing = [
         (row["mind_id"], row["name"])
         for row in await core.list_minds()
         if row["mind_id"] == asked_id
         or (row["name"] or "").lower() == asked_name
         or (row["name"] or "").lower() == asked_id.lower()
-        or str(row["mind_id"] or "") == asked_name
+        or str(row["mind_id"] or "").lower() == asked_name
     ]
     for mind_id, name in existing:
         if str(mind_id or "") == asked_id:

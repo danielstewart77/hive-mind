@@ -105,6 +105,41 @@ def test_a_fresh_key_cannot_take_another_minds_mind_id_as_its_name(gateway):
     assert [(row["mind_id"], row["name"]) for row in rows] == [(ADA, "ada")]
 
 
+def test_a_fresh_key_cannot_take_a_mixed_case_mind_id_as_its_name(gateway):
+    """Review 887, N8: the scan's last cross — an asked `name` that is
+    another row's `mind_id` — weighs cases alike, because the lookup it
+    protects does. A row whose `mind_id` carries capitals is stored as given,
+    and `get_mind_by_id_or_name` answers a lookup for it exactly on the id
+    and case-insensitively on the name: a second row named after that id in
+    lower case would answer the mixed-case lookup too, and the dispatch the
+    lookup meant for the victim could land on the second row's address. The
+    registration is refused, and the victim's identity still answers to one
+    row."""
+    http = gateway
+
+    async def seed_victim():
+        # A mind whose id carries capitals, as an administrator-made mind's
+        # is stored: the registration route keeps the id as given.
+        await put_mind("Skippy-887-identity", "skippy", owner="daniel")
+
+    http.portal.call(seed_victim)
+    refused = _register(http, KIDBOX_KEY,
+                        {"mind_id": "kidbox", "name": "skippy-887-identity"})
+    assert refused.status_code == 403, refused.text
+
+    rows = asyncio.run(fetch(
+        "SELECT count(*) AS n FROM core.minds WHERE owner = 'kid'"))
+    assert rows[0]["n"] == 0
+
+    # The victim's identity still answers to one row only, in either case.
+    rows = asyncio.run(fetch(
+        "SELECT mind_id, name FROM core.minds "
+        "WHERE mind_id = 'Skippy-887-identity' "
+        "OR lower(name) = lower('skippy-887-identity')"))
+    assert [(row["mind_id"], row["name"]) for row in rows] == [
+        ("Skippy-887-identity", "skippy")]
+
+
 def test_a_fresh_key_still_registers_itself(gateway):
     """The fix holds the line at another mind's identity: a key registering
     its own new row under its own name still lands."""
