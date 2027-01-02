@@ -459,3 +459,45 @@ def test_forgetting_a_mind_takes_its_key_file_and_folder_away(hive, service):
     assert not mind_key_files.exists("quokka")
     assert not mind_key_files.folder("quokka").exists()
     assert not [f for f in failures if "key file" in f]
+
+
+def test_the_per_holder_probe_says_it_could_not_tell_when_the_record_is_unreadable(
+        hive, monkeypatch):
+    """The probe a mind's own row asks reads the hive's record of providers
+    first. A record that cannot be read is not a crash of the page's row and
+    never a refusal: the probe says it could not tell, as every probe does
+    behind an outage."""
+    import provider_data
+
+    one = holder_credentials.one_key_variable("ada")
+    hive["shared"].write_text(
+        hive["shared"].read_text() + f"{one}=ada-proxy-key\n"
+    )  # secret-guard: allow — invented fixture
+
+    async def unreadable(name):
+        raise RuntimeError("the store is down")
+    monkeypatch.setattr(provider_data, "connection_for_mind", unreadable)
+
+    answer = _run(holder_credentials.check(
+        holder_credentials.SERVICES["proxy"], "ada"))
+
+    assert answer["status"] == "undetermined"
+    assert "could not be read" in answer["detail"]
+
+
+def test_a_key_pasted_when_the_hive_records_no_proxy_is_refused_in_words(
+        hive, monkeypatch):
+    """The probe that verifies a pasted key dials the hive's own recorded
+    proxy. When the record holds none, the paste is refused in plain words —
+    never a crash on the page, and never a key sent anywhere."""
+    import provider_data
+
+    async def gone(provider_id):
+        raise ValueError("Provider does not exist")
+    monkeypatch.setattr(provider_data, "get_connection", gone)
+
+    with pytest.raises(holder_credentials.MintRefused) as caught:
+        _run(holder_credentials.validate_mind_proxy_key(
+            "a-valid-looking-mind-key", for_mind="ada"))
+
+    assert "records no inference proxy" in str(caught.value)

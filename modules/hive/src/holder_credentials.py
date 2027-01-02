@@ -1229,9 +1229,19 @@ async def validate_mind_proxy_key(
         _refuse_if_another_holds(value, for_mind)
     service = SERVICES["proxy"]
     try:
+        url = await _service_url(service)
+    except ValueError as exc:
+        # The hive's own recorded proxy is gone from the record: there is no
+        # address to verify the key against, and that is said in plain words,
+        # never a crash on a paste.
+        raise MintRefused(
+            "The hive records no inference proxy to verify the key against. An "
+            "administrator records one in Settings, Providers, first."
+        ) from None
+    try:
         async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_S) as client:
             response = await client.get(
-                await _service_url(service) + "/v1/models", headers={"Authorization": f"Bearer {value}"},
+                url + "/v1/models", headers={"Authorization": f"Bearer {value}"},
             )
     except httpx.HTTPError:
         raise MintRefused("Could not verify the proxy key. Check the proxy connection and try again") from None
@@ -2248,13 +2258,30 @@ async def check(service: Service, holder: str, role: str = "") -> dict[str, Any]
         return {"status": "not_set", "detail": f"{location.env_key} is empty"}
     if service.key == "proxy":
         import provider_data
-        connection = await provider_data.connection_for_mind(holder)
+        try:
+            connection = await provider_data.connection_for_mind(holder)
+        except Exception as exc:  # noqa: BLE001 - said, never a crash of the
+            # page's row and never a refusal: a value behind an unreadable
+            # record is a value this probe could not tell about.
+            return {
+                "status": "undetermined",
+                "detail": (f"the hive's record of providers could not be read "
+                           f"({type(exc).__name__})"),
+            }
         if connection and connection["id"] != "hive-proxy":
             try:
                 await provider_data.fetch_models(connection, value, "dsh")
                 return {"status": "working", "detail": "Accepted by this Mind's configured provider"}
             except ValueError as exc:
                 return {"status": "undetermined", "detail": str(exc)}
+            except httpx.HTTPError as exc:
+                # Never a refusal, as on every other probe: an outage is not a
+                # credential to replace.
+                return {
+                    "status": "undetermined",
+                    "detail": (f"could not reach {connection['name']}: "
+                               f"{type(exc).__name__}"),
+                }
     path = PROBE_PATHS.get(service.key)
     if path is None:
         return {"status": "undetermined", "detail": "nothing validates this over HTTP"}
