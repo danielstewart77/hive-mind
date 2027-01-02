@@ -932,14 +932,14 @@ def _secret_places(var: str, env_file: Path | None) -> list[tuple[str, str]]:
             # A secret whose folder cannot be read cannot be shown to be
             # there. The fixed places are masked anyway: a grant's contract
             # is to hide them, and an unreadable folder is no reason to
-            # leave a secret the very mask exists to prevent. A mask laid
-            # where the host path may not be is not the folder Docker
-            # creates from a bind path that is not there: this mask is laid
-            # at the container's own path and its source is the mask itself
-            # or /dev/null, never a host path, so nothing on the host is
-            # created or touched. The log says the folder waits to be
-            # readable again, so the save goes on and the operator hears it
-            # (review 887, N9).
+            # leave a secret the very mask exists to prevent. The mask is
+            # laid at the container's own path and its source is the mask
+            # itself or /dev/null, never a host path, but its target sits
+            # inside the checkout bind, so a file missing there is still
+            # created on the host by Docker, or the container fails to
+            # start when that bind is read-only. The log says the folder
+            # waits to be readable again, so the save goes on and the
+            # operator hears it (review 887, N9, N13).
             logging.getLogger("hive-control-plane").error(
                 "the secret place %s could not be checked because the "
                 "folder holding it cannot be read (%s); it is masked "
