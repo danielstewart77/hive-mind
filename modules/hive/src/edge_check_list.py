@@ -489,7 +489,12 @@ def _is_stranded_rewrite(head_text: str, dirty_text: str) -> bool:
                 names.add(label.strip())
     for old in olds:
         for new in news:
-            if old == new:
+            # A Mind is never renamed to its own case variant: the pairs
+            # whose old and new are the same name in another case are not
+            # renames, however the change between them would read (a label
+            # merely re-cased on a row whose path did not move is the
+            # operator's own edit, not the rewrite's half-right branch).
+            if old.lower() == new.lower():
                 continue
             rewritten, changed, _, refusal = rewrite(head_text, old, new)
             if refusal == "" and changed > 0 and rewritten == dirty_text:

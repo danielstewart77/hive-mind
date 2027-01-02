@@ -202,6 +202,104 @@ def test_a_stranded_rewrite_of_another_mind_is_recognised_by_its_shape_and_no_ot
     assert not edge_check_list._is_stranded_rewrite(head, two_segments)
 
 
+def test_the_stranded_rewrite_check_refuses_every_change_a_rewrite_does_not_make():
+    """Minor 5 of the re-review: the test of the stranded-rewrite check
+    exercised only half its guards — four deliberate breaks of the check
+    still passed it, because the change in each case was also caught by
+    another branch or failed two checks at once, and the row-count check
+    was never met. Each guard below is exercised on its own: a partial
+    rewrite, another field of a row whose path moved, a row under the hive
+    folder read on another machine, a row outside the hive folder on this
+    one, and a list whose rows are not the committed list's rows. The test
+    fails if the check accepts a change the rewrite does not make, and the
+    half-right shape — a path already put right, the label the only thing
+    left of the old name — is recognised."""
+    manifest = {
+        "targets": [
+            _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/hatch/.dsh/hooks/save_notes.py", "HATCH"),
+            _row("minds/harness/dsh_hook_scripts/dsh_transcript.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/hatch/.dsh/hooks/dsh_transcript.py", "HATCH"),
+            # Under this hive's folder but read on another machine: this
+            # side cannot judge its path, and the rewrite never touches it.
+            _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "${MIRROR_HOST}",
+                 f"{HIVE_DIR}/minds/mirror/.dsh/hooks/auto_remember.py", "MIRROR"),
+            # Outside this hive's folder on this machine: another folder's.
+            _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
+                 "~/Storage/Dev/hive_mind_other/minds/zed/.dsh/hooks/auto_remember.py", "ZED"),
+        ],
+        "hive_dir": HIVE_DIR,
+    }
+    head = _text(manifest)
+    # The shape a later run commits: a real stranded rewrite of the earlier
+    # hatch -> scratch rename, every row of the old Mind renamed the same
+    # way, labels with them.
+    stranded = edge_check_list.rewrite(head, "hatch", "scratch")[0]
+    assert edge_check_list._is_stranded_rewrite(head, stranded)
+    # A partial rewrite — only one of the two hatch rows renamed — is not
+    # what a rewrite leaves: every local hive row of the old Mind is renamed.
+    partial = json.loads(head)
+    partial["targets"][0]["path"] = partial["targets"][0]["path"].replace(
+        "/minds/hatch/", "/minds/scratch/")
+    partial["targets"][0]["mind"] = "SCRATCH"
+    assert not edge_check_list._is_stranded_rewrite(head, _text(partial))
+    # Another field of a row whose path moved — here the host of the second
+    # row — is not the rewrite's shape: the rewrite changes path and label
+    # and nothing else.
+    moved_and_other = json.loads(head)
+    moved_and_other["targets"][0]["path"] = moved_and_other["targets"][0]["path"].replace(
+        "/minds/hatch/", "/minds/scratch/")
+    moved_and_other["targets"][0]["mind"] = "SCRATCH"
+    moved_and_other["targets"][1]["path"] = moved_and_other["targets"][1]["path"].replace(
+        "/minds/hatch/", "/minds/scratch/")
+    moved_and_other["targets"][1]["mind"] = "SCRATCH"
+    moved_and_other["targets"][1]["host"] = "${MIRROR_HOST}"
+    assert not edge_check_list._is_stranded_rewrite(head, _text(moved_and_other))
+    # A folder segment renamed on a row under the hive folder that the check
+    # reads on another machine: not this side's to rewrite, and the rewrite
+    # leaves it alone.
+    remote_row = json.loads(head)
+    remote_row["targets"][2]["path"] = remote_row["targets"][2]["path"].replace(
+        "/minds/mirror/", "/minds/mirror2/")
+    assert not edge_check_list._is_stranded_rewrite(head, _text(remote_row))
+    # A folder segment renamed on a row outside the hive folder on this
+    # machine: another folder's, and the rewrite leaves it alone.
+    outside_hive = json.loads(head)
+    outside_hive["targets"][3]["path"] = outside_hive["targets"][3]["path"].replace(
+        "/minds/zed/", "/minds/zed2/")
+    assert not edge_check_list._is_stranded_rewrite(head, _text(outside_hive))
+    # A list that is not the committed list's rows — a row added — is not
+    # the shape, whatever the rows that differ from the committed list look
+    # like.
+    added = json.loads(head)
+    added["targets"].append(_row(
+        "minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+        f"{HIVE_DIR}/minds/newcomer/.dsh/hooks/save_notes.py", "NEWCOMER"))
+    assert not edge_check_list._is_stranded_rewrite(head, _text(added))
+    # The half-right shape is the shape rewrite's own branch leaves: the
+    # path already names the new folder and the label is the only thing left
+    # of the old Mind.
+    half_right_head = _text({
+        "targets": [_row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
+                         f"{HIVE_DIR}/minds/torq/.dsh/hooks/auto_remember.py", "TORQUE")],
+        "hive_dir": HIVE_DIR,
+    })
+    half_right = edge_check_list.rewrite(half_right_head, "torque", "torq")[0]
+    assert json.loads(half_right)["targets"][0]["mind"] == "TORQ"
+    assert edge_check_list._is_stranded_rewrite(half_right_head, half_right)
+    # A label merely re-cased on a row whose path did not move is the
+    # operator's own edit, not a rename: a Mind is never renamed to its own
+    # case variant, however the rewrite's half-right branch would read it.
+    recased_head = _text({
+        "targets": [_row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                         f"{HIVE_DIR}/minds/hatch/.dsh/hooks/save_notes.py", "Hatch")],
+        "hive_dir": HIVE_DIR,
+    })
+    recased = json.loads(recased_head)
+    recased["targets"][0]["mind"] = "HATCH"
+    assert not edge_check_list._is_stranded_rewrite(recased_head, _text(recased))
+
+
 def test_the_operators_own_label_edit_and_hand_folder_fixes_are_never_a_stranded_rewrite():
     """Major 2 of the re-review: the old check accepted any change of a
     local hive row's `mind` label and any one folder segment moved on any
