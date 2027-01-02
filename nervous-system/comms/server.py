@@ -1567,6 +1567,21 @@ async def send_message(session_id: str, body: MessageRequest, request: Request):
                         await step
                     log.info("message: sign-in ended, stream cut session=%s",
                              session_id)
+                    # The cut is said, not swallowed: a stream that only ends
+                    # leaves the surface holding a reply that stops
+                    # mid-sentence with no word of why, against the standing
+                    # rule that errors are never silent (review 887, minor).
+                    # The frame is the shape the rest of this stream's errors
+                    # already carry.
+                    yield (
+                        "data: " + json.dumps({
+                            "type": "result", "subtype": "error",
+                            "is_error": True,
+                            "result": "the key this conversation streams on "
+                                      "was cut off, so the turn stopped with "
+                                      "it",
+                        }) + "\n\n"
+                    )
                     return
                 try:
                     event = step.result()
