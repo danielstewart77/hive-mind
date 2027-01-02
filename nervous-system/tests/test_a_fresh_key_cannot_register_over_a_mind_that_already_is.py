@@ -80,13 +80,29 @@ def test_a_fresh_key_cannot_take_another_minds_name_as_its_mind_id(gateway):
 
 
 def test_a_fresh_key_cannot_take_another_minds_mind_id_as_its_name(gateway):
+    """The ask has to reach the registry scan to protect it, and the scan is
+    what the review's fix lives in. A body whose `mind_id` is neither the
+    key's own nor a row's is refused by the generic "may only register
+    itself" check before the scan is ever consulted, so the test stayed
+    green with the scan's second cross removed (review 887, C2; Bilby).
+    Asking for the key's own holder as the `mind_id` gets past that check —
+    the id slot is the key's own — and puts the victim's `mind_id` in the
+    `name` slot, where only the scan can catch it: a row carrying the
+    victim's id as its name would leave two rows answering one lookup."""
     http = gateway
     refused = _register(http, KIDBOX_KEY,
-                        {"mind_id": FRESH, "name": ADA})
+                        {"mind_id": "kidbox", "name": ADA})
     assert refused.status_code == 403, refused.text
     rows = asyncio.run(fetch(
         "SELECT count(*) AS n FROM core.minds WHERE owner = 'kid'"))
     assert rows[0]["n"] == 0
+
+    # And the victim's identity still answers to one row only.
+    rows = asyncio.run(fetch(
+        "SELECT mind_id, name FROM core.minds "
+        "WHERE mind_id = $1 OR name = $1 OR mind_id = 'ada' OR name = 'ada'",
+        ADA))
+    assert [(row["mind_id"], row["name"]) for row in rows] == [(ADA, "ada")]
 
 
 def test_a_fresh_key_still_registers_itself(gateway):

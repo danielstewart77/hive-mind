@@ -3441,18 +3441,24 @@ async def broker_post_message(body: BrokerMessageRequest, request: Request):
     # message yet is how every inter-mind thread starts, so an absent one is
     # not a refusal; an existing one the caller is not in is, in the words
     # the reading routes give, so the id cannot be probed either way.
+    #
+    # An absent conversation is, however, how an inbound text thread would be
+    # claimed before the first text ever arrives: the thread's id is the
+    # sender's phone number, predictable, and the gateway's own inbound
+    # insertion appends the text to `sms-<sender>` whatever is already
+    # there, so the claimer reads every message the thread goes on to hold
+    # (review 887, C1, reproduced on a scratch database). A mind's key is
+    # therefore refused an `sms-` id the thread has never held a message
+    # for — the same answer an id that exists and names none of the caller
+    # already gives, so whether a number has ever texted cannot be probed
+    # either. A reply into a thread the caller is in is a post into an
+    # existing one and is not touched.
     if person.role == user_access.MIND:
-        existing = await broker.get_messages(body.conversation_id)
-        if existing:
-            party = False
-            for message in existing:
-                for value in (message.get("from_mind"), message.get("to_mind")):
-                    if value and await _names_own_mind(person, str(value)):
-                        party = True
-                        break
-                if party:
-                    break
-            if not party:
+        keys = await user_access.holder_keys(person)
+        parties = await broker.conversation_parties(body.conversation_id)
+        if not any(user_access.mind_is_named_in(keys, party)
+                   for party in parties):
+            if parties or body.conversation_id.startswith("sms-"):
                 return JSONResponse(
                     {"error": "Conversation not found"}, status_code=404)
 

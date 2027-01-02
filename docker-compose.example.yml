@@ -176,12 +176,20 @@ services:
       # The history of every module lives in .git/modules; same mask.
       - /usr/src/app/modules:ro
       - /usr/src/app/.git/modules:ro
+      # And the hive's whole shared keyring: this server speaks to no mind's
+      # secrets and reads none, so the folder it would see through the
+      # checkout is an empty folder instead (review 887, J5).
+      - /usr/src/app/data/keyring
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
-      # environment block below, never from them.
+      # environment block below, never from them. A backup of either left
+      # at the checkout root (.env.<when>) carries the same password and
+      # is not masked by this file — Docker cannot name a glob — so an
+      # operator masks each backup the same way, or keeps backups out of
+      # the checkout (review 887, J5).
       # The mount is read-only: a compromised bot or voice server runs the
       # hive's code but cannot rewrite the code other containers run
       # (review 887, J5).
@@ -238,12 +246,20 @@ services:
       # The history of every module lives in .git/modules; same mask.
       - /usr/src/app/modules:ro
       - /usr/src/app/.git/modules:ro
+      # And the hive's whole shared keyring: this server speaks to no mind's
+      # secrets and reads none, so the folder it would see through the
+      # checkout is an empty folder instead (review 887, J5).
+      - /usr/src/app/data/keyring
     volumes:
       - ${HOST_PROJECT_DIR:-.}:/usr/src/app:ro
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
-      # environment block below, never from them.
+      # environment block below, never from them. A backup of either left
+      # at the checkout root (.env.<when>) carries the same password and
+      # is not masked by this file — Docker cannot name a glob — so an
+      # operator masks each backup the same way, or keeps backups out of
+      # the checkout (review 887, J5).
       # The mount is read-only: a compromised bot or voice server runs the
       # hive's code but cannot rewrite the code other containers run
       # (review 887, J5).
@@ -295,12 +311,25 @@ services:
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
-      # environment block below, never from them.
+      # environment block below, never from them. A backup of either left
+      # at the checkout root (.env.<when>) carries the same password and
+      # is not masked by this file — Docker cannot name a glob — so an
+      # operator masks each backup the same way, or keeps backups out of
+      # the checkout (review 887, J5).
       # The mount is read-only: a compromised bot or voice server runs the
       # hive's code but cannot rewrite the code other containers run
       # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
+      # The surfaces write two places inside the checkout — the photo drop
+      # folder and the per-mind state directory holding the picker claim
+      # file, the double-tap guard — so the host's data/ is bound
+      # read-write for the bot and the rest of the checkout stays
+      # read-only. The shared keyring is bound read-only over it: the bot
+      # reads its own token from it, and the hive's keys stay the hive's
+      # (review 887, J5).
+      - ${HOST_PROJECT_DIR:-.}/data:/usr/src/app/data
+      - ${HOST_PROJECT_DIR:-.}/data/keyring:/usr/src/app/data/keyring:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped
     depends_on:
@@ -416,12 +445,25 @@ services:
       # The checkout is mounted whole, so its two .env files (database
       # password, the gateway's and every service's credentials) are masked
       # with an empty file: this service gets what it needs from the
-      # environment block below, never from them.
+      # environment block below, never from them. A backup of either left
+      # at the checkout root (.env.<when>) carries the same password and
+      # is not masked by this file — Docker cannot name a glob — so an
+      # operator masks each backup the same way, or keeps backups out of
+      # the checkout (review 887, J5).
       # The mount is read-only: a compromised bot or voice server runs the
       # hive's code but cannot rewrite the code other containers run
       # (review 887, J5).
       - /dev/null:/usr/src/app/.env:ro
       - /dev/null:/usr/src/app/nervous-system/.env:ro
+      # The surfaces write two places inside the checkout — the photo drop
+      # folder and the per-mind state directory holding the picker claim
+      # file, the double-tap guard — so the host's data/ is bound
+      # read-write for the bot and the rest of the checkout stays
+      # read-only. The shared keyring is bound read-only over it: the bot
+      # reads its own token from it, and the hive's keys stay the hive's
+      # (review 887, J5).
+      - ${HOST_PROJECT_DIR:-.}/data:/usr/src/app/data
+      - ${HOST_PROJECT_DIR:-.}/data/keyring:/usr/src/app/data/keyring:ro
       - ${HOST_CLAUDE_DIR:-~/.claude}:/home/hivemind/.claude
     restart: unless-stopped
     depends_on:

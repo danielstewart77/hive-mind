@@ -677,6 +677,23 @@ async def list_messages(conversation_id: str, *, limit: int | None = None,
     return await _fetch(unit, sql, *args)
 
 
+async def list_message_parties(conversation_id: str, *,
+                               unit: Unit | None = None) -> list[Row]:
+    """The distinct mind names a conversation's messages name, either side.
+
+    One read for the membership a post guard asks, rather than the whole
+    conversation (review 887, C1's nit)."""
+    args: list[Any] = [conversation_id]
+    sql = ('SELECT party FROM ('
+           'SELECT "from_mind" AS party FROM core."messages" '
+           'WHERE "conversation_id" = $1 '
+           'UNION '
+           'SELECT "to_mind" AS party FROM core."messages" '
+           'WHERE "conversation_id" = $1) AS named '
+           'ORDER BY party')
+    return await _fetch(unit, sql, *args)
+
+
 async def update_message(message_id: str, *, unit: Unit | None = None,
                          **fields: Any) -> Row:
     sql, args = _sql.update(
