@@ -127,6 +127,20 @@ venv.bak/
 sessions.db
 data/*
 !data/.gitkeep
+# The keyring folder ships with the checkout: the voice servers' mask
+# is a tmpfs over it, and a tmpfs needs the folder to exist (N3).
+!data/keyring/
+data/keyring/*
+!data/keyring/.gitkeep
+# The two folders the surfaces bots bind ship with the checkout too: a
+# bind folder that is not there is created by Docker, root-owned, and
+# the bots run as hivemind and cannot write into it (N10).
+!data/telegram_photos/
+data/telegram_photos/*
+!data/telegram_photos/.gitkeep
+!data/surfaces/
+data/surfaces/*
+!data/surfaces/.gitkeep
 
 # Nervous-system runtime data — lucent SQLite store + WAL/SHM, broker db,
 # prune logs, backups

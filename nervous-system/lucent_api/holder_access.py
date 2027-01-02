@@ -339,6 +339,33 @@ async def resolve_caller(token: str) -> Caller:
 #: the hive site draws for them. Nothing else of the graph or of memory.
 PERSON_GRAPH_READ = ("GET", "/graph/data")
 
+#: The memory router's prefix. The one class of route an administrator's own
+#: person key opens here — the removal of a memory row, and nothing else of
+#: it: reading every mind's memories, writing as any mind and moving rows
+#: into `shared` are wider than the removal the refusal promises, and this
+#: key lives in a browser (review 887, minor on J8).
+MEMORY_ROUTE_PREFIX = "/memory"
+
+
+async def _admin_person_caller(token: str) -> Caller | None:
+    """The caller for an administrator's own person key, or None for every
+    other key: a person who is not an administrator, a mind, a service, an
+    unknown one.
+
+    What an administrator does on the memory routes is done with the
+    administrator's own person key — this module has said so from the start —
+    and a hive-wide standing rule has to be removable by someone: the shared
+    rule's own refusal sends the caller to an admin credential, and a rule
+    that nobody can delete is a rule nobody can fix (review 887, J8). A mind
+    may write `shared`; that is a separate question (M13) and this answers
+    none of it — it only gives the administrator the removal the refusal
+    already promises."""
+    key = await access.administrator_for(token)
+    if key is None:
+        return None
+    return Caller(holder=key.holder, username=key.username, role=PERSON,
+                  is_admin=True)
+
 
 async def _person_graph_caller(token: str) -> Caller | None:
     """The caller for a person's own key on the graph picture: their own graph,
@@ -386,6 +413,15 @@ async def require_holder(authorization: str = Header(default=""),
     if (not caller.recognised and request is not None
             and (request.method, request.url.path) == PERSON_GRAPH_READ):
         caller = await _person_graph_caller(token) or caller
+    if (not caller.recognised and request is not None
+            and request.method == "DELETE"
+            and request.url.path.startswith(MEMORY_ROUTE_PREFIX)):
+        # The removal only: a mind that wrote a `shared` rule is refused and
+        # told an administrator's own key removes it, so the key that removes
+        # it is recognised here — and no wider, because the same key in a
+        # browser would otherwise read every mind's memory and write as any
+        # of them (review 887, minor on J8).
+        caller = await _admin_person_caller(token) or caller
     if not caller.recognised:
         raise HTTPException(401, "Invalid token")
     return caller

@@ -221,10 +221,11 @@ TABLE.add(
 )
 TABLE.add(Rule(ADMIN, person=True, mind_param="name"), "PUT /broker/minds/{name}")
 
-# --- A secret scope for a mind: a person's own key, and only a person's ---
+# --- A secret scope for a mind: an administrator's own key, and no other ---
 # The mind is named in the body, so the gate cannot read it; the handler holds
-# the caller to a person (a mind's key is refused: a mind never widens its own
-# secrets) who is an administrator or owns that mind (`caller_may_change`).
+# the caller to an administrator. The keyring holds the hive's secrets, so the
+# grant is an administrator's move (review 887, J4); a mind's key, a service
+# and a person who is not an administrator are all refused.
 TABLE.add(Rule(CHANGE), "POST /secrets/scopes", "DELETE /secrets/scopes")
 
 # --- A change to one mind, asked with a person's key or a mind's key -------

@@ -129,6 +129,19 @@ async def get_messages(conversation_id: str) -> list[dict]:
     return await core.list_messages(conversation_id)
 
 
+async def conversation_parties(conversation_id: str) -> list[str]:
+    """The distinct mind names a conversation's messages name, on either side.
+
+    A membership read for the post guard: it answers whether the caller is a
+    party to the thread and whether the thread holds any message at all,
+    without loading the messages themselves (review 887, C1 and the nit that
+    came with it — a whole conversation read on every post). An empty list
+    is both "no message yet" and "messages naming nobody", which for every
+    guard are the same answer: there is nothing here to be a party to."""
+    rows = await core.list_message_parties(conversation_id)
+    return [str(row["party"]) for row in rows if row["party"]]
+
+
 async def get_message(message_id: str) -> dict | None:
     """Get a single message by ID."""
     return await broker_ops.get_message(message_id)

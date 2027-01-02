@@ -882,6 +882,24 @@ async def create_session(body: CreateSessionRequest, request: Request):
         return JSONResponse(
             {"error": "Mind not found"}, status_code=404
         )
+    # A surface reference belongs to the tile holding it, and a mind's key may
+    # not take one over: this route rebinds the reference to whatever
+    # conversation it creates, which is the activate that was closed in
+    # December arriving by another door (review 887, J3). `/new` refuses a
+    # reference bound to a conversation on another mind, and this refuses the
+    # same: a mind's own key acts on its own mind's conversations only, so a
+    # reference bound to any other mind — a sibling's included — is refused in
+    # the words an absent one gets, which cannot be used to find out which
+    # references are live.
+    keys = await user_access.holder_keys(caller)
+    if keys is not None:
+        bound = await session_mgr.get_active_session(
+            body.surface, body.client_ref)
+        if bound is not None and not user_access.mind_is_named_in(
+                keys, bound.get("mind_id")):
+            return JSONResponse(
+                {"error": "Session not found"}, status_code=404
+            )
     # A name or colour on a create is asked with the key of whoever is asking
     # (a person's or a mind's): the gate and the checks above have already
     # held them to a mind they may reach, and no second credential exists.
@@ -2825,51 +2843,79 @@ async def _refuse_foreign_registration(caller, body) -> None:
 
     So: whichever field is already registered decides, and both fields have to
     agree with it. A first registration, with no row to consult, has to name
-    itself in both slots and may not claim a `mind_id` some other row holds.
+    itself in both slots and may not claim a `mind_id` some other row holds —
+    nor a `mind_id` that is another row's name, nor a `name` that is another
+    row's `mind_id`: either would leave two rows answering one lookup, and a
+    fresh key could take a victim's name as its `mind_id` and speak as it
+    (review 887, C2).
     """
     asked_id = str(body.mind_id or "").strip()
     asked_name = user_access.normalize_username(body.name)
     # Every row either field names — there may be two, one per field — so
     # read the registry rather than one lookup that would stop at the first.
+    # The two crosses are in the scan too, because `get_mind_by_id_or_name`
+    # resolves a lookup against either field of every row: an asked `mind_id`
+    # that is another row's name, or an asked `name` that is another row's
+    # `mind_id`, would leave two rows answering one lookup, and which one it
+    # meant would be the database's answer (review 887, C2). The last cross
+    # weighs cases alike, as the lookup's name side does: a row whose
+    # `mind_id` carries capitals — the registration route stores it as given
+    # — would otherwise not meet a fresh key asking that id in lower case as
+    # its name, and the second row would answer the mixed-case lookup the
+    # victim's id makes (review 887, N8).
     existing = [
         (row["mind_id"], row["name"])
         for row in await core.list_minds()
-        if row["mind_id"] == asked_id or (row["name"] or "").lower() == asked_name
+        if row["mind_id"] == asked_id
+        or (row["name"] or "").lower() == asked_name
+        or (row["name"] or "").lower() == asked_id.lower()
+        or str(row["mind_id"] or "").lower() == asked_name
     ]
     for mind_id, name in existing:
-        if str(mind_id or "") != asked_id:
-            # The name is held by a row with another identity. core.minds
-            # keys its name case-sensitively and upserts on `mind_id`, so a
-            # mind posting its own name (or its name in another case) with a
-            # fresh `mind_id` and its own gateway_url would be given a second
-            # row for the name. Whoever holds the name is the only identity
-            # that may register it; the admin renames or removes.
+        if str(mind_id or "") == asked_id:
+            # A row keyed on the identity being asked for: whose it is, and
+            # whether this is a rename, is decided here.
+            keys = {str(mind_id or ""), user_access.normalize_username(name)}
+            if caller.holder not in keys:
+                # An operator mind may re-register a mind of its own owner
+                # (requirement 20); never another person's.
+                if await user_access.operator_may_change(caller.holder, mind_id):
+                    if user_access.normalize_username(name) != asked_name:
+                        raise HTTPException(
+                            403, f"{caller.holder!r} may not rename {name!r}; the admin does")
+                    continue
+                raise HTTPException(
+                    403,
+                    f"{caller.holder!r} may only register itself, not "
+                    f"{name or mind_id!r}",
+                )
+            # Its own row, under its own name. A mind that renamed itself would
+            # step out from under every credential and grant keyed on its name -
+            # hive-tools knows a mind's token by it - so only the admin renames.
+            if user_access.normalize_username(name) != asked_name:
+                raise HTTPException(
+                    403, f"{caller.holder!r} may not rename {name!r}; the admin does")
+            continue
+        # Another row holds what this request asks for under another identity.
+        # core.minds keys its name case-sensitively and upserts on `mind_id`,
+        # so a mind posting its own name (or its name in another case) with a
+        # fresh `mind_id` and its own gateway_url would be given a second row
+        # for the name. Whoever holds a field is the only identity that may
+        # register it; the admin renames or removes.
+        if str(name or "").lower() == asked_name:
             raise HTTPException(
                 403,
                 f"the name {name!r} is already held by another mind identity",
             )
-        keys = {str(mind_id or ""), user_access.normalize_username(name)}
-        if caller.holder not in keys:
-            # An operator mind may re-register a mind of its own owner
-            # (requirement 20); never another person's.
-            if await user_access.operator_may_change(caller.holder, mind_id):
-                if (str(mind_id or "") == asked_id
-                        and user_access.normalize_username(name) != asked_name):
-                    raise HTTPException(
-                        403, f"{caller.holder!r} may not rename {name!r}; the admin does")
-                continue
+        if asked_id and str(name or "").lower() == asked_id.lower():
             raise HTTPException(
                 403,
-                f"{caller.holder!r} may only register itself, not "
-                f"{name or mind_id!r}",
+                f"the mind id {asked_id!r} is already held as another mind's name",
             )
-        # Its own row, under its own name. A mind that renamed itself would
-        # step out from under every credential and grant keyed on its name -
-        # hive-tools knows a mind's token by it - so only the admin renames.
-        if (str(mind_id or "") == asked_id
-                and user_access.normalize_username(name) != asked_name):
-            raise HTTPException(
-                403, f"{caller.holder!r} may not rename {name!r}; the admin does")
+        raise HTTPException(
+            403,
+            f"the name {asked_name!r} is already held as another mind's id",
+        )
     if existing:
         return
     if caller.holder not in {asked_id.lower(), asked_name}:
@@ -3392,6 +3438,53 @@ async def broker_post_message(body: BrokerMessageRequest, request: Request):
             status_code=404,
         )
 
+    # A mind's key appends to a conversation only when it is already a party
+    # to one. Without this any mind could post itself into a guessed
+    # conversation_id — an inbound text thread is its sender's phone number —
+    # and every message already in it became readable to it, because one
+    # message now names the caller (review 887, C1). A conversation with no
+    # message yet is how every inter-mind thread starts, so an absent one is
+    # not a refusal; an existing one the caller is not in is, in the words
+    # the reading routes give, so the id cannot be probed either way.
+    #
+    # An absent conversation is, however, how an inbound text thread would be
+    # claimed before the first text ever arrives: the thread's id is the
+    # sender's phone number, predictable, and the gateway's own inbound
+    # insertion appends the text to `sms-<sender>` whatever is already
+    # there, so the claimer reads every message the thread goes on to hold
+    # (review 887, C1, reproduced on a scratch database). A mind's key is
+    # therefore refused an `sms-` id the thread has never held a message
+    # for — the same answer an id that exists and names none of the caller
+    # already gives, so whether a number has ever texted cannot be probed
+    # either. A reply into a thread the caller is in is a post into an
+    # existing one and is not touched.
+    if person.role == user_access.MIND:
+        keys = await user_access.holder_keys(person)
+        parties = await broker.conversation_parties(body.conversation_id)
+        if not any(user_access.mind_is_named_in(keys, party)
+                   for party in parties):
+            if parties or body.conversation_id.startswith("sms-"):
+                return JSONResponse(
+                    {"error": "Conversation not found"}, status_code=404)
+
+    # A dispatch naming a Discord channel lands its answer in that channel,
+    # in the receiving mind's own conversation with its owner. Only that
+    # owner may send one: a channel picked by anyone else is another person's
+    # live conversation, and the answer posted into it is a mind of this hive
+    # speaking in someone else's home (review 887, J2).
+    channel = broker.channel_destination(body.metadata)
+    if channel is not None:
+        target_row = await core.get_mind_by_id_or_name(str(body.to_mind or ""))
+        target_owner = user_access.normalize_username(
+            (target_row or {}).get("owner"))
+        sender_owner = await _sender_owner(_caller(request), body.from_mind)
+        if not target_owner or not sender_owner or target_owner != sender_owner:
+            return JSONResponse(
+                {"error": "a Discord channel destination may be named only by "
+                          "the receiving mind's own owner"},
+                status_code=403,
+            )
+
     message_id = body.message_id or str(uuid.uuid4())
     # Whose request this is: the person the posting credential belongs to, not
     # whatever `from_mind` the body names - a service credential may name any
@@ -3526,22 +3619,28 @@ async def secrets_get(key: str, request: Request):
 
 
 async def _person_may_scope(request: Request, mind_name: str):
-    """None when the caller is a person who may change this mind, else the
-    refusal. A mind's key, a service and an unknown mind are all refused in
-    the same words."""
+    """None when the caller is an administrator, else the refusal.
+
+    The keyring is the hive's, not one person's: a secret named here can be
+    every mind's and every service's, and `GET /secrets/{key}` serves the
+    value to whichever container reverse DNS names as the scoped mind. A
+    person who is not an administrator therefore grants nothing — not even to
+    a mind they own (review 887, J4) — and a mind's key, a service and an
+    unknown mind are refused in the same words as everyone else."""
     caller = _caller(request)
-    if caller.role != user_access.USER_KEY:
+    if caller.role != user_access.USER_KEY or not caller.person_admin:
         return JSONResponse({"error": "Mind not found"}, status_code=404)
     target = await core.get_mind_by_id_or_name(str(mind_name or "").strip())
-    if target is None or not await user_access.caller_may_change(caller, dict(target)):
+    if target is None:
         return JSONResponse({"error": "Mind not found"}, status_code=404)
     return None
 
 
 @app.post("/secrets/scopes")
 async def secrets_grant_scopes(body: SecretScopeRequest, request: Request):
-    """Grant a mind access to one or more secret keys, with a person's own key:
-    an administrator's, or the key of the person who owns that mind."""
+    """Grant a mind access to one or more secret keys, with an administrator's
+    own key. The scope decides which secrets a mind may read, and the keyring
+    holds the hive's secrets, so the grant is an administrator's move."""
     refused = await _person_may_scope(request, body.mind_name)
     if refused is not None:
         return refused
@@ -3552,8 +3651,8 @@ async def secrets_grant_scopes(body: SecretScopeRequest, request: Request):
 
 @app.delete("/secrets/scopes")
 async def secrets_revoke_scopes(body: SecretScopeRequest, request: Request):
-    """Revoke a mind's access to one or more secret keys, with a person's own
-    key: an administrator's, or the key of the person who owns that mind."""
+    """Revoke a mind's access to one or more secret keys, with an
+    administrator's own key, as the grant is."""
     refused = await _person_may_scope(request, body.mind_name)
     if refused is not None:
         return refused
