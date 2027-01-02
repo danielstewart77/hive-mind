@@ -1,5 +1,6 @@
 """P1/P2 agreed by Daniel: preserve connections and use each Mind's token."""
 import json
+import shutil
 
 import httpx
 import pytest
@@ -9,6 +10,8 @@ import configuration_data
 import provider_data
 import credentials_data
 import holder_credentials
+from hive_data import core
+from hive_site import testing
 from test_pasted_proxy_key import creation  # noqa: F401 - pytest fixture
 
 
@@ -148,3 +151,85 @@ def test_provider_settings_and_model_discovery_require_admin(builtin_console):
     for client in (builtin_console.client(), member):
         assert client.get("/api/settings/providers").status_code in (401, 403)
         assert client.post("/api/settings/providers", json={"name": "Denied", "kind": "openai", "base_url": "http://not-used.invalid"}).status_code in (401, 403)
+
+
+def test_a_move_onto_a_recorded_proxy_rewrites_the_endpoint_and_carries_the_list(creation):
+    """Story 1172, requirement 10: the administrator-only move records the
+    binding, rewrites the Mind's endpoint fields to the proxy it is moved
+    onto, and writes its copy of the recorded list beside its key."""
+    client, minds, env, stack, state = creation
+    selected = client.post("/api/settings/providers",
+                           json={"name": "Selected", "kind": "proxy",
+                                 "base_url": "http://selected-proxy.invalid"})
+    assert selected.status_code == 200, selected.text
+    made = client.post("/api/minds", json={
+        "name": "movable", "harness": "dsh",
+        "provider_id": selected.json()["id"],
+        "provider_token": "mind-owned-token", "default_model": "selected-model"})
+    assert made.status_code == 200, made.text
+    # The fixture's gateway is a mock: the mind's own row in this console's
+    # record is written here, as the console's own registration would.
+    testing.run(core.upsert_mind(
+        mind_id=made.json()["mind_id"], name="movable",
+        gateway_url="http://movable:8420", model="selected-model", harness="dsh",
+        registered_at=1, last_seen=1, owner="daniel"))
+    other = client.post("/api/settings/providers",
+                        json={"name": "Other", "kind": "proxy",
+                              "base_url": "http://other-proxy.invalid"})
+    assert other.status_code == 200, other.text
+
+    moved = client.put("/api/minds/movable/provider",
+                       json={"provider_id": other.json()["id"]})
+
+    assert moved.status_code == 200, moved.text
+    body = moved.json()
+    assert body["saved"] and body["reloaded"] is True
+    root = other.json()["base_url"].rstrip("/")
+    runtime = yaml.safe_load((minds / "movable" / "runtime.yaml").read_text())
+    assert runtime["provider_connection"]["base_url"] == root
+    assert runtime["env"]["INFERENCE_PROXY_URL"] == root
+    compose = yaml.safe_load(
+        (minds / "movable" / "container" / "compose.yaml").read_text())
+    actual = dict(item.split("=", 1) for item in
+                  compose["services"]["movable"]["environment"]
+                  if isinstance(item, str) and "=" in item)
+    assert actual["INFERENCE_PROXY_URL"] == root
+    import mind_key_files
+    assert root in mind_key_files.read_inference_list("movable")
+
+
+def test_a_move_that_cannot_rewrite_the_endpoint_puts_the_binding_back(creation):
+    """Story 1172, requirement 10: a move is two writes, not one. A move
+    that stops after the binding puts the binding back as it was and says
+    what was left undone — a Mind bound to a proxy its files still refuse
+    would be shown as moved while its inference stays stopped."""
+    client, minds, env, stack, state = creation
+    selected = client.post("/api/settings/providers",
+                           json={"name": "Selected", "kind": "proxy",
+                                 "base_url": "http://selected-proxy.invalid"})
+    assert selected.status_code == 200, selected.text
+    made = client.post("/api/minds", json={
+        "name": "movable", "harness": "dsh",
+        "provider_id": selected.json()["id"],
+        "provider_token": "mind-owned-token", "default_model": "selected-model"})
+    assert made.status_code == 200, made.text
+    testing.run(core.upsert_mind(
+        mind_id=made.json()["mind_id"], name="movable",
+        gateway_url="http://movable:8420", model="selected-model", harness="dsh",
+        registered_at=1, last_seen=1, owner="daniel"))
+    other = client.post("/api/settings/providers",
+                        json={"name": "Other", "kind": "proxy",
+                              "base_url": "http://other-proxy.invalid"})
+    assert other.status_code == 200, other.text
+    # The Mind's local folder is gone: its endpoint files cannot be rewritten.
+    shutil.rmtree(minds / "movable")
+
+    moved = client.put("/api/minds/movable/provider",
+                       json={"provider_id": other.json()["id"]})
+
+    assert moved.status_code == 409
+    detail = moved.json()["detail"]
+    assert "could not be rewritten" in detail
+    assert "binding is back as it was" in detail
+    connection = testing.run(provider_data.connection_for_mind("movable"))
+    assert connection is not None and connection["id"] == selected.json()["id"]

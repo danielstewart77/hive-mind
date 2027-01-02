@@ -278,7 +278,8 @@ async def apply_pending_url(name: str) -> bool:
     compose_path = folder / "container/compose.yaml"
     if not source.is_file() or not compose_path.is_file():
         raise ValueError("This Mind's local connection cannot be reconfigured on this host")
-    runtime = yaml.safe_load(source.read_text()) or {}
+    runtime_text_original = source.read_text()
+    runtime = yaml.safe_load(runtime_text_original) or {}
     old = runtime.get("provider_connection")
     previous = old["base_url"] if old else _legacy_endpoint(folder, runtime, connection["base_url"])
     if previous.rstrip("/").removesuffix("/v1") == root_url(connection):
@@ -303,6 +304,21 @@ async def apply_pending_url(name: str) -> bool:
             runtime_env[key] = value
     # These existing files retain their ownership and mode; the source never
     # contains a newly pasted key and is not sent back to the browser.
-    source.write_text(yaml.safe_dump(runtime, sort_keys=False))
-    compose_path.write_text(yaml.safe_dump(document, sort_keys=False))
+    # The two writes are not one transaction, so a failure of the second puts
+    # the first back: a Mind whose runtime names the new proxy while its
+    # Compose file still names the old one is split against itself, and the
+    # half that landed is taken back rather than left for the page to deny.
+    try:
+        source.write_text(yaml.safe_dump(runtime, sort_keys=False))
+    except OSError as exc:
+        raise ValueError(
+            f"This Mind's runtime.yaml could not be rewritten "
+            f"({exc.strerror or exc}); nothing was changed") from None
+    try:
+        compose_path.write_text(yaml.safe_dump(document, sort_keys=False))
+    except OSError:
+        source.write_text(runtime_text_original)
+        raise ValueError(
+            "This Mind's Compose file could not be rewritten; the runtime.yaml "
+            "was put back as it was and nothing was changed") from None
     return True

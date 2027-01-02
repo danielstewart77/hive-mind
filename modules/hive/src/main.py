@@ -4833,8 +4833,30 @@ async def api_mind_provider_move(name: str, request: Request, user: dict = Depen
     if not row:
         raise HTTPException(status_code=404, detail="Mind not found")
     mind_name = str(row["name"])
+    # The binding and the endpoint rewrite are two writes, not one
+    # transaction: a move that stops after the binding puts the binding back
+    # as it was and says what was left undone. A half-move is never left for
+    # the page to deny — a Mind bound to a proxy its files still refuse would
+    # be shown as moved while its inference stays stopped.
+    previous = await provider_data.connection_for_mind(mind_name)
     await provider_data.bind_mind(mind_name, connection["id"])
-    moved = await provider_data.apply_pending_url(mind_name)
+    try:
+        moved = await provider_data.apply_pending_url(mind_name)
+    except Exception as exc:
+        if previous:
+            await provider_data.bind_mind(mind_name, previous["id"])
+        else:
+            await provider_data.unbind_mind(mind_name)
+        await _the_recorded_list_reaches_every_mind()
+        log_event(log, "mind.provider_move_failed", level=logging.ERROR,
+                  **_actor_fields(user), mind=mind_name,
+                  provider=connection["name"], error=str(exc))
+        raise HTTPException(
+            status_code=409,
+            detail=(f"The Mind was bound to {connection['name']} in the record, "
+                    f"but its endpoint files could not be rewritten ({exc}); "
+                    "the binding is back as it was and nothing else changed."
+                    )) from None
     warnings = await _the_recorded_list_reaches_every_mind()
     log_event(log, "mind.provider_moved", **_actor_fields(user), mind=mind_name,
               provider=connection["name"])
