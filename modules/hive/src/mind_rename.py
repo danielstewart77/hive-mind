@@ -269,6 +269,13 @@ def _renamed_detail(operation):
     return 'Renamed. Everything else was preserved' + ''.join(f'. {note}' for note in notes)
 
 
+#: The edge list states that are settled: the list is as true as this install
+#: can make it, or the install keeps no working copy at all. A rename whose
+#: step settled is never done twice; one whose step could not finish is
+#: redone when its record is next carried on (story 1056 review, minor 1).
+_EDGE_LIST_SETTLED = ('updated', 'updated-uncommitted', 'off', 'nothing')
+
+
 def _note_edge_list(operation):
     """The edge check's list follows a committed rename: the rows of the
     edge repository's list that place this Mind's folder under the hive
@@ -276,9 +283,14 @@ def _note_edge_list(operation):
     (`HIVE_EDGE_WORKING_COPY`) and committed there, so the check for
     out-of-date copies reads the Mind's files under its new folder with
     nobody editing the list (story 1056). What could not be done is said on
-    the record, never silent (feature 1093); a rename already marked is
-    never done twice."""
-    if operation.get('edge_list'):
+    the record, never silent (feature 1093); a rename whose step settled is
+    never done twice, and one whose step recorded `not-updated` is redone
+    when its record is next carried on, so a cause put right later — the
+    working copy put on the branch the check reads, the list's own changes
+    committed or discarded — puts the rows right without a hand edit of the
+    list. The note is the step's latest word: a retry that puts the list
+    right takes the old note off the record."""
+    if operation.get('edge_list') in _EDGE_LIST_SETTLED:
         return
     try:
         # The import is inside the guard: a step whose module cannot even be
@@ -292,6 +304,8 @@ def _note_edge_list(operation):
     operation['edge_list'] = state
     if note:
         operation['edge_list_note'] = note
+    else:
+        operation.pop('edge_list_note', None)
 
 
 def _note_start_copies(operation, tools):
@@ -548,6 +562,14 @@ async def advance(operation_id, key):
     async with _STEP_LOCKS.setdefault(operation_id, asyncio.Lock()):
         operation = load(operation_id)
         if operation['status'] in FINAL:
+            # A rename whose edge list step could not finish is redone when
+            # its record is next carried on: the cause is put right by hand
+            # and the step runs again, rather than the rows staying on the
+            # old folder for good (story 1056 review, minor 1).
+            if (operation['status'] == 'success'
+                    and operation.get('edge_list') == 'not-updated'):
+                await asyncio.to_thread(_note_edge_list, operation)
+                save(operation)
             return public(operation)
         if operation['status'] in ('recovering', 'recovery_required'):
             return await _recover(operation, 'The rename could not finish', key)

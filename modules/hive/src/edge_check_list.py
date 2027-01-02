@@ -65,9 +65,11 @@ so on the record. A stranded rewrite of an earlier rename of another Mind —
 the same dead step, of a Mind this step is not about — is recognised only
 when it is byte for byte what the rewrite would leave for some old and new
 taken from the differing rows, and is committed too, said on the record; a
-change of any other shape — a label edited by hand, a folder corrected by
-hand — is a change of someone's own, and blocks the step until it is
-committed or discarded by hand, said. A commit killed at its timeout after it had been
+stranded rewrite no longer blocks a rename that has rows of its own to put
+right either: it is committed first, as a commit of its own, and said on
+the record. A change of any other shape — a label edited by hand, a folder
+corrected by hand — is a change of someone's own, and blocks the step until
+it is committed or discarded by hand, said. A commit killed at its timeout after it had been
 made is read as the commit it is, not as a failure, and the list is not
 written back over a commit the working copy already carries; a stale index
 lock left by a git that did not finish is cleared, and the clearing said —
@@ -773,10 +775,53 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                     "rename and this run committed it; this rename had no row of its own to "
                     "put right", lock_note, alone)
             return "not-updated", _OWN_CHANGES
-        # The list has rows to put right. The working copy must be clean of
-        # its own changes and of staged work before anything is written.
+        # The list has rows to put right. A list carrying an uncommitted
+        # change is put right first when it is a stranded rewrite of an
+        # earlier rename: it is committed as a commit of its own, said on the
+        # record, and this rename's own rows are put right after it — a
+        # stranded rewrite no longer blocks every rename that has rows of its
+        # own (story 1056 review, minor 1). A change of any other shape is a
+        # change of someone's own, and blocks the step until it is committed
+        # or discarded by hand.
+        stranded_note = ""
+        lock_notes: list[str] = []
         if own_changes:
-            return "not-updated", _OWN_CHANGES
+            head = _git(root, "show", f"HEAD:{MANIFEST}")
+            if head.returncode != 0:
+                return ("not-updated",
+                        f"The edge check's list was not updated: the list in the edge working "
+                        f"copy carries an uncommitted change and the committed list could not "
+                        f"be read ({_git_reason(head)}), so it was left as it is")
+            if not _is_stranded_rewrite(head.stdout, text):
+                return "not-updated", _OWN_CHANGES
+            if staged_others:
+                return ("not-updated",
+                        "The edge check's list was not updated: the edge working copy carries "
+                        "changes staged for commit and was left as they are")
+            if not on_expected:
+                return ("not-updated", _join(
+                    "The edge check's list was not updated: the list carried a stranded "
+                    "rewrite from an earlier Mind rename, and this rename has rows of its own "
+                    "to put right",
+                    f"but the edge working copy {_branch_word(current)}, not the branch "
+                    f"the check reads ({expected}), so nothing was committed and the list "
+                    f"was left as it is", alone))
+            stale_note, lock_refusal = _clear_stale_index_lock(root)
+            if lock_refusal:
+                return "not-updated", lock_refusal
+            if stale_note:
+                lock_notes.append(stale_note)
+            message = "the edge check's list carries a stranded rewrite from an earlier Mind rename"
+            if operation_id:
+                message += f" (operation {operation_id})"
+            state, why = _commit_list(root, message, text)
+            if state is None:
+                return ("not-updated",
+                        f"The edge check's list was not updated: the list carried a stranded "
+                        f"rewrite from an earlier Mind rename and {why}, so it stands "
+                        f"uncommitted and this rename's rows were left as they are")
+            stranded_note = ("The edge check's list carried a stranded rewrite from an earlier "
+                             "Mind rename and this run committed it")
         if staged_others:
             return ("not-updated",
                     "The edge check's list was not updated: the edge working copy carries "
@@ -801,9 +846,11 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
         # The index lock is judged before the list is written: a lock a git
         # may still be holding is not removed, and nothing is written while
         # one stands.
-        lock_note, lock_refusal = _clear_stale_index_lock(root)
+        stale_note, lock_refusal = _clear_stale_index_lock(root)
         if lock_refusal:
             return "not-updated", lock_refusal
+        if stale_note:
+            lock_notes.append(stale_note)
         written = _write_list(manifest, rewritten)
         if written:
             return "not-updated", f"The edge check's list was not updated: {written}"
@@ -826,7 +873,7 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                 return "updated", _join(
                     "The edge check's list now names the new folder: the commit was made in "
                     "the working copy, but git's report of it did not come back",
-                    lock_note, alone)
+                    stranded_note, *lock_notes, alone)
             if after == "moved":
                 return ("not-updated",
                         f"The edge check's list was not updated: {why}, and the working copy's "
@@ -847,10 +894,8 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                         f"be put back ({restored})")
             return ("not-updated", _join(
                 f"The edge check's list was not updated: {why}, so the list was put back "
-                f"exactly as it is", lock_note))
-        if lock_note:
-            return "updated", _join(alone, lock_note)
-        return "updated", alone
+                f"exactly as it is", stranded_note, *lock_notes))
+        return "updated", _join(alone, stranded_note, *lock_notes)
 
     # No git checkout: the check reads the file, not the commit, so the list
     # can still be put right on disk — but nothing can commit it.
