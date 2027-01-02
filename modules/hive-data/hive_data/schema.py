@@ -207,7 +207,8 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "memory.shared_rule_changes": (
         "id", "memory_id", "mind_id", "kind", "before_content",
         "after_content", "tier", "data_class", "tags", "source", "at",
-        "announced_at", "announce_error"),
+        "announced_at", "announce_error", "announce_state", "announce_text",
+        "announce_taken_at"),
     "memory.schema_types": ("name", "kind", "property_schema", "created_at"),
     "memory.schema_edges": (
         "name", "source_type", "target_type", "attr_schema", "symmetric",

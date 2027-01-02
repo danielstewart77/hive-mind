@@ -106,5 +106,12 @@ if [ "$STANDING_COUNT" != "?" ] && [ "$STANDING_COUNT" -gt 10 ] && [ ! -f "$WARN
 fi
 
 echo "PASS: tier=standing scope=$SCOPE mind_id=$TARGET_MIND_ID entry_id=$ENTRY_ID"
+# A change to a hive-wide rule is told to this mind's owner by this mind's
+# own bot. The store says here whether that notice is waiting for the bot or
+# has nowhere to go; either way the mind reads it, and says it.
+NOT_TOLD=$(printf '%s' "$LUCENT_RESP" | jq -r '.not_announced // empty' 2>/dev/null)
+WAITING=$(printf '%s' "$LUCENT_RESP" | jq -r '.notice_detail // empty' 2>/dev/null)
+[ -n "$NOT_TOLD" ] && echo "WARN: $NOT_TOLD"
+[ -n "$WAITING" ] && echo "NOTE: $WAITING"
 echo "standing-tier count: $STANDING_COUNT (soft cap: 10)"
 exit 0
