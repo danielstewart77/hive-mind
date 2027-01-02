@@ -41,6 +41,7 @@ from fastapi import HTTPException
 
 import configuration_data
 import holder_credentials
+import mind_key_files
 import mind_soul
 import operator_host
 import provider_data
@@ -53,6 +54,7 @@ CREATION_DIR = Path(os.environ.get("MIND_CREATION_DIR", "/data/mind-creations"))
 #: What each recorded step is called when it could not be taken back.
 STEP_LABELS = {
     "provider": "its provider connection",
+    "inference_list": "its recorded proxies",
     "roles": "its role assignment",
     "operator_host": "its Operator SSH authorization",
     "folder": "its folder",
@@ -249,6 +251,7 @@ async def unmake(
     """
     actions: dict[str, Callable[[], Awaitable[Any]]] = {
         "provider": lambda: provider_data.unbind_mind(creation.name),
+        "inference_list": lambda: asyncio.to_thread(_undo_inference_list, creation.name),
         "gateway": lambda: deregister(creation.name, creation.mind_id),
         "node": lambda: _undo_node(creation),
         "stack": lambda: asyncio.to_thread(
@@ -285,6 +288,18 @@ async def unmake(
     if not creation.done:
         creation.close()
     return leftovers
+
+
+def _undo_inference_list(name: str) -> None:
+    """Take back the recorded-proxy list written beside this Mind's key
+    (story 1172, requirement 3). A list that was never written, or already
+    taken back, is nothing to take back."""
+    target = (mind_key_files.KEY_ROOT / mind_key_files._checked(name)
+              / mind_key_files.INFERENCE_LIST_FILE_NAME)
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _folder_is_anothers(creation: Creation) -> bool:

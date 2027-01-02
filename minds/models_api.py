@@ -123,8 +123,17 @@ async def build_catalog(path: Path, harness: str | None = None) -> list[dict]:
     connection = runtime.get("provider_connection") or {}
     direct_rows = None
     if connection and connection.get("kind") != "proxy":
-        from minds import provider_catalog
-        direct_rows = await provider_catalog.fetch(connection, env)
+        # Story 1172, requirements 2 and 3: the snapshot is the mind's own
+        # folder's to write, and its address is checked against the hive's
+        # recorded list before the key goes with it. An unrecorded address
+        # fetches nothing; the refusal is said where the person is told.
+        refusal = mind_key.inference_refusal(env, runtime)
+        if refusal:
+            log_event(log, "mind.models.refused", level=logging.WARNING,
+                      error=refusal)
+        else:
+            from minds import provider_catalog
+            direct_rows = await provider_catalog.fetch(connection, env)
     base_url = _first_env(_BASE_URL_VARS, env)
     key = _first_env(_KEY_VARS, env)
     if direct_rows is None and (not base_url or not key):

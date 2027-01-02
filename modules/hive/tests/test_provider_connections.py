@@ -71,25 +71,50 @@ def test_scaffold_routes_inference_to_selected_connection_without_embedding_key(
 
 def test_new_mind_creation_stores_its_token_and_selected_connection(creation):
     client, minds, env, stack, state = creation
-    saved = client.post("/api/settings/providers", json={"name": "Direct", "kind": "openai", "base_url": "http://direct.invalid/v1"})
+    # Story 1172, requirement 1: a mind is created only onto a recorded
+    # inference proxy, so the selected connection this test records is one.
+    saved = client.post("/api/settings/providers", json={"name": "Selected", "kind": "proxy", "base_url": "http://selected-proxy.invalid"})
     assert saved.status_code == 200
-    response = client.post("/api/minds", json={"name": "direct-new", "harness": "dsh", "provider_id": saved.json()["id"], "provider_token": "mind-owned-token", "default_model": "direct-model"})
+    response = client.post("/api/minds", json={"name": "selected-new", "harness": "dsh", "provider_id": saved.json()["id"], "provider_token": "mind-owned-token", "default_model": "selected-model"})
     assert response.status_code == 200, response.text
     import mind_key_files
-    assert mind_key_files.read("direct-new") == "mind-owned-token"
+    assert mind_key_files.read("selected-new") == "mind-owned-token"
     assert not state["proxy_requests"]
-    runtime = yaml.safe_load((minds / "direct-new/runtime.yaml").read_text())
-    assert runtime["provider_connection"]["base_url"] == "http://direct.invalid/v1"
+    runtime = yaml.safe_load((minds / "selected-new/runtime.yaml").read_text())
+    assert runtime["provider_connection"]["base_url"] == saved.json()["base_url"]
     assert "mind-owned-token" not in response.text
     import json
     import subprocess
     result = subprocess.run(["docker", "compose", "--env-file", str(env), "-f", str(stack), "config", "--format", "json"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    actual = json.loads(result.stdout)["services"]["direct-new"]["environment"]
-    assert actual["OPENAI_BASE_URL"] == "http://direct.invalid/v1"
+    actual = json.loads(result.stdout)["services"]["selected-new"]["environment"]
+    root = saved.json()["base_url"].rstrip("/")
+    assert actual["OPENAI_BASE_URL"] == (root if root.endswith("/v1") else root + "/v1")
+    assert actual["INFERENCE_PROXY_URL"] == root
     assert "mind-owned-token" not in result.stdout
     assert actual["MIND_KEY_FILE"] == "/run/mind-key/key"
-    assert "INFERENCE_PROXY_URL" not in actual
+
+
+def test_a_mind_is_created_only_onto_a_recorded_inference_proxy(creation):
+    # Story 1172, requirement 1: a request to connect a mind straight to an
+    # outside provider is refused with the reason.
+    client, minds, env, stack, state = creation
+    saved = client.post("/api/settings/providers", json={"name": "Direct", "kind": "openai", "base_url": "http://direct.invalid/v1"})
+    assert saved.status_code == 200
+    response = client.post("/api/minds", json={"name": "direct-new", "harness": "dsh", "provider_id": saved.json()["id"], "proxy_key": "pasted-key-for-the-refusal-test-0123456789", "default_model": "direct-model"})
+    assert response.status_code == 400
+    assert "recorded inference proxy" in response.json()["detail"].lower()
+
+
+def test_the_site_lists_models_only_for_recorded_inference_proxies(creation):
+    # Story 1172, requirement 4: the site sends no pasted token to an address
+    # that is not a recorded inference proxy — listing models included.
+    client, minds, env, stack, state = creation
+    saved = client.post("/api/settings/providers", json={"name": "Direct", "kind": "openai", "base_url": "http://direct.invalid/v1"})
+    assert saved.status_code == 200
+    response = client.post(f"/api/settings/providers/{saved.json()['id']}/models", json={"token": "pasted-key-for-the-listing-test-0123456789", "harness": "dsh"})
+    assert response.status_code == 400
+    assert "recorded inference proxies" in response.json()["detail"].lower()
 
 
 async def test_url_edit_is_applied_on_reload_without_replacing_minds_keys(tmp_path, monkeypatch):

@@ -7,6 +7,10 @@
         <div class="page-actions"><button class="button button-quiet" id="mind-rename-open" type="button">Rename</button><a class="button button-quiet" href="/minds"><i data-lucide="arrow-left"></i>All minds</a></div>
     </header>
     <div id="mind-error" class="error-state" hidden></div>
+    <!-- Story 1172, requirement 10: a Mind whose inference is stopped because
+         it names no recorded inference proxy is shown so here, in plain words,
+         until it is moved to one. -->
+    <div id="mind-inference-stopped" class="error-state" role="alert" hidden></div>
     <section class="surface" id="mind-rename" hidden>
         <div class="surface-header"><h2>Rename this Mind</h2></div>
         <form class="surface-body overview-stack" id="mind-rename-form">
@@ -865,8 +869,19 @@ window.addEventListener("DOMContentLoaded", async function () {
             "/api/minds/" + encodeURIComponent(name) + "/configuration"
         );
         if (request !== configurationRequest) return null;
+        paintInferenceStopped((configuration.configuration || {}).inference_stopped || "");
         paintModelConfiguration(configuration, fallbackModel, fallbackProvider);
         return configuration;
+    }
+
+    // Story 1172, requirement 10: the words come from the site, which knows
+    // the connection the Mind names; the box says exactly what is stopped —
+    // the Mind's inference, not the Mind — and what restores it.
+    function paintInferenceStopped(text) {
+        const banner = document.getElementById("mind-inference-stopped");
+        if (!banner) return;
+        banner.textContent = text || "";
+        banner.hidden = !text;
     }
 
     document.getElementById("mind-files").addEventListener("click", function (event) {

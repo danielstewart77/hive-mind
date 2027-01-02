@@ -61,6 +61,12 @@ def test_a_replaced_key_is_the_mind_s_key_on_its_next_request_with_no_restart(fo
 def test_a_replaced_inference_key_does_not_change_the_hive_credential(folder):
     os.environ.update(HIVE_PROVIDER_URL="https://example.invalid", HIVE_PROVIDER_API="anthropic",
                       HIVE_PROVIDER_KIND="anthropic")
+    # Story 1172, requirement 3: the recorded proxies are the hive's own list,
+    # written beside the key. This mind's address is one of them, so the key is
+    # set for it as it always was.
+    import json as _json
+    (folder.parent / "recorded-inference.json").write_text(
+        _json.dumps({"addresses": ["https://example.invalid"]}))
     _place(folder, ENV_KEY)
     inference = folder.with_name("inference-key")
     _place(inference, FIRST)

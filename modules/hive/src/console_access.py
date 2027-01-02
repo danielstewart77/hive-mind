@@ -843,6 +843,9 @@ TABLE.add(Rule(ADMIN), "GET /hive-errors", "GET /api/hive-errors")
 TABLE.add(Rule(ADMIN), "GET /api/settings/providers", "POST /api/settings/providers",
           "PUT /api/settings/providers/{provider_id}", "DELETE /api/settings/providers/{provider_id}",
           "POST /api/settings/providers/{provider_id}/models")
+# Story 1172, requirement 10: moving a Mind onto a recorded inference proxy is
+# an administrator's action, as recording the proxy is.
+TABLE.add(Rule(ADMIN), "PUT /api/minds/{name}/provider")
 
 TABLE.add(Rule(USER), 'GET /api/settings/remote-access', 'PUT /api/settings/remote-access', 'POST /api/remote-access/{action}')
 TABLE.add(Rule(ADMIN), 'PUT /api/settings/remote-access/global')

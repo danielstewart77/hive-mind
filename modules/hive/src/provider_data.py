@@ -104,19 +104,39 @@ async def _registry() -> dict:
                 continue
             snapshot = runtime.get("provider_connection")
             if isinstance(snapshot, dict):
-                connection = normalize_connection(snapshot, str(snapshot.get("id") or uuid.uuid4()))
-                if not any(p["id"] == connection["id"] for p in state["connections"]):
-                    state["connections"].append(connection)
-                state["minds"][folder.name] = connection["id"]
+                # The snapshot binds a Mind to a connection an administrator
+                # recorded; it never adds one to the list. The Mind's folder
+                # writes this file, so a snapshot naming a connection nobody
+                # recorded is not trusted into the list (story 1172,
+                # requirement 3): the Mind is left without a connection, and
+                # its page says so, until an administrator records the
+                # connection or moves the Mind onto a recorded one.
+                recorded = next((p["id"] for p in state["connections"]
+                                 if p["id"] == snapshot.get("id")), None)
+                if recorded is not None:
+                    state["minds"][folder.name] = recorded
                 continue
             url = _legacy_endpoint(folder, runtime, default["base_url"])
             connection = next((p for p in state["connections"] if root_url(p) == url), None)
-            if connection is None:
-                connection = normalize_connection({"name": f"Imported {folder.name}", "kind": "proxy", "base_url": url})
-                state["connections"].append(connection)
-            state["minds"][folder.name] = connection["id"]
+            if connection is not None:
+                # The legacy endpoint binds a Mind to the recorded connection
+                # it names; it never creates a connection from the Mind's
+                # folder (story 1172, requirement 3). A Mind whose endpoint
+                # names no recorded connection is left without one.
+                state["minds"][folder.name] = connection["id"]
     await store.put_provider_connections(state)
     return state
+
+
+async def recorded_proxy_addresses() -> list[str]:
+    """Every address an administrator has recorded as an inference proxy —
+    what a connection of kind "proxy" is, the hive's own among them — as the
+    root URLs a Mind's programs compare an address against (story 1172). The
+    trusted list comes from the hive, from outside the Mind's folder: this is
+    the list the Mind's check is given, written beside the Mind's key files
+    (inference_list.py)."""
+    return sorted({root_url(p) for p in (await _registry())["connections"]
+                   if p["kind"] == "proxy"})
 
 
 async def list_connections() -> list[dict]:

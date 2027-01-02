@@ -540,27 +540,43 @@ def test_sentinel_edge_mind_bootstrap_is_rejected_until_bundle_exists(
     assert 'name="profile" value="sentinel"' not in page
 
 
-def test_ollama_provider_requires_a_url_and_rewrites_config(tmp_path, monkeypatch):
+def test_edge_setup_writes_the_recorded_inference_proxy(tmp_path, monkeypatch):
+    # Story 1172, requirement 6: the hive site's set-up of a mind on another
+    # machine writes a recorded inference proxy as that mind's address, for
+    # every provider, and never a bare Ollama server — the page no longer
+    # collects one.
     client = _authed_client(tmp_path, monkeypatch)
     monkeypatch.delenv("OLLAMA_URL", raising=False)
 
-    with patch.object(main_mod, "get_capability_endpoint", return_value=""):
-        missing = client.post(
-            "/api/edge-minds/bootstrap", json=_bootstrap_body(provider="ollama")
-        )
-    assert missing.status_code == 400
-    assert "ollama" in missing.json()["detail"].lower()
+    providers = client.get("/api/settings/providers").json()["providers"]
+    proxy = next(p for p in providers if p["id"] == "hive-proxy")
+    root = proxy["base_url"].rstrip("/")
 
-    monkeypatch.setenv("OLLAMA_URL", "http://192.168.4.64:8899")
     response = client.post(
         "/api/edge-minds/bootstrap",
         json=_bootstrap_body(provider="ollama", default_model="qwen3:8b"),
     )
     assert response.status_code == 200
     command = response.json()["command"]
-    assert "http://192.168.4.64:8899" in command
+    assert f"s|http://your-ollama-host:11434|{root}|g" in command
     assert "config.yaml" in command
     assert response.json()["registration"]["model"] == "qwen3:8b"
+
+
+def test_edge_setup_with_no_recorded_inference_proxy_is_refused(tmp_path, monkeypatch):
+    # Story 1172, requirement 6: never nothing — with no recorded inference
+    # proxy there is no address to write, and the set-up is refused with the
+    # reason rather than scaffolding a mind with nowhere to infer.
+    client = _authed_client(tmp_path, monkeypatch)
+
+    deleted = client.delete("/api/settings/providers/hive-proxy")
+    assert deleted.status_code == 200, deleted.text
+
+    response = client.post(
+        "/api/edge-minds/bootstrap", json=_bootstrap_body(provider="ollama")
+    )
+    assert response.status_code == 400
+    assert "recorded inference proxy" in response.json()["detail"].lower()
 
 
 def test_edge_mind_bootstrap_preserves_an_empty_surface_selection(
