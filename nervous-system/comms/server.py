@@ -1565,21 +1565,41 @@ async def send_message(session_id: str, body: MessageRequest, request: Request):
                     step.cancel()
                     with contextlib.suppress(BaseException):
                         await step
-                    log.info("message: sign-in ended, stream cut session=%s",
-                             session_id)
                     # The cut is said, not swallowed: a stream that only ends
                     # leaves the surface holding a reply that stops
                     # mid-sentence with no word of why, against the standing
                     # rule that errors are never silent (review 887, minor).
                     # The frame is the shape the rest of this stream's errors
                     # already carry.
+                    # A cut blames no revoked key when the watch itself
+                    # failed: the watch can end in an error — the gateway
+                    # could not read the key's state, which says nothing
+                    # about whether the key stands — and then the real error
+                    # is retrieved and logged where it will be seen, never
+                    # left to asyncio at garbage collection, and the frame
+                    # says the truth (review 887, N6).
+                    watch_failed = (not ended.cancelled()
+                                    and ended.exception() is not None)
+                    if watch_failed:
+                        exc = ended.exception()
+                        log.error(
+                            "message: sign-in watch failed, stream stopped "
+                            "session=%s (%s: %s)", session_id,
+                            type(exc).__name__, exc)
+                        result = ("the gateway could no longer follow whether "
+                                  "the key this conversation streams on still "
+                                  "stands, so the turn stopped; the reason is "
+                                  "in the gateway's log")
+                    else:
+                        log.info("message: sign-in ended, stream cut "
+                                 "session=%s", session_id)
+                        result = ("the key this conversation streams on was "
+                                  "cut off, so the turn stopped with it")
                     yield (
                         "data: " + json.dumps({
                             "type": "result", "subtype": "error",
                             "is_error": True,
-                            "result": "the key this conversation streams on "
-                                      "was cut off, so the turn stopped with "
-                                      "it",
+                            "result": result,
                         }) + "\n\n"
                     )
                     return
@@ -1884,6 +1904,38 @@ async def stream_session_events(session_id: str, request: Request):
                     step.cancel()
                     with contextlib.suppress(BaseException):
                         await step
+                    # The cut is said here too, not swallowed (review 887,
+                    # N5 — minor 9 said it for the message stream only, and
+                    # this stream ended in the same silence otherwise): the
+                    # frame is the error shape the gateway's streams already
+                    # carry, so an observer reading this stream is told the
+                    # stream stopped and why, as every other surface is.
+                    # As in the message stream, a cut blames no revoked key
+                    # when the watch itself failed (review 887, N6): the
+                    # real error is retrieved and logged where it will be
+                    # seen, and the frame says the truth.
+                    watch_failed = (not ended.cancelled()
+                                    and ended.exception() is not None)
+                    if watch_failed:
+                        exc = ended.exception()
+                        log.error(
+                            "events: sign-in watch failed, stream stopped "
+                            "session=%s (%s: %s)", session_id,
+                            type(exc).__name__, exc)
+                        result = ("the gateway could no longer follow whether "
+                                  "the key this stream was opened with still "
+                                  "stands, so the stream stopped; the reason "
+                                  "is in the gateway's log")
+                    else:
+                        log.info("events: sign-in ended, stream cut "
+                                 "session=%s", session_id)
+                        result = ("the key this stream was opened with was "
+                                  "cut off, so the stream stopped with it")
+                    yield ("data: " + json.dumps({
+                        "type": "result", "subtype": "error",
+                        "is_error": True,
+                        "result": result,
+                    }) + "\n\n")
                     return
                 try:
                     event = step.result()

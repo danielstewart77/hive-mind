@@ -81,6 +81,10 @@ def test_a_chat_socket_opened_with_a_sign_in_key_is_closed_when_the_key_ends(
 
 def test_an_events_stream_opened_with_a_sign_in_key_ends_when_the_key_ends(
         app_client, monkeypatch):
+    """Feature 834, requirement 41: the stream finishes by itself when the
+    key ends. Review 887, N5: it also says so — the cut is carried in the
+    error frame the gateway's streams use, not left as silence, so an
+    observer reading this stream is told the stream stopped and why."""
     clock = {"t": NOW}
     client = _open(app_client, monkeypatch, clock)
     _record_sign_in(NOW + 12 * 3600)
@@ -90,7 +94,11 @@ def test_an_events_stream_opened_with_a_sign_in_key_ends_when_the_key_ends(
         assert response.status_code == 200
         clock["t"] = NOW + 12 * 3600
         # The stream finishes by itself: iterating returns instead of hanging.
-        list(response.iter_lines())
+        lines = list(response.iter_lines())
+
+    body = "\n".join(lines)
+    assert "is_error" in body, body
+    assert "was cut off" in body, body
 
 
 def test_a_sign_in_key_cannot_make_or_cut_off_a_credential_but_the_long_lived_key_can(

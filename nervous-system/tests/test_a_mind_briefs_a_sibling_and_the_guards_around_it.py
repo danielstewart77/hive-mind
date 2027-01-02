@@ -205,3 +205,70 @@ def test_a_message_stream_cut_by_a_revoked_key_says_so(gateway):
     assert "MARKER" not in body, body
     assert "is_error" in body, body
     assert "was cut off" in body, body
+
+# ---- N6: a cut blames no revoked key when the watch itself failed ----------
+
+
+def _failed_watch(_caller):
+    """A sign-in watch that ends in an error: the gateway could not read
+    the key's state, which says nothing about whether the key stands. The
+    stream's race against it must not pass that off as a cut key."""
+    future = asyncio.get_running_loop().create_future()
+    future.set_exception(RuntimeError("the record could not be read"))
+    return future
+
+
+def test_a_message_stream_whose_watch_fails_does_not_blame_a_revoked_key(
+        gateway, caplog):
+    """Review 887, N6: both cuts read any end of the sign-in watch as a
+    revoked key. When the watch ends in an error instead, the turn is still
+    cut — the gateway cannot vouch for the key — but the frame says the
+    truth, the real error is retrieved and logged where it will be seen,
+    and never left to asyncio at garbage collection."""
+    import logging
+
+    http, server = gateway
+
+    async def events(_session_id, _content, images=None, goal_rounds=None):
+        yield {"type": "token", "content": "MARKER"}
+
+    with caplog.at_level(logging.ERROR), \
+            patch.object(server.user_access, "watch_sign_in", _failed_watch), \
+            patch.object(server.session_mgr, "send_message", events):
+        response = http.post("/sessions/beta-session/message",
+                             headers=_as(BETA_KEY), json={"content": "hi"})
+    body = response.text
+    # The turn's event is not delivered, the cut is said — and it blames no
+    # revoked key, because the key's state is what the gateway could not
+    # read.
+    assert "MARKER" not in body, body
+    assert "is_error" in body, body
+    assert "was cut off" not in body, body
+    assert "could no longer follow" in body, body
+    said = [r.getMessage() for r in caplog.records
+            if "sign-in watch failed" in r.getMessage()]
+    assert len(said) == 1, caplog.text
+    assert "the record could not be read" in said[0], said
+    assert "RuntimeError" in said[0], said
+
+
+def test_an_events_stream_whose_watch_fails_does_not_blame_a_revoked_key(
+        gateway, caplog):
+    """Review 887, N6 on the observer stream: the same truth in the same
+    shape, where minor 9's frame now speaks (N5)."""
+    import logging
+
+    http, server = gateway
+
+    with caplog.at_level(logging.ERROR), \
+            patch.object(server.user_access, "watch_sign_in", _failed_watch):
+        response = http.get("/sessions/alpha-session/events",
+                            headers=_as(ALPHA_KEY))
+    body = response.text
+    assert "was cut off" not in body, body
+    assert "is_error" in body, body
+    assert "could no longer follow" in body, body
+    said = [r.getMessage() for r in caplog.records
+            if "sign-in watch failed" in r.getMessage()]
+    assert len(said) == 1, caplog.text
+    assert "the record could not be read" in said[0], said
