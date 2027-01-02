@@ -78,6 +78,43 @@ DEFAULT_CORPUS = REPO_ROOT / "data" / "training_turns.db"
 DEFAULT_LEDGER = REPO_ROOT / "data" / "training_runs.db"
 DEFAULT_SETS_DIR = REPO_ROOT / "data" / "training_sets"
 
+#: The hive's own training folder — the checkout's data folder, where the
+#: corpus, the ledger and the exported sets live — and the rule that binds
+#: this command-line tool to it. Feature 834, story 1171, requirement 54:
+#: every training run, and the step that puts a trained model into service,
+#: uses the hive's own training program and stays inside the hive's own
+#: folder, whichever way the request is sent, the operator's command-line
+#: training tool included. The tools service holds its requests to the same
+#: two things in the same words; this is the second door, and the one an
+#: operator at a shell reaches.
+HIVE_TRAINING_FOLDER = (REPO_ROOT / "data").resolve()
+
+TRAINING_REFUSED_PROGRAM = (
+    "a training run uses the hive's own training program; a request names no "
+    "program of its own. The request was refused and nothing ran.")
+TRAINING_REFUSED_FOLDER = (
+    "every file and folder a training run reads or writes lies inside the "
+    "hive's own training folder; this one is outside it. The request was "
+    "refused and nothing ran.")
+
+
+def refuse_a_program_of_its_own(image: str | None) -> None:
+    """A run uses the hive's trainer, which is the default; a request names
+    no program of its own, whatever it names here (requirement 54)."""
+    if image:
+        raise ValueError(TRAINING_REFUSED_PROGRAM)
+
+
+def refuse_a_folder_outside(value: str | None) -> None:
+    """Every named file or folder must lie inside the hive's training folder
+    after links and ``..`` are followed (requirement 54)."""
+    if value is None or not str(value).strip():
+        return
+    try:
+        Path(str(value)).resolve().relative_to(HIVE_TRAINING_FOLDER)
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError(TRAINING_REFUSED_FOLDER) from None
+
 
 def _corpus(args) -> Path:
     return Path(args.corpus or os.getenv("TRAINING_CORPUS_DB") or DEFAULT_CORPUS)
@@ -215,6 +252,11 @@ def cmd_base_models(args) -> dict:
 
 
 def cmd_deploy(args) -> dict:
+    # Requirement 54 covers the step that puts a trained model into service
+    # too: the hive's own program, the hive's own folder, whoever sits at the
+    # shell. Refused before the ledger is opened.
+    refuse_a_program_of_its_own(args.image)
+    refuse_a_folder_outside(args.adapter_dir)
     ledger = _ledger(args)
     base = get_base_model(args.base_model) if args.base_model else None
     serve_tag = args.serve_tag or (base.serve_tag if base else "")
@@ -229,7 +271,9 @@ def cmd_deploy(args) -> dict:
         system_prompt=args.system_prompt or "",
     )
     run_id = start_run(ledger, KIND_DEPLOY, options=request.as_dict())
-    result = deploy(request, ollama_url=args.ollama_url, trainer_image=args.image)
+    # The hive's own trainer for the merge, the default image: a request that
+    # named one was refused above (requirement 54).
+    result = deploy(request, ollama_url=args.ollama_url)
     if result.deployed:
         finish_run(
             ledger, run_id, status=STATUS_SUCCEEDED, report=result.as_dict()
@@ -303,9 +347,21 @@ def cmd_export(args) -> dict:
 
 
 def cmd_train(args) -> dict:
+    # Requirement 54, the command-line door: the hive's own program and the
+    # hive's own folder, whoever sits at the shell and whichever way the run
+    # is asked for. Refused before the ledger is opened, so a refusal writes
+    # nothing and runs nothing.
+    refuse_a_program_of_its_own(args.image)
+    refuse_a_folder_outside(args.train_file)
+    refuse_a_folder_outside(args.eval_file)
     ledger = _ledger(args)
     train_file = Path(args.train_file)
-    out_dir = Path(args.out_dir) if args.out_dir else train_file.parent
+    # A request that names no folder is not given one chosen from where its
+    # training file happens to be: the hive's own, named after the run, is
+    # what a run writes into — as the tools service does the same.
+    out_dir = (Path(args.out_dir) if args.out_dir
+               else DEFAULT_SETS_DIR / args.name)
+    refuse_a_folder_outside(str(out_dir))
     spec = FineTuneSpec(
         base_model=args.base_model,
         output_name=args.name,
@@ -329,7 +385,9 @@ def cmd_train(args) -> dict:
         return plan_run(spec, reclaimable_mib=args.reclaimable_mib).as_dict()
 
     run_id = start_run(ledger, KIND_TRAIN, options=spec.as_dict())
-    result = launch(spec, out_dir, image=args.image)
+    # The hive's own trainer, the default image: a request that named one was
+    # refused above (requirement 54).
+    result = launch(spec, out_dir)
     if not result.get("launched"):
         finish_run(
             ledger,
@@ -404,7 +462,11 @@ def build_parser() -> argparse.ArgumentParser:
     train_p.add_argument("--out-dir")
     train_p.add_argument("--name", default="hive-harness-lora")
     train_p.add_argument("--base-model", default=DEFAULT_BASE_MODEL_ID)
-    train_p.add_argument("--image", default="hive-mind-trainer:latest")
+    train_p.add_argument(
+        "--image", default=None,
+        help="refused: a run uses the hive's own training program "
+             "(requirement 54); the flag remains so the refusal is in words",
+    )
     train_p.add_argument("--lora-rank", type=int, default=32)
     train_p.add_argument(
         "--lora-alpha",
@@ -461,7 +523,11 @@ def build_parser() -> argparse.ArgumentParser:
     deploy_p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     deploy_p.add_argument("--num-ctx", type=int, default=DEFAULT_NUM_CTX)
     deploy_p.add_argument("--system-prompt", default="")
-    deploy_p.add_argument("--image", default="hive-mind-trainer:latest")
+    deploy_p.add_argument(
+        "--image", default=None,
+        help="refused: the merge uses the hive's own training program "
+             "(requirement 54); the flag remains so the refusal is in words",
+    )
     deploy_p.add_argument("--ollama-url", help="Ollama endpoint to create the model on")
 
     runs_p = sub.add_parser("runs", help="list ledger entries")
