@@ -146,6 +146,66 @@ def test_mind_configuration_reads_the_mind_over_http(tmp_path, monkeypatch):
     assert response.json()["configuration"]["default_model"] == "qwen3:8b"
 
 
+def _configuration_of(client, name="bob"):
+    with (
+        patch.object(main_mod, "_mind_gateway_url",
+                     new=AsyncMock(return_value="http://bob:8420")),
+        patch.object(
+            main_mod.mind_runtime, "fetch_configuration",
+            new=AsyncMock(return_value={
+                "name": name, "harness": "dsh", "provider": "ollama",
+                "default_model": "qwen3:8b",
+            }),
+        ),
+        patch.object(main_mod.mind_runtime, "fetch_models",
+                     new=AsyncMock(return_value=[])),
+    ):
+        response = client.get(f"/api/minds/{name}/configuration")
+    assert response.status_code == 200
+    return response.json()["configuration"]["inference_stopped"]
+
+
+def test_mind_configuration_shows_a_keyless_mind_stopped(tmp_path, monkeypatch):
+    """Story 1172, requirement 10, the migration case: a Mind this console
+    provisions keys for and holding no key folder has no channel to the
+    recorded list; its page says its inference is stopped until an operator
+    recreates the folder."""
+    client = _authed_client(tmp_path, monkeypatch)
+
+    stopped = _configuration_of(client)
+
+    assert "no key folder" in stopped
+
+
+def test_mind_configuration_shows_a_mind_whose_list_is_not_written_stopped(
+        tmp_path, monkeypatch):
+    """A folder without the list beside the key is the same refusal in
+    waiting: the Mind's program reads no list and refuses, and the page says
+    so rather than claiming the inference runs."""
+    import mind_key_files
+    client = _authed_client(tmp_path, monkeypatch)
+    mind_key_files.write("bob", "the-minds-key-0123456789")
+
+    stopped = _configuration_of(client)
+
+    assert "no recorded proxy list beside its key" in stopped
+
+
+def test_mind_configuration_leaves_a_mind_with_its_channel_to_the_connection(
+        tmp_path, monkeypatch):
+    """A Mind whose folder holds key and list is not shown keyless: the words
+    come from the connection the Mind names, as requirement 10 decides them."""
+    import mind_key_files
+    client = _authed_client(tmp_path, monkeypatch)
+    mind_key_files.write("bob", "the-minds-key-0123456789")
+    mind_key_files.write_inference_list("bob", ["http://proxy.invalid:8899"])
+
+    stopped = _configuration_of(client)
+
+    assert "no key folder" not in stopped
+    assert "names no recorded inference proxy" in stopped
+
+
 def test_mind_configuration_restores_the_file_when_the_broker_update_fails(
     tmp_path, monkeypatch
 ):

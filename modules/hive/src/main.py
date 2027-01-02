@@ -4326,6 +4326,29 @@ async def api_mind_configuration(name: str, user: dict = Depends(require_auth)):
             "known" if selected_window is not None else "unavailable"
         ),
     })
+    # Story 1172, requirement 10, the migration case: a Mind this console
+    # provisions keys for and holding no key folder has no channel to the
+    # recorded list — its program refuses its key at every address until an
+    # operator recreates the folder. A folder without the list beside the key
+    # is the same refusal in waiting. A deployment this console cannot see
+    # keeps its key folder on its own machine, and this page makes no claim
+    # about it.
+    deployment = configuration.get("deployment") or "container"
+    channel_problem = ""
+    if deployment == "container":
+        if not mind_key_files.exists(name):
+            channel_problem = (
+                "Inference is stopped: this Mind has no key folder on this "
+                "hive, so it holds no recorded proxy list and its program "
+                "refuses its key at every address. An operator recreates the "
+                "key folder to restore it.")
+        elif not (mind_key_files.folder(name)
+                  / mind_key_files.INFERENCE_LIST_FILE_NAME).is_file():
+            channel_problem = (
+                "Inference is stopped: this Mind has no recorded proxy list "
+                "beside its key, so its program refuses its inference until "
+                "the hive writes the list. The failure is logged on the hive "
+                "errors page.")
     # Story 1172, requirement 10: a Mind on a connection that is not a recorded
     # inference proxy — or naming none — is shown on its page as stopped for
     # that reason, in plain words, until it is moved to one. Its inference is
@@ -4341,7 +4364,9 @@ async def api_mind_configuration(name: str, user: dict = Depends(require_auth)):
                   level=logging.ERROR, component="hive-control-plane",
                   mind=name, error=str(exc))
         connection, list_unreadable = None, True
-    if list_unreadable:
+    if channel_problem:
+        inference_stopped = channel_problem
+    elif list_unreadable:
         inference_stopped = (
             "The hive could not read its recorded inference proxies, so this "
             "page cannot say whether this Mind's inference is stopped. The "
