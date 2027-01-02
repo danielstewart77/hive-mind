@@ -481,3 +481,42 @@ def test_a_new_mind_never_inherits_a_leftover_key_folder(hive, service):
     assert mind_key_files.read("quokka") == PASTED
     assert mind_key_files.read("quokka", inference=True) is None
     assert not holder_credentials.has_separate_inference_key("quokka")
+
+
+def test_a_leftover_folder_holding_something_that_is_not_a_key_is_refused(hive, service):
+    """Review 887, N4: the refusal branch where the leftover folder holds
+    something that is not a mind's key. `mind_key_files.remove` takes the
+    key files and the folder itself and leaves a folder holding anything
+    else; a new mind must not inherit that either, so the mint refuses in
+    words rather than adopting the folder or leaving it half cleaned."""
+    leftover = mind_key_files.folder("quokka")
+    leftover.mkdir()
+    (leftover / "someone-else-s-note").write_text("not a key")
+
+    with pytest.raises(holder_credentials.MintRefused,
+                       match="holds something that is not a mind's key"):
+        _run(holder_credentials.provision_mind(
+            "quokka", "uuid-1234", "daniel", proxy_key=PASTED))
+
+    # Nothing was minted for the new mind, and the leftover stands for the
+    # operator to look at — never adopted, never half cleaned.
+    assert "quokka" not in _run(_record())
+    assert (leftover / "someone-else-s-note").exists()
+
+
+def test_a_leftover_key_folder_that_cannot_be_taken_away_is_refused(hive, service):
+    """Review 887, N4: the refusal branch where the leftover cannot be taken
+    away whole. Where a mind's key folder should stand there is a plain
+    file: the key files cannot be unlinked from it and it cannot be removed,
+    so the mint refuses rather than letting the new mind inherit whatever
+    stands there."""
+    stray = mind_key_files.KEY_ROOT / "quokka"
+    stray.write_text("not a folder")
+
+    with pytest.raises(holder_credentials.MintRefused,
+                       match="could not be taken away"):
+        _run(holder_credentials.provision_mind(
+            "quokka", "uuid-1234", "daniel", proxy_key=PASTED))
+
+    assert "quokka" not in _run(_record())
+    assert stray.exists()
