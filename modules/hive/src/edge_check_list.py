@@ -66,7 +66,9 @@ hand — is a change of someone's own, and blocks the step until it is
 committed or discarded by hand, said. A commit killed at its timeout after it had been
 made is read as the commit it is, not as a failure, and the list is not
 written back over a commit the working copy already carries; a stale index
-lock left by a git that did not finish is cleared, and the clearing said.
+lock left by a git that did not finish is cleared, and the clearing said —
+but a lock younger than a minute may be a git of the operator's own still
+holding it, and is not removed: the step refuses and says so.
 
 The list's shape is the edge repository's and its own check pins it —
 `targets` a list of rows, each a dict, `hive_dir` the hive folder — and a
@@ -82,6 +84,7 @@ import re
 import stat
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 #: Where the edge repository's working copy is named, as this container sees
@@ -388,23 +391,52 @@ def _commit_list(root: Path, message: str) -> tuple[str | None, str]:
     return "ok", ""
 
 
-def _clear_stale_index_lock(root: Path) -> str:
-    """A git killed before it finished can leave its index lock behind, and
-    every commit in the working copy then fails on it until someone removes
-    it by hand — one dead git would block every later rename. The console's
-    own steps run under one lock and this is the only writer that kills git
-    here, so a lock found when a commit is about to be made is a dead one:
-    cleared, and the clearing said on the record. "" when there was no lock
-    to clear."""
+#: How long a git index lock must have stood still before it is called stale
+#: and cleared. A git writing an index holds the lock the milliseconds the
+#: write takes, and a commit waiting in an editor does not hold it at all
+#: (checked on git 2.43); a lock that has stood still for a minute may still
+#: be a hook of the operator's own commit running, but one older than that
+#: with its git dead is the dead step this clearing exists for. A younger
+#: lock is not removed: the operator's own working copy can hold it while a
+#: git of theirs runs, and deleting a live lock makes that git's own commit
+#: fail (story 1056 review, minor 4).
+_STALE_INDEX_LOCK_SECONDS = 60.0
+
+
+def _clear_stale_index_lock(root: Path, now: float | None = None) -> tuple[str, str]:
+    """The working copy's index lock judged, and when stale cleared. A git
+    killed before it finished can leave its index lock behind, and every
+    commit in the working copy then fails on it until someone removes it by
+    hand — one dead git would block every later rename. A lock that has stood
+    still for at least `_STALE_INDEX_LOCK_SECONDS` is a dead one: cleared,
+    and the clearing said on the record. A younger lock may be held by a git
+    still running — the operator's own commit, a hook it is running — and is
+    not this step's to remove: the lock stands, the step refuses, and the
+    refusal is said. Returns (note, refusal): the clearing's words and the
+    refusal's, one of them empty; both empty when there was no lock."""
     lock = root / ".git" / "index.lock"
     if not lock.exists():
-        return ""
+        return "", ""
+    try:
+        stamp = lock.stat().st_mtime
+    except OSError as exc:
+        return "", ("The edge check's list was not updated: a git index lock was found in the "
+                    f"working copy and could not be read ({_why(exc)}), so it was not removed "
+                    f"and nothing was written")
+    if now is None:
+        now = time.time()
+    if now - stamp < _STALE_INDEX_LOCK_SECONDS:
+        return "", ("The edge check's list was not updated: the working copy's git index is "
+                    "locked by a git that may still be holding it (the lock file is younger "
+                    f"than {_STALE_INDEX_LOCK_SECONDS:.0f} seconds), so it was not removed and "
+                    "nothing was written")
     try:
         lock.unlink()
     except OSError as exc:
-        return (f"a stale git index lock was found in the working copy and could not be "
-                f"removed ({_why(exc)})")
-    return "a stale git index lock left by a git that did not finish was cleared"
+        return "", ("The edge check's list was not updated: a stale git index lock was found "
+                    f"in the working copy and could not be removed ({_why(exc)}), so the "
+                    f"working copy stands as it is")
+    return "a stale git index lock left by a git that did not finish was cleared", ""
 
 
 def _commit_state_after_failure(root: Path, head_before: subprocess.CompletedProcess | None,
@@ -638,7 +670,9 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                         f"but the edge working copy {_branch_word(current)}, not the branch "
                         f"the check reads ({expected}), so the change was not committed here "
                         f"and the list stands uncommitted", alone))
-                lock_note = _clear_stale_index_lock(root)
+                lock_note, lock_refusal = _clear_stale_index_lock(root)
+                if lock_refusal:
+                    return "not-updated", lock_refusal
                 state, why = _commit_list(root, _rename_commit_message(old, new, operation_id))
                 if state is None:
                     return ("not-updated",
@@ -662,7 +696,9 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                         "rewrite from an earlier Mind rename",
                         f"but the edge working copy {_branch_word(current)}, not the branch "
                         f"the check reads ({expected}), so it was not committed here", alone))
-                lock_note = _clear_stale_index_lock(root)
+                lock_note, lock_refusal = _clear_stale_index_lock(root)
+                if lock_refusal:
+                    return "not-updated", lock_refusal
                 message = "the edge check's list carries a stranded rewrite from an earlier Mind rename"
                 if operation_id:
                     message += f" (operation {operation_id})"
@@ -702,10 +738,15 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
             return ("not-updated",
                     "The edge check's list was not updated: the list changed while this step "
                     "was running and was left as it is")
+        # The index lock is judged before the list is written: a lock a git
+        # may still be holding is not removed, and nothing is written while
+        # one stands.
+        lock_note, lock_refusal = _clear_stale_index_lock(root)
+        if lock_refusal:
+            return "not-updated", lock_refusal
         written = _write_list(manifest, rewritten)
         if written:
             return "not-updated", f"The edge check's list was not updated: {written}"
-        lock_note = _clear_stale_index_lock(root)
         try:
             head_before = _git(root, "rev-parse", "HEAD")
         except (OSError, subprocess.TimeoutExpired):

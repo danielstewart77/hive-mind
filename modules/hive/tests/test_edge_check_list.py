@@ -13,6 +13,7 @@ production), so that half is verified by running and stands reported
 unprotected by design.
 """
 import json
+import os
 
 import edge_check_list
 
@@ -341,6 +342,43 @@ def test_the_operators_own_label_edit_and_hand_folder_fixes_are_never_a_stranded
     # recognises and commits.
     stranded = edge_check_list.rewrite(head, "hatch", "scratch")[0]
     assert edge_check_list._is_stranded_rewrite(head, stranded)
+
+
+def test_an_index_lock_is_cleared_only_when_it_has_stood_still_a_minute_and_a_young_one_stands(tmp_path):
+    """Minor 4 of the re-review: the clearing removed `.git/index.lock`
+    whenever it found it, without checking it was stale — and its premise,
+    that this is the only writer that kills git here, does not hold in the
+    operator's own working copy, where the operator's git, an editor's git
+    integration or a status refresh can hold the lock at that moment:
+    deleting a live lock makes that git's own commit fail. The function is
+    given the working copy as its argument, so the test gives it a folder of
+    its own — no git repository is made and nothing is written where the
+    running system reads — and the clock is injected. A lock that has stood
+    still for at least the threshold is a dead one: cleared, and the clearing
+    said. A younger lock may be held by a git still running: it stands, the
+    step refuses, and the refusal says so."""
+    root = tmp_path
+    (root / ".git").mkdir()
+    lock = root / ".git" / "index.lock"
+    now = 100000.0
+    # No lock at all: nothing to clear and nothing refused.
+    assert edge_check_list._clear_stale_index_lock(root, now=now) == ("", "")
+    # A lock that has just been made may be a git still holding it: it
+    # stands, and the step refuses and says so.
+    lock.write_text("")
+    os.utime(lock, (now - 1.0, now - 1.0))
+    note, refusal = edge_check_list._clear_stale_index_lock(root, now=now)
+    assert note == ""
+    assert refusal != ""
+    assert lock.exists()
+    # A lock that has stood still for exactly the threshold is a dead one:
+    # cleared, and the clearing said.
+    stood = now - edge_check_list._STALE_INDEX_LOCK_SECONDS
+    os.utime(lock, (stood, stood))
+    note, refusal = edge_check_list._clear_stale_index_lock(root, now=now)
+    assert refusal == ""
+    assert "cleared" in note
+    assert not lock.exists()
 
 
 def test_a_list_the_check_does_not_read_is_refused_and_never_rewritten():
