@@ -58,10 +58,12 @@ wrote the list and died before committing it leaves the change uncommitted
 in the working copy: a later run of the same rename finds it, sees it is
 exactly this rename's rewrite of the committed list, and commits it, saying
 so on the record. A stranded rewrite of an earlier rename of another Mind —
-the same dead step, of a Mind this step is not about — is recognised by its
-shape and committed too, said on the record; a change of any other shape is
-a change of someone's own, and blocks the step until it is committed or
-discarded by hand, said. A commit killed at its timeout after it had been
+the same dead step, of a Mind this step is not about — is recognised only
+when it is byte for byte what the rewrite would leave for some old and new
+taken from the differing rows, and is committed too, said on the record; a
+change of any other shape — a label edited by hand, a folder corrected by
+hand — is a change of someone's own, and blocks the step until it is
+committed or discarded by hand, said. A commit killed at its timeout after it had been
 made is read as the commit it is, not as a failure, and the list is not
 written back over a commit the working copy already carries; a stale index
 lock left by a git that did not finish is cleared, and the clearing said.
@@ -429,16 +431,35 @@ def _commit_state_after_failure(root: Path, head_before: subprocess.CompletedPro
     return "moved"
 
 
+def _folder_segment(path: str) -> str | None:
+    """The Mind folder segment of a path — the segment following a `minds`
+    component — or None when the path holds no such segment."""
+    parts = path.split("/")
+    for i, part in enumerate(parts):
+        if part == "minds" and i + 1 < len(parts):
+            return parts[i + 1]
+    return None
+
+
 def _is_stranded_rewrite(head_text: str, dirty_text: str) -> bool:
-    """Whether the uncommitted change to the list is the shape of a rewrite —
-    a stranded rewrite of an earlier rename of any Mind, the change a step
-    that died before committing left behind: every row that differs from the
-    committed list differs from it only by a `minds/<old>` folder segment
-    renamed to `minds/<new>`, with the row's label renamed with it when the
-    label named the old Mind, every other field of every row the field it
-    was, and only rows the rewrite itself touches — under the manifest's own
-    hive folder, read on this machine — differ at all. A change of any other
-    shape is a change of someone's own, and is never this step's to commit."""
+    """Whether the uncommitted change to the list is exactly what a rewrite
+    leaves — a stranded rewrite of an earlier rename of any Mind, the change
+    a step that died before committing left behind. The change is accepted
+    only when it is byte for byte what `rewrite` would produce for some old
+    and new taken from the differing rows — every local hive row of that old
+    Mind renamed, labels only from the old to the new in upper case, and
+    nothing else: the old and new names come from the differing rows
+    themselves, the folder segment and the label of each side of every row
+    that differs. A change of any other shape — a label edited on a Mind the
+    rewrite does not rename, a folder corrected by hand, a row added or
+    removed, another field of a row touched, a row outside this hive's folder
+    or read on another machine's host renamed — is a change of someone's own,
+    and is never this step's to commit (story 1056 review, major 2: the old
+    check accepted any label change on a local hive row and any one folder
+    segment moved, so an operator's own half-finished edit of the list was
+    committed on master under the console's message)."""
+    if dirty_text == head_text:
+        return False
     try:
         head = json.loads(head_text)
         dirty = json.loads(dirty_text)
@@ -452,43 +473,28 @@ def _is_stranded_rewrite(head_text: str, dirty_text: str) -> bool:
         return False
     if len(head_rows) != len(dirty_rows):
         return False
-    hive = head.get("hive_dir")
-    hive = hive.strip().rstrip("/") if isinstance(hive, str) else ""
-    if not hive:
-        return False
-    hive_expanded = _expanded(hive)
-    differs = False
+    olds: set[str] = set()
+    news: set[str] = set()
     for head_row, dirty_row in zip(head_rows, dirty_rows):
-        if head_row == dirty_row:
+        if head_row == dirty_row or not isinstance(head_row, dict) or not isinstance(dirty_row, dict):
             continue
-        if not isinstance(head_row, dict) or not isinstance(dirty_row, dict):
-            return False
-        if set(head_row) != set(dirty_row):
-            return False
-        head_path = head_row.get("path")
-        dirty_path = dirty_row.get("path")
-        if not isinstance(head_path, str) or not isinstance(dirty_path, str):
-            return False
-        differing = {key for key in head_row if head_row[key] != dirty_row[key]}
-        if head_path != dirty_path:
-            if not differing <= {"path", "mind"}:
-                return False
-            head_parts = head_path.split("/")
-            dirty_parts = dirty_path.split("/")
-            if len(head_parts) != len(dirty_parts):
-                return False
-            moved = [i for i, (was, now) in enumerate(zip(head_parts, dirty_parts))
-                     if was != now]
-            if len(moved) != 1 or moved[0] == 0 or head_parts[moved[0] - 1] != "minds":
-                return False
-        elif not differing <= {"mind"}:
-            # The path was already put right; only a label of the old Mind
-            # may differ, the shape rewrite's half-right branch leaves.
-            return False
-        if not _under_hive(dirty_path, hive_expanded) or not _host_is_local(dirty_row):
-            return False
-        differs = True
-    return differs
+        for row, names in ((head_row, olds), (dirty_row, news)):
+            path = row.get("path")
+            if isinstance(path, str):
+                segment = _folder_segment(path)
+                if segment:
+                    names.add(segment)
+            label = row.get("mind")
+            if isinstance(label, str) and label.strip():
+                names.add(label.strip())
+    for old in olds:
+        for new in news:
+            if old == new:
+                continue
+            rewritten, changed, _, refusal = rewrite(head_text, old, new)
+            if refusal == "" and changed > 0 and rewritten == dirty_text:
+                return True
+    return False
 
 
 def _branch_word(current: str | None) -> str:

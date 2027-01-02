@@ -202,6 +202,49 @@ def test_a_stranded_rewrite_of_another_mind_is_recognised_by_its_shape_and_no_ot
     assert not edge_check_list._is_stranded_rewrite(head, two_segments)
 
 
+def test_the_operators_own_label_edit_and_hand_folder_fixes_are_never_a_stranded_rewrite():
+    """Major 2 of the re-review: the old check accepted any change of a
+    local hive row's `mind` label and any one folder segment moved on any
+    row, so a rename with no row of its own committed the operator's own
+    uncommitted edits of the list on the branch the check reads, under the
+    message that they were a stranded rewrite of an earlier Mind rename. The
+    check now accepts only what `rewrite` itself would leave for some old and
+    new taken from the differing rows, and both reproductions below are
+    refused: they are a change of someone's own, and block the step until
+    they are committed or discarded by hand."""
+    manifest = {
+        "targets": [
+            _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/hatch/.dsh/hooks/save_notes.py", "HATCH"),
+            _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/bob/.dsh/hooks/auto_remember.py", "BOB"),
+            _row("claude/rotation_check.py", "local", "local",
+                 "~/.claude/hooks/rotation_check.py", "SKIPPY"),
+        ],
+        "hive_dir": HIVE_DIR,
+    }
+    head = _text(manifest)
+    # A label edited on a Mind the rewrite does not rename — the operator's
+    # own edit, and never this step's to commit.
+    label_edit = json.loads(head)
+    label_edit["targets"][0]["mind"] = "Hatch the reviewer"
+    assert not edge_check_list._is_stranded_rewrite(head, _text(label_edit))
+    # Folder segments corrected by hand to two different new folders: a real
+    # rewrite renames every row of one Mind the same way, and no single old
+    # and new produces this change.
+    hand_fixed = json.loads(head)
+    hand_fixed["targets"][0]["path"] = hand_fixed["targets"][0]["path"].replace(
+        "/minds/hatch/", "/minds/hatchling/")
+    hand_fixed["targets"][1]["path"] = hand_fixed["targets"][1]["path"].replace(
+        "/minds/bob/", "/robert/")
+    assert not edge_check_list._is_stranded_rewrite(head, _text(hand_fixed))
+    # The same rows with every row of one Mind renamed the same way —
+    # exactly what rewrite leaves, label and all — is the shape a later run
+    # recognises and commits.
+    stranded = edge_check_list.rewrite(head, "hatch", "scratch")[0]
+    assert edge_check_list._is_stranded_rewrite(head, stranded)
+
+
 def test_a_list_the_check_does_not_read_is_refused_and_never_rewritten():
     shapes = [
         ("not JSON at all", "{not json"),
