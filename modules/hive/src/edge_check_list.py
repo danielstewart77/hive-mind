@@ -14,11 +14,32 @@ itself names (`hive_dir`) and whose host is this machine — the check reads
 those rows here, so these are the rows this site's rename moves — and
 commits the result in the edge working copy this install keeps, named by
 `HIVE_EDGE_WORKING_COPY` as this container sees it. Unset, this install
-keeps no working copy and a rename leaves the list alone. A working copy
+keeps no working copy and a rename leaves the list alone, and says so on the
+record, so an install that forgets the setting sees it there. A working copy
 that is named and not there, a list that cannot be read, a list carrying
-changes of its own, or a commit that fails is said on the rename's record,
-never silent (feature 1093); a list whose step fails is left exactly as it
-is — a failed commit puts the list back as it was.
+changes of its own, a working copy on a branch the check does not read, or a
+commit that fails is said on the rename's record, never silent (feature
+1093); a list whose step fails is left exactly as it is — a failed commit
+puts the list back as it was, unless the commit in fact landed or the list
+changed under it.
+
+The check reads its list from one branch of the working copy —
+`HIVE_EDGE_BRANCH`, master unless the install says otherwise — and so the
+step commits there and nowhere else: a working copy sitting on another
+branch, or on none, is refused before anything is written, and the refusal
+is said plainly on the record. A commit on a branch the check does not read
+would leave the list the check reads naming the old folder while the
+rename's page said it was put right. Nothing here pushes: whether the
+committed change must also reach the edge repository itself — pushed, or
+opened as a pull request — is a question for Daniel, and until he answers
+the change stands in the install's one working copy.
+
+The hive-site container runs as root and the working copy is the operator's
+own, owned by the host user: git is run as that user — `HOST_UID` and
+`HOST_GID`, the capability install's own — and every file this step writes
+is handed to that user before it replaces the list, so no root-owned file or
+git object is left in the operator's repository for the operator's own later
+commits to fail on.
 
 A row naming the old folder that is not this machine's to rewrite — the
 list does not place it under the hive folder here, or the check reads it on
@@ -36,7 +57,14 @@ while the step was running is not this step's to overwrite. A step that
 wrote the list and died before committing it leaves the change uncommitted
 in the working copy: a later run of the same rename finds it, sees it is
 exactly this rename's rewrite of the committed list, and commits it, saying
-so on the record.
+so on the record. A stranded rewrite of an earlier rename of another Mind —
+the same dead step, of a Mind this step is not about — is recognised by its
+shape and committed too, said on the record; a change of any other shape is
+a change of someone's own, and blocks the step until it is committed or
+discarded by hand, said. A commit killed at its timeout after it had been
+made is read as the commit it is, not as a failure, and the list is not
+written back over a commit the working copy already carries; a stale index
+lock left by a git that did not finish is cleared, and the clearing said.
 
 The list's shape is the edge repository's and its own check pins it —
 `targets` a list of rows, each a dict, `hive_dir` the hive folder — and a
@@ -47,7 +75,9 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -57,6 +87,14 @@ from pathlib import Path
 #: alone. The working copy is the edge repository's own checkout — the code
 #: the edge minds run — and the check reads the list from it.
 WORKING_COPY_ENV = "HIVE_EDGE_WORKING_COPY"
+
+#: The branch of that working copy the check reads its list from. The step
+#: commits there and nowhere else: a working copy on another branch, or on
+#: none, is refused and said on the record, so the list is never committed on
+#: a branch the check does not read (story 1056, review). Unset, master is
+#: read.
+BRANCH_ENV = "HIVE_EDGE_BRANCH"
+DEFAULT_BRANCH = "master"
 
 #: The list's place inside the working copy.
 MANIFEST_PARTS = ("staged-hooks", "targets.json")
@@ -119,14 +157,16 @@ def _expanded(value: str) -> str:
     return os.path.expandvars(os.path.expanduser(value))
 
 
-def _under_hive(path: str, hive: str, hive_expanded: str) -> bool:
+def _under_hive(path: str, hive_expanded: str) -> bool:
     """Whether a row's path sits under the manifest's own hive folder, read
-    both expanded and as written: the two forms agree whenever the manifest
-    and its rows were written alike, which is how the list is kept."""
+    the way the check's own reader reads it: `~` and `$VAR` expanded. The
+    expanded form subsumes the as-written one — a variable name cannot cross
+    the `/` that joins the hive folder to the rest of a row's path, so a row
+    that matches as written matches expanded too — and the two forms agree
+    whenever the manifest and its rows were written alike, which is how the
+    list is kept."""
     expanded = _expanded(path)
-    if expanded == hive_expanded or expanded.startswith(hive_expanded + "/"):
-        return True
-    return path == hive or path.startswith(hive + "/")
+    return expanded == hive_expanded or expanded.startswith(hive_expanded + "/")
 
 
 def _host_is_local(row: dict) -> bool:
@@ -211,7 +251,7 @@ def rewrite(text: str, old: str, new: str) -> tuple[str, int, list[str], str]:
         if not isinstance(path, str) or not path.strip():
             continue
         label = str(row.get("mind", "")).strip()
-        if _under_hive(path, hive, hive_expanded) and _host_is_local(row):
+        if _under_hive(path, hive_expanded) and _host_is_local(row):
             renamed = _rename_segment(path, old, new)
             if renamed is not None:
                 row["path"] = renamed
@@ -228,11 +268,55 @@ def rewrite(text: str, old: str, new: str) -> tuple[str, int, list[str], str]:
     return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", changed, left_alone, ""
 
 
+def _host_identity() -> tuple[int, int] | None:
+    """The host user's uid and gid, when this console runs as root over the
+    operator's own checkout: the uid git is run as, and the uid every file
+    this step writes is handed to. The hive-site container runs as root and
+    the working copy is the operator's own, owned by the host user — git
+    refuses every command in a repository owned by another user, and a file
+    left root-owned there would make the operator's own later commits unable
+    to write into it. HOST_UID and HOST_GID are the capability install's own
+    (compose passes them); None when this process is not root — the suite and
+    a developer's own run act as the owner of their own checkout — or when
+    the host user is named as root."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
+        return None
+    try:
+        uid = int(os.getenv("HOST_UID", "").strip())
+        gid = int(os.getenv("HOST_GID", "").strip())
+    except ValueError:
+        return None
+    if uid == 0:
+        return None
+    return uid, gid
+
+
+def _host_home_env(uid: int) -> dict[str, str]:
+    """The environment a git run as the host user gets: that user's own home
+    when the container can look it up, and no home at all when it cannot —
+    git reads no global config without one and works, while root's home is
+    not readable by the host user."""
+    env = dict(os.environ)
+    try:
+        env["HOME"] = pwd.getpwuid(uid).pw_dir
+    except KeyError:
+        env.pop("HOME", None)
+    return env
+
+
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     """One git command in the working copy. A git that is not there, or a
-    command that hangs, raises: the caller says it in the record."""
+    command that hangs, raises: the caller says it in the record. Run as the
+    host user when this console runs as root over the operator's own
+    checkout, so git's own ownership rule is met and the git objects the
+    commit makes are the operator's own (_host_identity)."""
+    identity = _host_identity()
+    as_host = {} if identity is None else {"user": identity[0], "group": identity[1]}
+    env = None if identity is None else _host_home_env(identity[0])
     return subprocess.run(["git", "-C", str(root), *args],
-                          capture_output=True, text=True, timeout=_GIT_TIMEOUT)
+                          capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+                          env=env, **as_host)
 
 
 def _git_reason(done: subprocess.CompletedProcess) -> str:
@@ -245,10 +329,24 @@ def _git_reason(done: subprocess.CompletedProcess) -> str:
 
 def _write_list(manifest: Path, text: str) -> str:
     """The list replaced atomically through a temporary file, which is never
-    left behind. "" or the plain words of a write that failed."""
+    left behind, carrying the list's own mode across the replace. When this
+    console runs as root the temporary file is handed to the host user before
+    it replaces the list, so nothing root-owned is left in the operator's own
+    checkout; a hand-back that fails fails the write, said in the record,
+    rather than leaving the operator's repository unable to take the
+    operator's own next commit. "" or the plain words of a write that failed."""
     temporary = manifest.with_name(manifest.name + ".tmp")
+    identity = _host_identity()
     try:
+        try:
+            mode = manifest.stat().st_mode
+        except OSError:
+            mode = None
         temporary.write_text(text)
+        if mode is not None:
+            os.chmod(temporary, stat.S_IMODE(mode))
+        if identity is not None:
+            os.chown(temporary, identity[0], identity[1])
         os.replace(temporary, manifest)
     except OSError as exc:
         try:
@@ -260,12 +358,19 @@ def _write_list(manifest: Path, text: str) -> str:
     return ""
 
 
-def _commit_list(root: Path, old: str, new: str, operation_id: str) -> tuple[str | None, str]:
-    """The one file's commit in the working copy. None and the plain reason
-    when it could not run or failed; "ok" when the working copy carries it."""
+def _rename_commit_message(old: str, new: str, operation_id: str) -> str:
+    """How the working copy's commit names itself: the console's own commit,
+    of the one file, for this rename."""
     message = f"the edge check's list follows the Mind rename {old} -> {new}"
     if operation_id:
         message += f" (operation {operation_id})"
+    return message
+
+
+def _commit_list(root: Path, message: str) -> tuple[str | None, str]:
+    """The one file's commit in the working copy, under the message this
+    step's commit names itself. None and the plain reason when it could not
+    run or failed; "ok" when the working copy carries it."""
     try:
         done = _git(root, "-c", f"user.name={COMMITTER_NAME}",
                      "-c", f"user.email={COMMITTER_EMAIL}",
@@ -275,6 +380,116 @@ def _commit_list(root: Path, old: str, new: str, operation_id: str) -> tuple[str
     if done.returncode != 0:
         return None, f"the commit failed ({_git_reason(done)})"
     return "ok", ""
+
+
+def _clear_stale_index_lock(root: Path) -> str:
+    """A git killed before it finished can leave its index lock behind, and
+    every commit in the working copy then fails on it until someone removes
+    it by hand — one dead git would block every later rename. The console's
+    own steps run under one lock and this is the only writer that kills git
+    here, so a lock found when a commit is about to be made is a dead one:
+    cleared, and the clearing said on the record. "" when there was no lock
+    to clear."""
+    lock = root / ".git" / "index.lock"
+    if not lock.exists():
+        return ""
+    try:
+        lock.unlink()
+    except OSError as exc:
+        return (f"a stale git index lock was found in the working copy and could not be "
+                f"removed ({_why(exc)})")
+    return "a stale git index lock left by a git that did not finish was cleared"
+
+
+def _commit_state_after_failure(root: Path, head_before: subprocess.CompletedProcess | None,
+                                rewritten: str) -> str:
+    """What a failed commit left behind, judged from the working copy itself:
+    "landed" when the commit this step could not read was made anyway and the
+    working copy carries this step's list as a commit — a git killed at its
+    timeout may have made it before its report was lost; "moved" when HEAD
+    moved under the failed commit without carrying this step's list; and ""
+    when the commit did not land and HEAD stands as it was. A git that cannot
+    be read here answers "" and the caller falls to the restore it was going
+    to do."""
+    if head_before is None or head_before.returncode != 0:
+        return ""
+    try:
+        head_after = _git(root, "rev-parse", "HEAD")
+        if head_after.returncode != 0 or head_after.stdout.strip() == head_before.stdout.strip():
+            return ""
+        landed = _git(root, "show", f"HEAD:{MANIFEST}")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if landed.returncode == 0 and landed.stdout == rewritten:
+        return "landed"
+    return "moved"
+
+
+def _is_stranded_rewrite(head_text: str, dirty_text: str) -> bool:
+    """Whether the uncommitted change to the list is the shape of a rewrite —
+    a stranded rewrite of an earlier rename of any Mind, the change a step
+    that died before committing left behind: every row that differs from the
+    committed list differs from it only by a `minds/<old>` folder segment
+    renamed to `minds/<new>`, with the row's label renamed with it when the
+    label named the old Mind, every other field of every row the field it
+    was, and only rows the rewrite itself touches — under the manifest's own
+    hive folder, read on this machine — differ at all. A change of any other
+    shape is a change of someone's own, and is never this step's to commit."""
+    try:
+        head = json.loads(head_text)
+        dirty = json.loads(dirty_text)
+    except ValueError:
+        return False
+    if not isinstance(head, dict) or not isinstance(dirty, dict) or set(head) != set(dirty):
+        return False
+    head_rows = head.get("targets")
+    dirty_rows = dirty.get("targets")
+    if not isinstance(head_rows, list) or not isinstance(dirty_rows, list):
+        return False
+    if len(head_rows) != len(dirty_rows):
+        return False
+    hive = head.get("hive_dir")
+    hive = hive.strip().rstrip("/") if isinstance(hive, str) else ""
+    if not hive:
+        return False
+    hive_expanded = _expanded(hive)
+    differs = False
+    for head_row, dirty_row in zip(head_rows, dirty_rows):
+        if head_row == dirty_row:
+            continue
+        if not isinstance(head_row, dict) or not isinstance(dirty_row, dict):
+            return False
+        if set(head_row) != set(dirty_row):
+            return False
+        head_path = head_row.get("path")
+        dirty_path = dirty_row.get("path")
+        if not isinstance(head_path, str) or not isinstance(dirty_path, str):
+            return False
+        differing = {key for key in head_row if head_row[key] != dirty_row[key]}
+        if head_path != dirty_path:
+            if not differing <= {"path", "mind"}:
+                return False
+            head_parts = head_path.split("/")
+            dirty_parts = dirty_path.split("/")
+            if len(head_parts) != len(dirty_parts):
+                return False
+            moved = [i for i, (was, now) in enumerate(zip(head_parts, dirty_parts))
+                     if was != now]
+            if len(moved) != 1 or moved[0] == 0 or head_parts[moved[0] - 1] != "minds":
+                return False
+        elif not differing <= {"mind"}:
+            # The path was already put right; only a label of the old Mind
+            # may differ, the shape rewrite's half-right branch leaves.
+            return False
+        if not _under_hive(dirty_path, hive_expanded) or not _host_is_local(dirty_row):
+            return False
+        differs = True
+    return differs
+
+
+def _branch_word(current: str | None) -> str:
+    """How the working copy's branch state is said in a record's sentence."""
+    return "is not on a branch" if current is None else f"is on branch {current}"
 
 
 #: What the working copy's git state reads say when a read that must work did
@@ -296,13 +511,16 @@ def update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
     """The working copy's list follows the committed rename `old` -> `new`.
 
     Returns the state and the plain sentence the record must carry. The
-    states: "off" when this install names no edge working copy; "nothing"
-    when the list had no row to put right; "updated" when it names the new
-    folder and the working copy carries the commit; "not-updated" with the
-    reason when nothing could be done; and "updated-uncommitted" when the
-    list names the new folder but the working copy could not carry the
-    commit. A state of "off" and a clean "nothing" or "updated" carry no
-    sentence; every other state carries one, never silent (feature 1093).
+    states: "off" when this install names no edge working copy — said, so a
+    forgotten setting is visible on the record; "nothing" when the list had
+    no row to put right; "updated" when it names the new folder and the
+    working copy carries the commit; "not-updated" with the reason when
+    nothing could be done — the working copy on a branch the check does not
+    read, a list carrying changes of its own, a commit that failed; and
+    "updated-uncommitted" when the list names the new folder but the working
+    copy could not carry the commit. A clean "nothing" or "updated" carries
+    no sentence; every other state, "off" included, carries one, never
+    silent (feature 1093).
     The whole of one step runs under one lock, so two renames completing at
     the same moment cannot write the list over each other.
     """
@@ -313,7 +531,13 @@ def update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
 def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
     copy = os.getenv(WORKING_COPY_ENV, "").strip()
     if not copy:
-        return "off", ""
+        # Unset is documented as "leave the list alone" — and said, so an
+        # install that forgets the setting sees on the record that the list
+        # was not followed (story 1056 review, minor 2).
+        return ("off",
+                "The edge check's list was not followed: this install names no edge working "
+                f"copy ({WORKING_COPY_ENV} is unset), so the list was left naming the old "
+                f"folder")
     root = Path(copy)
     if not root.exists():
         return ("not-updated",
@@ -353,8 +577,8 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
             bad = dirty if dirty.returncode != 0 else staged
             return "not-updated", _STATE_UNREADABLE.format(_git_reason(bad))
         if branch.returncode not in (0, 1):
-            # 0: on a branch. 1: not on one, a state the step can carry and
-            # say. Anything else is a git that could not read the state.
+            # 0: on a branch. 1: not on one, a state the step refuses and
+            # says. Anything else is a git that could not read the state.
             return "not-updated", _STATE_UNREADABLE.format(_git_reason(branch))
         dirty_lines = [line for line in dirty.stdout.splitlines() if line.strip()]
         if dirty_lines and all(line.startswith("??") for line in dirty_lines):
@@ -364,7 +588,18 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
         own_changes = bool(dirty_lines)
         staged_others = [line for line in staged.stdout.splitlines()
                          if line and line[0] not in (" ", "?")]
-        on_branch = branch.returncode == 0
+        # The branch the check reads its list from (story 1056 review,
+        # major): the step commits there and nowhere else. A working copy on
+        # another branch, or on none, is refused before anything is written:
+        # a commit on a branch the check does not read leaves the list the
+        # check reads naming the old folder while the record says it was put
+        # right. Whether the change must also reach the edge repository
+        # itself is Daniel's question; nothing here pushes.
+        expected = os.getenv(BRANCH_ENV, "").strip() or DEFAULT_BRANCH
+        current = branch.stdout.strip() if branch.returncode == 0 else None
+        if current is not None and current.startswith("refs/heads/"):
+            current = current[len("refs/heads/"):]
+        on_expected = current == expected
 
         if not changed:
             if not own_changes:
@@ -381,16 +616,15 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                         f"be read ({_git_reason(head)}), so it was left as it is")
             head_rewritten, head_changed, _, head_refusal = rewrite(head.stdout, old, new)
             if head_refusal == "" and head_changed > 0 and head_rewritten == text:
-                if not on_branch:
-                    # The same rule the step's own path keeps: a working copy
-                    # not on a branch carries the change on disk — the check
-                    # reads the file, not the commit — but no branch carries
-                    # it, and that is said.
-                    return ("updated-uncommitted", _join(
-                        "The list carried this rename's own change uncommitted, from a step "
-                        "that did not finish, but the working copy is not on a branch, so it "
-                        "was not committed here", alone))
-                state, why = _commit_list(root, old, new, operation_id)
+                if not on_expected:
+                    return ("not-updated", _join(
+                        "The edge check's list was not updated: the list carried this "
+                        "rename's own change uncommitted, from a step that did not finish",
+                        f"but the edge working copy {_branch_word(current)}, not the branch "
+                        f"the check reads ({expected}), so the change was not committed here "
+                        f"and the list stands uncommitted", alone))
+                lock_note = _clear_stale_index_lock(root)
+                state, why = _commit_list(root, _rename_commit_message(old, new, operation_id))
                 if state is None:
                     return ("not-updated",
                             f"The edge check's list was not updated: the list carried this "
@@ -398,7 +632,35 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                             f"and {why}, so it stands uncommitted and was left as it is")
                 return "updated", _join(
                     "The list carried this rename's own change uncommitted, from a step that "
-                    "did not finish, and this run committed it", alone)
+                    "did not finish, and this run committed it", lock_note, alone)
+            # Not this rename's own change. If it is nonetheless the shape of
+            # a rewrite — a stranded rewrite of an earlier rename of another
+            # Mind, the change a dead step left uncommitted — it blocks every
+            # later rename until someone commits or discards it by hand; this
+            # run commits it, says what it committed, and the record carries
+            # both. A change of any other shape is a change of someone's own
+            # and is left as it is.
+            if _is_stranded_rewrite(head.stdout, text):
+                if not on_expected:
+                    return ("not-updated", _join(
+                        "The edge check's list was not updated: the list carried a stranded "
+                        "rewrite from an earlier Mind rename",
+                        f"but the edge working copy {_branch_word(current)}, not the branch "
+                        f"the check reads ({expected}), so it was not committed here", alone))
+                lock_note = _clear_stale_index_lock(root)
+                message = "the edge check's list carries a stranded rewrite from an earlier Mind rename"
+                if operation_id:
+                    message += f" (operation {operation_id})"
+                state, why = _commit_list(root, message)
+                if state is None:
+                    return ("not-updated",
+                            f"The edge check's list was not updated: the list carried a "
+                            f"stranded rewrite from an earlier Mind rename and {why}, so it "
+                            f"stands uncommitted and was left as it is")
+                return "nothing", _join(
+                    "The edge check's list carried a stranded rewrite from an earlier Mind "
+                    "rename and this run committed it; this rename had no row of its own to "
+                    "put right", lock_note, alone)
             return "not-updated", _OWN_CHANGES
         # The list has rows to put right. The working copy must be clean of
         # its own changes and of staged work before anything is written.
@@ -408,36 +670,67 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
             return ("not-updated",
                     "The edge check's list was not updated: the edge working copy carries "
                     "changes staged for commit and was left as they are")
+        if not on_expected:
+            return ("not-updated",
+                    f"The edge check's list was not updated: the edge working copy "
+                    f"{_branch_word(current)}, but the check reads its list from branch "
+                    f"{expected}, so nothing was written and the list was left naming the old "
+                    f"folder; the working copy must be put on {expected} before the list can "
+                    f"be updated")
         # The list must still be the text this step read: a change made while
         # the step was running is not this step's to overwrite.
         try:
-            current = manifest.read_text()
+            current_text = manifest.read_text()
         except OSError:
-            current = None
-        if current != text:
+            current_text = None
+        if current_text != text:
             return ("not-updated",
                     "The edge check's list was not updated: the list changed while this step "
                     "was running and was left as it is")
         written = _write_list(manifest, rewritten)
         if written:
             return "not-updated", f"The edge check's list was not updated: {written}"
-        if not on_branch:
-            return ("updated-uncommitted", _join(
-                "The edge check's list now names the new folder, but the working copy is not "
-                "on a branch, so the change was not committed", alone))
-        state, why = _commit_list(root, old, new, operation_id)
+        lock_note = _clear_stale_index_lock(root)
+        try:
+            head_before = _git(root, "rev-parse", "HEAD")
+        except (OSError, subprocess.TimeoutExpired):
+            head_before = None
+        state, why = _commit_list(root, _rename_commit_message(old, new, operation_id))
         if state is None:
             # A commit that failed leaves the list not as it was unless it is
-            # put back: the step failed, and the record says so and the list
-            # stands exactly as it stood.
+            # put back — and only then: a git killed at its timeout may have
+            # made the commit before its report was lost, HEAD may have moved
+            # under the failure, and a list another hand has changed since
+            # this step wrote it is not this step's to write back over.
+            after = _commit_state_after_failure(root, head_before, rewritten)
+            if after == "landed":
+                return "updated", _join(
+                    "The edge check's list now names the new folder: the commit was made in "
+                    "the working copy, but git's report of it did not come back",
+                    lock_note, alone)
+            if after == "moved":
+                return ("not-updated",
+                        f"The edge check's list was not updated: {why}, and the working copy's "
+                        f"HEAD moved under the failed commit without carrying this step's "
+                        f"list, so the list was left as it stands")
+            try:
+                after_write = manifest.read_text()
+            except OSError:
+                after_write = None
+            if after_write is not None and after_write != rewritten:
+                return ("not-updated",
+                        f"The edge check's list was not updated: {why}, and the list changed "
+                        f"after this step wrote it, so it was left as it now stands")
             restored = _write_list(manifest, text)
             if restored:
                 return ("not-updated",
                         f"The edge check's list was not updated: {why}, and the list could not "
                         f"be put back ({restored})")
-            return ("not-updated",
-                    f"The edge check's list was not updated: {why}, so the list was left "
-                    f"exactly as it is")
+            return ("not-updated", _join(
+                f"The edge check's list was not updated: {why}, so the list was put back "
+                f"exactly as it is", lock_note))
+        if lock_note:
+            return "updated", _join(alone, lock_note)
         return "updated", alone
 
     # No git checkout: the check reads the file, not the commit, so the list
