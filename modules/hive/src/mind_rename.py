@@ -129,7 +129,7 @@ def reserved(name):
 
 
 def public(operation):
-    return {key: operation[key] for key in ('operation_id', 'mind_id', 'old', 'new', 'status', 'detail', 'hitl_request_id', 'key_folder_note') if key in operation}
+    return {key: operation[key] for key in ('operation_id', 'mind_id', 'old', 'new', 'status', 'detail', 'hitl_request_id', 'key_folder_note', 'edge_list_note') if key in operation}
 
 
 def _words(exc):
@@ -264,9 +264,48 @@ def finish_key_folder(operation):
 
 
 def _renamed_detail(operation):
-    notes = [operation.get(name) for name in ('key_folder_note', 'start_copies_note', 'old_name_note')
+    notes = [operation.get(name) for name in ('key_folder_note', 'edge_list_note', 'start_copies_note', 'old_name_note')
              if operation.get(name)]
     return 'Renamed. Everything else was preserved' + ''.join(f'. {note}' for note in notes)
+
+
+#: The edge list states that are settled: the list is as true as this install
+#: can make it, or the install keeps no working copy at all. A rename whose
+#: step settled is never done twice; one whose step could not finish is
+#: redone when its record is next carried on (story 1056 review, minor 1).
+_EDGE_LIST_SETTLED = ('updated', 'updated-uncommitted', 'off', 'nothing')
+
+
+def _note_edge_list(operation):
+    """The edge check's list follows a committed rename: the rows of the
+    edge repository's list that place this Mind's folder under the hive
+    folder are rewritten in the edge working copy the install names
+    (`HIVE_EDGE_WORKING_COPY`) and committed there, so the check for
+    out-of-date copies reads the Mind's files under its new folder with
+    nobody editing the list (story 1056). What could not be done is said on
+    the record, never silent (feature 1093); a rename whose step settled is
+    never done twice, and one whose step recorded `not-updated` is redone
+    when its record is next carried on, so a cause put right later — the
+    working copy put on the branch the check reads, the list's own changes
+    committed or discarded — puts the rows right without a hand edit of the
+    list. The note is the step's latest word: a retry that puts the list
+    right takes the old note off the record."""
+    if operation.get('edge_list') in _EDGE_LIST_SETTLED:
+        return
+    try:
+        # The import is inside the guard: a step whose module cannot even be
+        # imported is said on the record like every other failure, never
+        # loose an unobserved task that leaves the record at confirming.
+        import edge_check_list
+        state, note = edge_check_list.update(operation['old'], operation['new'],
+                                             operation.get('operation_id', ''))
+    except Exception as exc:  # noqa: BLE001 - said in the record, never fatal to a finished rename
+        state, note = 'not-updated', f'The edge check\'s list was not updated ({_words(exc)})'
+    operation['edge_list'] = state
+    if note:
+        operation['edge_list_note'] = note
+    else:
+        operation.pop('edge_list_note', None)
 
 
 def _note_start_copies(operation, tools):
@@ -372,6 +411,14 @@ async def request_rename(mind_id, new, user, key):
             raise ValueError('Mind not found')
         existing = latest(mind_id)
         if existing and existing['status'] == 'success' and existing['new'] == new and row['name'] == new:
+            # Asking for the rename this Mind already carries is how its
+            # record is carried on again: a finished rename whose edge list
+            # step could not finish is redone here when the cause has been
+            # put right (story 1056 review, minor 1). The step runs in the
+            # background, as every kick does; the record answers now and the
+            # note is its latest word on the next ask.
+            if existing.get('edge_list') == 'not-updated':
+                kick(existing['operation_id'], key)
             return public(existing)
         if existing and existing['status'] not in FINAL:
             if existing['new'] != new:
@@ -475,6 +522,10 @@ async def _recover(operation, detail, key, why=''):
                 raise ValueError('The confirmed host rename disagrees with the registry')
             await _broker(operation, 'release', key)
             await asyncio.to_thread(finish_key_folder, operation)
+            # The list the edge check reads follows the rename wherever it is
+            # seen to be committed, the step or a later recovery after the
+            # site stopped (story 1056).
+            await asyncio.to_thread(_note_edge_list, operation)
             _note_start_copies(operation, tools)
             operation.update(status='success', detail=_renamed_detail(operation))
         else:
@@ -519,6 +570,22 @@ async def advance(operation_id, key):
     async with _STEP_LOCKS.setdefault(operation_id, asyncio.Lock()):
         operation = load(operation_id)
         if operation['status'] in FINAL:
+            # A rename whose edge list step could not finish is redone when
+            # its record is next carried on — asking for the rename it
+            # already carries, or its recovery kick: the cause is put right
+            # by hand and the step runs again, rather than the rows staying
+            # on the old folder for good (story 1056 review, minor 1).
+            if (operation['status'] == 'success'
+                    and operation.get('edge_list') == 'not-updated'):
+                await asyncio.to_thread(_note_edge_list, operation)
+                # The redo's own word is the record's latest, and the page
+                # shows `detail`: it is recomputed from the step's new state
+                # and note, so a retry that put the list right takes the old
+                # reason off the page's text and a retry that failed for a
+                # new reason carries the new one (story 1056 re-review,
+                # major 3).
+                operation['detail'] = _renamed_detail(operation)
+                save(operation)
             return public(operation)
         if operation['status'] in ('recovering', 'recovery_required'):
             return await _recover(operation, 'The rename could not finish', key)
@@ -589,6 +656,9 @@ async def advance(operation_id, key):
                     raise ValueError('The renamed runtime disagrees with the registry')
                 await _broker(operation, 'release', key)
                 await asyncio.to_thread(finish_key_folder, operation)
+                # The edge check's list follows the committed rename too,
+                # here or in the recovery that finds it committed (story 1056).
+                await asyncio.to_thread(_note_edge_list, operation)
                 # The site may have stopped after the confirm landed: a copy
                 # the tools could not remove is said here too, never silent
                 # (finding 1 of story 1046; the same call the confirm path

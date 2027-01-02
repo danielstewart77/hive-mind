@@ -101,6 +101,14 @@ def _mind_creation_records_in_a_folder_the_test_owns(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _the_edge_check_list_is_kept_nowhere_in_the_tests(monkeypatch):
+    """A committed rename keeps the edge check's list true in the edge
+    working copy the install names (`HIVE_EDGE_WORKING_COPY`), which inside
+    the console's own container is the live one. No test keeps one."""
+    monkeypatch.delenv("HIVE_EDGE_WORKING_COPY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _mind_keys_in_a_folder_the_test_owns(tmp_path, monkeypatch):
     """A mind's key is a file under a key root (`mind_key_files`), which
     defaults to the console's live `/mind_keys`: every test gets its own."""

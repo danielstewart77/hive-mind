@@ -40,6 +40,22 @@ services:
       - HIVE_KEY_ROOT=/mind_keys
       - HIVE_MIND_UID=${HIVE_MIND_UID:-1000}
       - HOST_GID=${HOST_GID:-1000}
+      # The edge repository's working copy as this container sees it, the one
+      # the check for out-of-date copies reads its list from (hook_drift in
+      # hive-external-minds). A committed Mind rename keeps that list true
+      # here — the rows naming the Mind's old folder are rewritten and
+      # committed — so the check reads the Mind's files under its new folder
+      # with nobody editing the list (story 1056). Unset, a rename leaves
+      # the list alone, and says so on the record. With the Dev root mounted
+      # at /dev_roots below, the working copy is ${HOST_DEV_DIR}/hive-edge-minds
+      # on the host, seen here as /dev_roots/hive-edge-minds.
+      - HIVE_EDGE_WORKING_COPY=${HIVE_EDGE_WORKING_COPY:-}
+      # The branch of that working copy the check reads its list from. A
+      # rename's list change is committed there and nowhere else: a working
+      # copy sitting on another branch, or on none, is refused and said on
+      # the record, so the list is never committed on a branch the check does
+      # not read (story 1056, review). Unset, master is read.
+      - HIVE_EDGE_BRANCH=${HIVE_EDGE_BRANCH:-master}
     volumes:
       # Every path below that names the host defaults to somewhere inside this
       # checkout (or the operator's home), never to a folder of one person's

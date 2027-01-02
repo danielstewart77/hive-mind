@@ -428,6 +428,65 @@ def test_an_administrator_opens_a_mind_mid_rename_by_its_old_name(rename_setup, 
         assert admin.get(f'/minds/{address}').status_code == 200
 
 
+def test_a_redone_edge_list_step_leaves_the_page_text_saying_what_the_step_now_says(
+        rename_setup, monkeypatch):
+    """Major 3 of the second re-review: the redo of a finished rename's edge
+    list step saved the new state and note but never recomputed `detail`,
+    which is the text the page shows, so a retry that put the list right left
+    the page still saying the list was not updated, and a retry that failed
+    for a new reason kept showing the old reason. The step is replaced at its
+    own boundary — the edge module writes into the working copy the running
+    check reads, so no git repository is made — and both outcomes are read
+    off the record the page reads, and off the door that carries the record
+    on."""
+    import edge_check_list
+    import mind_rename
+    admin, ident, root, transport, state, _ = rename_setup
+    monkeypatch.setattr(mind_rename, 'RENAME_DIR', root / 'rename-operations')
+    monkeypatch.setattr(mind_rename, 'TRANSPORT', transport)
+    monkeypatch.setattr(mind_rename, 'kick', lambda *args: None)
+    refused = ("The edge check's list was not updated: the edge working copy is on branch "
+               "feat/something, but the check reads its list from branch master")
+    monkeypatch.setattr(edge_check_list, 'update',
+                        lambda old, new, operation_id='': ('not-updated', refused))
+    response = admin.post(f'/api/minds/{ident}/rename', json={'name': 'renamed'})
+    assert response.status_code == 202, response.text
+    operation = testing.run(mind_rename.advance(response.json()['operation_id'], 'a-sign-in-key'))
+    assert operation['status'] == 'success'
+    assert 'on branch feat/something' in operation['detail']
+
+    # A redo that fails for a new reason carries the new reason and never the
+    # old one: the page says what the step now says.
+    monkeypatch.setattr(edge_check_list, 'update',
+                        lambda old, new, operation_id='': ('not-updated',
+                                                           "The edge check's list was not updated: the list carries changes of its own"))
+    failed = testing.run(mind_rename.advance(operation['operation_id'], 'a-sign-in-key'))
+    assert 'carries changes of its own' in failed['detail']
+    assert 'on branch feat/something' not in failed['detail']
+
+    # The door: asking for the rename the Mind already carries — while its
+    # record still says the list was not updated — kicks the record, so the
+    # redo is reachable from the page's own form.
+    kicked = []
+    monkeypatch.setattr(mind_rename, 'kick', lambda operation_id, key: kicked.append(operation_id))
+    carried = testing.run(mind_rename.request_rename(ident, 'renamed', {'username': 'daniel'},
+                                                     'a-sign-in-key'))
+    assert carried['operation_id'] == operation['operation_id']
+    assert kicked == [operation['operation_id']]
+
+    # The cause is put right and the record is carried on again: the redo
+    # puts the list right, and the page's text no longer says it was not
+    # updated — the reason is off the record and off the page's text.
+    monkeypatch.setattr(edge_check_list, 'update', lambda old, new, operation_id='': ('updated', ''))
+    redone = testing.run(mind_rename.advance(operation['operation_id'], 'a-sign-in-key'))
+    record = mind_rename.load(operation['operation_id'])
+    assert record['edge_list'] == 'updated'
+    assert 'edge_list_note' not in record
+    assert 'edge_list_note' not in redone
+    assert 'was not updated' not in redone['detail']
+    assert mind_rename.load(operation['operation_id'])['detail'] == redone['detail']
+
+
 def test_a_start_file_copy_the_tools_could_not_remove_after_a_rename_is_said_on_the_page_record(
         rename_setup, monkeypatch):
     import mind_rename
