@@ -932,6 +932,64 @@ def test_a_backup_of_the_settings_file_at_the_root_is_masked_too(
     assert "/dev/null:/usr/src/app/.env:ro" in binds
 
 
+def test_a_backup_of_the_gateways_settings_file_is_masked_too(
+        tmp_path, monkeypatch):
+    """Review 887, N7: the gateway's settings file sits one folder down, and
+    its backups carry the gateway's credentials. The listing that finds the
+    root's backups reads the folders the settings files sit in, so a backup
+    of ``nervous-system/.env`` left beside the file is masked the way the
+    file itself is."""
+    _dev, checkout = _a_checkout_with_secret_places(tmp_path, monkeypatch)
+    (checkout / "nervous-system" / ".env.before-gateway-20261230T022816Z").write_text(
+        "COMMS_BEARER_TOKEN=y\n")
+    tmpfs, binds = mind_mounts_module.required_secret_masks(
+        ["${HOST_PROJECT_DIR:-.}:/usr/src/app:ro"], None)
+    assert ("/dev/null:/usr/src/app/nervous-system/.env.before-gateway-20261230T022816Z:ro"
+            in binds)
+    assert "/dev/null:/usr/src/app/nervous-system/.env:ro" in binds
+
+
+def test_a_folder_that_cannot_be_read_says_so_and_masks_what_it_can(
+        tmp_path, monkeypatch, caplog):
+    """Review 887, N9: a folder the masks cannot read no longer answers in
+    silence, and no longer breaks the save. The gateway's folder is made
+    unreadable: the log says the folder could not be listed and what waits
+    on it; the fixed place inside it is masked anyway, because a grant's
+    contract is to hide it and a mask over a path that is not there harms
+    nothing, and the log says so; the backup the listing could not name is
+    not masked; and the readable root's backup still is."""
+    import logging
+
+    _dev, checkout = _a_checkout_with_secret_places(tmp_path, monkeypatch)
+    (checkout / ".env.before-classifier-20261230T022816Z").write_text(
+        "HIVE_PG_PASSWORD=x\n")
+    (checkout / "nervous-system" / ".env.before-gateway-20261230T022816Z").write_text(
+        "COMMS_BEARER_TOKEN=y\n")
+    gateway_folder = checkout / "nervous-system"
+    gateway_folder.chmod(0o000)
+    try:
+        with caplog.at_level(logging.ERROR, logger="hive-control-plane"):
+            tmpfs, binds = mind_mounts_module.required_secret_masks(
+                ["${HOST_PROJECT_DIR:-.}:/usr/src/app:ro"], None)
+    finally:
+        gateway_folder.chmod(0o755)
+
+    listed = [r.getMessage() for r in caplog.records
+              if "could not be listed" in r.getMessage()]
+    assert len(listed) == 1, caplog.text
+    assert "nervous-system" in listed[0], listed
+    checked = [r.getMessage() for r in caplog.records
+               if "could not be checked" in r.getMessage()]
+    assert any("nervous-system/.env" in m for m in checked), caplog.text
+    # The fixed place is masked anyway; the backup the listing could not
+    # name is not; the readable root's backup still is.
+    assert "/dev/null:/usr/src/app/nervous-system/.env:ro" in binds
+    assert ("/dev/null:/usr/src/app/nervous-system/.env.before-gateway-20261230T022816Z:ro"
+            not in binds)
+    assert ("/dev/null:/usr/src/app/.env.before-classifier-20261230T022816Z:ro"
+            in binds)
+
+
 def test_the_console_and_gateway_code_is_not_writable_by_a_folder_grant(
         tmp_path, monkeypatch):
     """Review 887, J6: the console and the gateway run from this bind mount,

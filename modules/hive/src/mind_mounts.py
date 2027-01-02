@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -763,23 +764,47 @@ IMAGE_TOOLS_MASK = f"/usr/src/app/{TOOLS_SOURCE}:{MASK_OPTIONS}"
 #: read-only included (review 887, J6): the install's settings file, the
 #: gateway's own, and the shared keyring. A file is masked with /dev/null laid
 #: over it — a tmpfs cannot land on a file — and a folder with an empty tmpfs,
-#: as the example stack and the check program both do. A backup of the
-#: settings file left at the root (``.env.<when>``) carries the same password
-#: and is masked the same way (review 887, minor on J6); it is found by
-#: listing the root when the masks are written, not by a fixed name.
+#: as the example stack and the check program both do. A backup of a settings
+#: file (``.env.<when>``) carries the same credentials and is masked the same
+#: way (review 887, minor on J6); it is found by listing the folders the
+#: settings files sit in when the masks are written, not by a fixed name.
 SECRET_FILES_IN_CHECKOUT = (".env", "nervous-system/.env")
 SECRET_FOLDERS_IN_CHECKOUT = ("data/keyring",)
 SECRET_IN_CHECKOUT = SECRET_FILES_IN_CHECKOUT + SECRET_FOLDERS_IN_CHECKOUT
 
+#: The folders a settings file sits in, and so do the backups of it an
+#: operator leaves beside it: the checkout root for the install's settings,
+#: and the gateway's own folder one down for the gateway's — a backup of
+#: ``nervous-system/.env`` carries the gateway's credentials (review 887,
+#: N7), so the listing that finds the backups reads that folder too.
+_SETTINGS_FILE_FOLDERS = ("", "nervous-system")
 
-def _env_files_at_root(base: Path) -> list[str]:
-    """Every ``.env``-prefixed file at the checkout root, by name: the
-    install's settings and every backup of it an operator has left there."""
-    try:
-        return sorted(entry.name for entry in base.iterdir()
-                      if entry.name.startswith(".env") and entry.is_file())
-    except OSError:
-        return []
+
+def _env_files_beside_settings(base: Path) -> list[str]:
+    """Every ``.env``-prefixed file in the folders a settings file sits in,
+    by checkout-relative path: the install's settings and every backup of it
+    an operator has left beside it.
+
+    A folder that cannot be read is said in the log, never answered with an
+    empty list in silence (review 887, N9): the masks cannot hide a backup
+    that cannot be listed, and the operator hears it here until the folder
+    is readable again."""
+    found: list[str] = []
+    for folder in _SETTINGS_FILE_FOLDERS:
+        place = base / folder if folder else base
+        try:
+            entries = sorted(entry.name for entry in place.iterdir()
+                             if entry.name.startswith(".env") and entry.is_file())
+        except OSError as exc:
+            logging.getLogger("hive-control-plane").error(
+                "the checkout folder %s could not be listed (%s), so any "
+                "settings-file backup left there is not masked by the next "
+                "save; the folder waits to be readable again",
+                folder or ".", exc)
+            continue
+        found.extend(f"{folder}/{name}" if folder else name
+                     for name in entries)
+    return found
 
 _MASK_RE = re.compile(
     r"^(?P<path>/\S*(?:" + "|".join(re.escape(p) for p in
@@ -889,17 +914,35 @@ def _secret_places(var: str, env_file: Path | None) -> list[tuple[str, str]]:
     base = Path(hive_mind_project_path())
     found: list[tuple[str, str]] = []
     secrets = list(SECRET_IN_CHECKOUT)
-    # A backup of the settings file at the root is masked the same way the
-    # file itself is. The listing is read when the masks are written — on
-    # every folder save — so a backup made after the last save is masked the
-    # next time a folder is saved and the Mind's fragment is written then;
-    # a file created inside the container after its start is not a host file
-    # any bind could mask, and one left on the host waits for that save.
-    for name in _env_files_at_root(base):
+    # A backup of a settings file is masked the same way the file itself is,
+    # in whichever folder the file sits (review 887, N7: the gateway's
+    # settings file sits one folder down, and its backups carry the
+    # gateway's credentials). The listing is read when the masks are written
+    # — on every folder save — so a backup made after the last save is masked
+    # the next time a folder is saved and the Mind's fragment is written
+    # then; a file created inside the container after its start is not a host
+    # file any bind could mask, and one left on the host waits for that save.
+    for name in _env_files_beside_settings(base):
         if name not in secrets:
             secrets.append(name)
     for secret in secrets:
-        if (base / secret).exists():
+        try:
+            there = (base / secret).exists()
+        except OSError as exc:
+            # A secret whose folder cannot be read cannot be shown to be
+            # there. The fixed places are masked anyway: a grant's contract
+            # is to hide them, a mask over a path that is not there harms
+            # nothing, and an unreadable folder is no reason to leave a
+            # secret the very mask exists to prevent. The log says the
+            # folder waits to be readable again, so the save goes on and the
+            # operator hears it (review 887, N9).
+            logging.getLogger("hive-control-plane").error(
+                "the secret place %s could not be checked because the "
+                "folder holding it cannot be read (%s); it is masked "
+                "anyway, and the folder waits to be readable again",
+                secret, exc)
+            there = True
+        if there:
             found.append((secret, posixpath.normpath(
                 posixpath.join(prefix, secret)) if prefix else secret))
     return found
