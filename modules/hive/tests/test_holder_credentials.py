@@ -505,16 +505,20 @@ def test_a_leftover_folder_holding_something_that_is_not_a_key_is_refused(hive, 
 
 
 def test_a_leftover_key_folder_that_cannot_be_taken_away_is_refused(hive, service):
-    """Review 887, N4: the refusal branch where the leftover cannot be taken
-    away whole. Where a mind's key folder should stand there is a plain
-    file: the key files cannot be unlinked from it and it cannot be removed,
-    so the mint refuses rather than letting the new mind inherit whatever
-    stands there."""
+    """Review 887, N4, N11: the refusal branch where the removal itself
+    refuses. Where a mind's key folder should stand there is a plain file:
+    the key files cannot be unlinked from it, `mind_key_files.remove` raises
+    rather than the folder being left standing, and the mint refuses in that
+    branch's own words rather than letting the new mind inherit whatever
+    stands there. The match names that branch and no other: the branch where
+    the folder is left standing says "could not be taken away whole", and
+    the test fails when the removal's refusal is removed instead of passing
+    on the other branch's words."""
     stray = mind_key_files.KEY_ROOT / "quokka"
     stray.write_text("not a folder")
 
     with pytest.raises(holder_credentials.MintRefused,
-                       match="could not be taken away"):
+                       match=r"could not be taken away \("):
         _run(holder_credentials.provision_mind(
             "quokka", "uuid-1234", "daniel", proxy_key=PASTED))
 
