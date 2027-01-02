@@ -808,14 +808,16 @@ async def test_a_hive_wide_rule_is_removable_by_an_administrators_own_key(hive, 
     administrator credential, the shared rule's refusal named one that could
     not be used on that route, and a rule that cannot be deleted cannot be
     fixed. An administrator's own person key is what this module has always
-    said an administrator acts with; it removes the rule, and the mind that
-    wrote it still cannot."""
+    said an administrator acts with; it removes the rule, and no mind can."""
     rule = unique("a standing rule")
-    stored = await hive.stored(hive.skippy_token, rule,
+    # Filed by the gateway's service key, as this suite's other shared-rule
+    # setups are: a mind adds a hive-wide rule only with the right to
+    # (feature 1166), and this test is the removal, not the right.
+    stored = await hive.stored(hive.comms_token, rule,
                                mind_id="shared", tier="standing",
                                source="always-remember")
 
-    # The mind that wrote it, a sibling of the same owner, and another
+    # The owner's own mind, a sibling of the same owner, and another
     # person's mind are all refused.
     for token in (hive.skippy_token, hive.mordecai_token, hive.arnold_token):
         answer = await hive.client.request(
@@ -852,7 +854,11 @@ async def test_an_administrators_own_key_removes_a_rule_and_nothing_else(hive, i
     promises; those answer what every unrecognised key answers, and only the
     removal still lands."""
     rule = unique("a rule only removal touches")
-    stored = await hive.stored(hive.skippy_token, rule,
+    # Filed by the gateway's service key, as this suite's other shared-rule
+    # setups are: a mind adds a hive-wide rule only with the right to
+    # (feature 1166), and this test is the removal's narrowness, not the
+    # right to write one.
+    stored = await hive.stored(hive.comms_token, rule,
                                mind_id="shared", tier="standing",
                                source="always-remember")
     person, key = await an_administrator()
