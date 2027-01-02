@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from core import mind_key
 from minds.harness import dsh_cli, dsh_hooks
 
 
@@ -297,7 +298,8 @@ def dsh(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(dsh_cli, "RESIDENT_READY_SECONDS", 2.0)
     monkeypatch.setattr(dsh_cli, "PROACTIVE_BUFFER", [])
     # Each model is sized by the window the proxy lists for it, asked per turn.
-    proxy(monkeypatch, {"qwen35-131k": 131_072, "gpt-oss:20b-32k": 32_768})
+    proxy(monkeypatch, {"qwen35-131k": 131_072, "gpt-oss:20b-32k": 32_768},
+          tmp_path=tmp_path)
     return dsh_cli
 
 
@@ -341,10 +343,23 @@ class _Listing:
         return _Session()
 
 
-def proxy(monkeypatch, windows: dict[str, int | None]) -> _Listing:
+def proxy(monkeypatch, windows: dict[str, int | None],
+          tmp_path: Path | None = None) -> _Listing:
     """Answer the model listing with these windows, for this mind's key."""
     monkeypatch.setenv("INFERENCE_PROXY_URL", "http://proxy.test")
     monkeypatch.setenv("MIND_PROXY_KEY", "hmp-test")
+    if tmp_path is not None:
+        # Story 1172: the recorded-list channel — the hive's list written
+        # beside the key, naming the suite's proxy, and the mind's own key
+        # in the environment, so the spawn's inference check passes here as
+        # it does on a hive that wrote the list.
+        key_folder = tmp_path / "mind-key"
+        key_folder.mkdir(parents=True, exist_ok=True)
+        (key_folder / "key").write_text("hmp-test")
+        (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+            json.dumps({"addresses": ["http://proxy.test"]}))
+        monkeypatch.setenv("MIND_KEY", "hmp-test")
+        monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
     fake = _Listing(windows)
     monkeypatch.setattr(dsh_cli.models_api.aiohttp, "ClientSession", fake)
     return fake
@@ -808,6 +823,10 @@ async def test_the_proxy_credential_is_translated_to_the_name_the_route_resolves
     session["conversation_env"] = {"HIVE_MODEL_CONTEXT_WINDOW": "131072"}
     for name in dsh._PROXY_KEY_SOURCES:
         monkeypatch.delenv(name, raising=False)
+    # The channel is there — the recorded list is read beside the key — but
+    # the mind holds no key of its own right now, so the credential can only
+    # be the env block's, and that is what the spawn must carry.
+    Path(os.environ["MIND_KEY_FILE"]).write_text("")
     monkeypatch.delitem(dsh.RUNTIME_ENV, "OPENAI_API_KEY", raising=False)
     monkeypatch.setitem(dsh.RUNTIME_ENV, "ANTHROPIC_AUTH_TOKEN", "sk-the-minds-own-key")
     spawn = _Spawn([_report()])

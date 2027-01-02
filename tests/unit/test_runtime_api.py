@@ -7,6 +7,7 @@ containerized harnesses mount them too.
 
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing
 import os
@@ -22,6 +23,7 @@ import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from core import mind_key
 from minds import runtime_api
 
 RUNTIME = """\
@@ -340,8 +342,20 @@ def listing(monkeypatch):
 
 
 @pytest.fixture()
-def client(runtime_file, monkeypatch, listing):
+def client(runtime_file, monkeypatch, listing, tmp_path):
     monkeypatch.setenv("MIND_KEY", "s3cret")
+    # Story 1172: the recorded-list channel — the hive's list written beside
+    # the key, naming the suite's proxy, so the route's model-window check
+    # (which reads the listing through the mind's own recorded-list check)
+    # passes here as it does on a hive that wrote the list. The key file
+    # holds the same key the environment carries, so nothing re-applies
+    # over the test's own credential.
+    key_folder = tmp_path / "mind-key"
+    key_folder.mkdir(parents=True, exist_ok=True)
+    (key_folder / "key").write_text("s3cret")
+    (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+        json.dumps({"addresses": ["http://proxy.test"]}))
+    monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
     app = FastAPI()
     import logging
 
@@ -409,7 +423,7 @@ class TestRoutes:
 
 @pytest.mark.parametrize("first_action", ["model", "settings"])
 def test_overlapping_runtime_routes_preserve_both_successful_updates_across_processes(
-    runtime_file, monkeypatch, first_action,
+    runtime_file, monkeypatch, first_action, tmp_path,
 ):
     """Separate route workers preserve distinct writes under a stale replacement schedule."""
     monkeypatch.setenv("MIND_KEY", "separate-process-token")
@@ -426,6 +440,16 @@ def test_overlapping_runtime_routes_preserve_both_successful_updates_across_proc
     source_root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("INFERENCE_PROXY_URL", proxy_url)
     monkeypatch.setenv("MIND_PROXY_KEY", "separate-process-proxy-key")
+    # Story 1172: the recorded-list channel — the hive's list written beside
+    # the key, naming the local proxy the workers dial. The workers inherit
+    # the folder, and the key file holds the key the workers carry, so their
+    # model-window check passes as it does on a hive that wrote the list.
+    key_folder = tmp_path / "mind-key"
+    key_folder.mkdir(parents=True, exist_ok=True)
+    (key_folder / "key").write_text("separate-process-token")
+    (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+        json.dumps({"addresses": [proxy_url]}))
+    monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
     first = context.Process(
         target=_overlapping_route_writer,
         args=(str(runtime_file), proxy_url, str(source_root), "first", first_action, first_release,

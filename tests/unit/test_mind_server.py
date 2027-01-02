@@ -94,7 +94,7 @@ DSH_WINDOWS = {"dsh": [{"id": model, "context_window": 131_072}
 
 
 @pytest.fixture
-def proxy(monkeypatch):
+def proxy(monkeypatch, tmp_path):
     def install(listings: dict[str, list[dict]]) -> _Proxy:
         fake = _Proxy(listings)
         monkeypatch.setattr(models_api.aiohttp, "ClientSession", fake)
@@ -102,6 +102,17 @@ def proxy(monkeypatch):
 
     monkeypatch.setenv("INFERENCE_PROXY_URL", "http://proxy.test")
     monkeypatch.setenv("MIND_PROXY_KEY", "hmp-test")
+    # Story 1172: the recorded-list channel — the hive's list written beside
+    # the key, in the same folder the `homes` fixture uses, so a test stubbing
+    # a proxy has the channel a real mind has and the inference check passes
+    # here as it does on a hive that wrote the list.
+    key_folder = tmp_path / "mind-key"
+    key_folder.mkdir(parents=True, exist_ok=True)
+    (key_folder / "key").write_text(ADMIN_TOKEN)
+    (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+        json.dumps({"addresses": ["http://proxy.test"]}))
+    monkeypatch.setenv("MIND_KEY", ADMIN_TOKEN)
+    monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
     mind_server._WINDOWS.clear()
     return install
 
@@ -365,7 +376,9 @@ def test_a_harness_is_offered_only_with_its_cli_hooks_and_login(homes, monkeypat
     (homes["codex"] / "config.toml").write_text(
         '[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\n'
         'type = "command"\ncommand = "bash time_inject.sh"\n')
-    # dsh: launcher and hooks present, no proxy key to log in with.
+    # dsh: launcher and hooks present, and the mind's own key in hand (its
+    # key channel, which is one of the proxy key sources), but no proxy URL:
+    # a login with no endpoint is no login.
     launcher = tmp_path / "dsh-bin.js"
     launcher.write_text("")
     monkeypatch.setattr(dsh_cli, "DSH_BIN", str(launcher))
@@ -385,7 +398,7 @@ def test_a_harness_is_offered_only_with_its_cli_hooks_and_login(homes, monkeypat
     assert "rotation_check" in rows["codex"]["reason"]
     assert "login" not in rows["codex"]["reason"]
     assert rows["dsh"]["available"] is False
-    assert "proxy key" in rows["dsh"]["reason"]
+    assert "proxy URL" in rows["dsh"]["reason"]
     assert body["default"] == "claude"
 
 
@@ -1116,7 +1129,6 @@ def test_every_harness_is_offered_when_fully_equipped(equipped):
 @pytest.mark.parametrize("harness,remove", [
     ("claude", lambda h: (h["claude"] / ".credentials.json").unlink()),
     ("codex", lambda h: (h["codex"] / "auth.json").unlink()),
-    ("dsh", lambda h: os.environ.pop("DSH_API_KEY")),
     ("dsh", lambda h: os.environ.pop("DSH_PROXY_BASE_URL")),
 ])
 def test_a_harness_without_its_login_is_not_offered(equipped, harness, remove):
@@ -1126,6 +1138,21 @@ def test_a_harness_without_its_login_is_not_offered(equipped, harness, remove):
 
     assert row["available"] is False
     assert "login" in row["reason"] or "proxy" in row["reason"]
+
+
+def test_dsh_without_a_proxy_key_names_the_missing_half(equipped, monkeypatch):
+    """dsh logs in with both halves — an endpoint and a key — and the mind's
+    own key is one of the key sources, so a mind holding no key at all names
+    the key half. The route cannot show this state: a mind with no key
+    answers every caller 503, so the check is driven directly, every key
+    source absent and the endpoint present."""
+    for name in dsh_cli._PROXY_KEY_SOURCES:
+        monkeypatch.delenv(name, raising=False)
+
+    reason = mind_server._login_check("dsh")
+
+    assert reason is not None
+    assert "proxy key" in reason
 
 
 def test_a_harness_without_a_user_prompt_hook_is_not_offered(equipped):
@@ -1233,11 +1260,13 @@ def test_a_codex_or_dsh_start_that_cannot_run_is_refused_not_held(
 ):
     proxy({"codex": [{"id": "gpt-5"}], "dsh": [{"id": "qwen"}]})
     if breakage == "cli":
-        os.environ["PATH"] = "/nonexistent"
+        monkeypatch.setenv("PATH", "/nonexistent")
     elif breakage == "login" and harness == "codex":
         (equipped["codex"] / "auth.json").unlink()
     elif breakage == "login":
-        monkeypatch.delenv("DSH_API_KEY")
+        # dsh's reachable missing login half: the endpoint. The key half is
+        # the mind's own key (its key channel), which a spawn always holds.
+        monkeypatch.delenv("DSH_PROXY_BASE_URL")
 
     resp = TestClient(mind_server.app).post("/sessions", headers=SESSION, json={
         "session_id": "h2", "resume_sid": "conv-h2", "model": model, "harness": harness})
@@ -1301,10 +1330,19 @@ def test_startup_refreshes_managed_rotation_hooks_in_provisioned_homes(homes):
     dsh = homes["dsh"]
     (claude / "settings.json").write_text(json.dumps({"operator": "preserved"}))
     (codex / "config.toml").write_text('model_provider = "local"\n')
+    # A provisioned dsh hook file carries the per-message memory entry like
+    # every managed one does — the refresh sets its timeout and will not
+    # write over a file whose timeout it could not set.
     (dsh / "hooks.json").write_text(json.dumps({
-        "custom": "preserved", "hooks": {"Stop": [{"hooks": [
-            {"type": "command", "command": "operator-stop"},
-        ]}]},
+        "custom": "preserved", "hooks": {
+            "Stop": [{"hooks": [
+                {"type": "command", "command": "operator-stop"},
+            ]}],
+            "UserPromptSubmit": [{"hooks": [
+                {"type": "command",
+                 "command": "python3 hooks/contextual_retrieval.py"},
+            ]}],
+        },
     }))
 
     mind_server._install_rotation_hooks()

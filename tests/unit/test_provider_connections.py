@@ -1,7 +1,10 @@
 """P2: direct connections are consumed by the real Mind runtime."""
+import json
+
 import pytest
 import yaml
 
+from core import mind_key
 from minds import models_api
 from minds.harness import dsh_cli
 
@@ -22,6 +25,16 @@ def test_dsh_direct_connection_can_use_native_catalog_without_proxy_metadata(mon
 async def test_direct_anthropic_listing_uses_correct_endpoint_and_mind_key(tmp_path, monkeypatch):
     source = tmp_path / "runtime.yaml"
     source.write_text(yaml.safe_dump({"provider_connection": {"kind": "anthropic", "api_format": "anthropic", "base_url": "https://direct.example"}, "env": {"HIVE_PROVIDER_TOKEN": "mind-key"}}))
+    # Story 1172: the recorded-list channel — the hive's list written beside
+    # the key, naming the direct provider the connection names, so the
+    # listing's check passes here as it does on a hive that wrote the list.
+    key_folder = tmp_path / "mind-key"
+    key_folder.mkdir(parents=True, exist_ok=True)
+    (key_folder / "key").write_text("mind-key")
+    (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+        json.dumps({"addresses": ["https://direct.example"]}))
+    monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
+    monkeypatch.setenv("MIND_KEY", "mind-key")
 
     class Response:
         status = 200

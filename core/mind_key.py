@@ -205,8 +205,12 @@ def inference_refusal(environ: Mapping[str, str] | None = None,
         base = str(snapshot.get("base_url") or "").strip()
         if base:
             named["provider_connection"] = base
-    for value in _codex_config_addresses():
-        named.setdefault("codex config.toml", value)
+    for index, value in enumerate(_codex_config_addresses(), start=1):
+        # Every address the codex config names is checked, not only the first:
+        # codex dials whichever provider a session names, so a recorded proxy
+        # first and an outside address second would pass on the first and send
+        # the key with the second (story 1172, requirement 3).
+        named[f"codex config.toml (provider {index})"] = value
     if not named:
         return ""
     addresses, problem = recorded_inference(source)
@@ -265,6 +269,12 @@ class _FileState:
     logged: str = ""
     #: The fault found at `stamp`, if any, so an unchanged bad file is not re-read.
     problem: str = ""
+    #: The refusal the last apply_environment ran under for this key, so a
+    #: recorded list arriving after boot re-applies the environment without
+    #: waiting for a key change or a restart (story 1172, D5 recovery). "" is
+    #: the state of a mind nothing has been applied under yet and that names no
+    #: unrecorded address, so the first refresh does not re-apply spuriously.
+    applied_refusal: str = ""
 
 
 _STATE: dict[str, _FileState] = {}
@@ -334,10 +344,19 @@ def refresh(environ: MutableMapping[str, str] | None = None) -> str:
         inference_path = os.path.join(os.path.dirname(path), INFERENCE_FILE_NAME)
         inference = _STATE.setdefault(inference_path, _FileState())
         _examine(inference_path, inference)
+        # The recorded list can arrive after this mind booted (the console
+        # writes it at start and on every change): when the refusal state
+        # changes, the environment is re-applied, so the inference names are
+        # withheld or set to match the list the hive holds now — a mind that
+        # booted before the list was there resumes without a restart (story
+        # 1172, requirement 8's start-and-answer, and D5's recovery).
+        refusal = inference_refusal(target)
         if good and (key(target) != good
-                     or (inference.good and target.get("MIND_PROXY_KEY") != inference.good)):
+                     or (inference.good and target.get("MIND_PROXY_KEY") != inference.good)
+                     or refusal != state.applied_refusal):
             target[KEY] = good
             apply_environment(target, inference_key=inference.good)
+            state.applied_refusal = refusal
         return key(target)
 
 
@@ -390,6 +409,13 @@ def apply_environment(
     refusal = inference_refusal(target)
     if refusal:
         _say_refusal(refusal)
+        # Withhold the inference names, and take back any a previous apply
+        # granted: a key handed out before the recorded list went away does not
+        # stay in the environment pointing at an address the hive has not
+        # recorded (story 1172, requirement 2). The gateway, memory store and
+        # tools names are set below, so the one key still opens them.
+        for name in INFERENCE + (PROVIDER_TOKEN, "ANTHROPIC_API_KEY"):
+            target.pop(name, None)
         names = list(GATEWAY + MEMORY + TOOLS)
     else:
         names = list(GENERIC_NAMES)

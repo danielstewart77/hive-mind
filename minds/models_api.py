@@ -41,6 +41,11 @@ from minds.runtime_api import authorize_models, load_runtime
 
 _TIMEOUT = aiohttp.ClientTimeout(total=6)
 
+#: The module's own logger, for the refusal the listing says in the log when
+#: it fetches nothing — the route installer passes its own logger for the
+#: request-side events, and the listing must be sayable without a request.
+log = logging.getLogger("hive-mind.models")
+
 # Order matters: an explicit proxy URL wins over the harness variable that
 # happens to point at the same place, because a codex mind has no
 # ANTHROPIC_BASE_URL at all — it carries its provider in CODEX_HOME's
@@ -120,20 +125,22 @@ async def build_catalog(path: Path, harness: str | None = None) -> list[dict]:
     percentage = policy["percentage"] if policy["status"] == "ok" else None
     mind_key.refresh()
     env = _mind_env(path)
+    # Story 1172, requirements 2 and 3: the listing is a mind program that
+    # reads an address and sends the key with it, on every branch it can take —
+    # the snapshot's own address and the environment's base address alike. The
+    # recorded-list check runs before any dial, so an unrecorded address
+    # fetches nothing and the key never goes with it; the refusal is said where
+    # the person is told (the log, and the spawn gates in plain words).
+    refusal = mind_key.inference_refusal(env, runtime)
+    if refusal:
+        log_event(log, "mind.models.refused", level=logging.WARNING,
+                  error=refusal)
+        return []
     connection = runtime.get("provider_connection") or {}
     direct_rows = None
     if connection and connection.get("kind") != "proxy":
-        # Story 1172, requirements 2 and 3: the snapshot is the mind's own
-        # folder's to write, and its address is checked against the hive's
-        # recorded list before the key goes with it. An unrecorded address
-        # fetches nothing; the refusal is said where the person is told.
-        refusal = mind_key.inference_refusal(env, runtime)
-        if refusal:
-            log_event(log, "mind.models.refused", level=logging.WARNING,
-                      error=refusal)
-        else:
-            from minds import provider_catalog
-            direct_rows = await provider_catalog.fetch(connection, env)
+        from minds import provider_catalog
+        direct_rows = await provider_catalog.fetch(connection, env)
     base_url = _first_env(_BASE_URL_VARS, env)
     key = _first_env(_KEY_VARS, env)
     if direct_rows is None and (not base_url or not key):

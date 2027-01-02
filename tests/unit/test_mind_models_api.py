@@ -8,9 +8,12 @@ and a test that stubbed the fetch would pass whatever key was presented.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import yaml
 
+from core import mind_key
 from minds import models_api
 
 CLAUDE_ROWS = {
@@ -92,6 +95,25 @@ def runtime_file(tmp_path, monkeypatch):
         for var in ("INFERENCE_PROXY_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
                     "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "MIND_PROXY_KEY"):
             monkeypatch.delenv(var, raising=False)
+        # Story 1172: the recorded-list channel — the hive's list written
+        # beside the key, naming the addresses the mind names, and the
+        # mind's own key in the environment so the listing's check passes
+        # here as it does on a hive that wrote the list. The key file holds
+        # the same key the env block carries, so the listing's refresh
+        # re-applies nothing over the test's own credentials.
+        key = next((str((env or {}).get(name) or "").strip()
+                    for name in models_api._KEY_VARS
+                    if str((env or {}).get(name) or "").strip()), "")
+        recorded = [str((env or {}).get(name) or "").strip()
+                    for name in mind_key.INFERENCE_ADDRESS_NAMES
+                    if str((env or {}).get(name) or "").strip()]
+        key_folder = tmp_path / "mind-key"
+        key_folder.mkdir(parents=True, exist_ok=True)
+        (key_folder / "key").write_text(key)
+        (key_folder / mind_key.RECORDED_INFERENCE_FILE).write_text(
+            json.dumps({"addresses": recorded}))
+        monkeypatch.setenv("MIND_KEY_FILE", str(key_folder / "key"))
+        monkeypatch.setenv("MIND_KEY", key)
         return path
 
     return write
