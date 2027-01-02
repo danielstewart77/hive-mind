@@ -53,7 +53,11 @@ under this hive's folder, so they are never touched.
 Two renames completing at the same moment share one list, so the whole
 read-rewrite-commit of one runs under one lock before the next begins; the
 list is also read a second time just before it is written, so a change made
-while the step was running is not this step's to overwrite. A step that
+while the step was running is not this step's to overwrite; and the commit
+carries the text the step read and judged, hashed into a git object before
+the commit runs and staged as the list's own index entry, so a save made
+between that read and the commit is not carried in under the rename's
+message. A step that
 wrote the list and died before committing it leaves the change uncommitted
 in the working copy: a later run of the same rename finds it, sees it is
 exactly this rename's rewrite of the committed list, and commits it, saying
@@ -376,17 +380,66 @@ def _rename_commit_message(old: str, new: str, operation_id: str) -> str:
     return message
 
 
-def _commit_list(root: Path, message: str) -> tuple[str | None, str]:
-    """The one file's commit in the working copy, under the message this
-    step's commit names itself. None and the plain reason when it could not
-    run or failed; "ok" when the working copy carries it."""
+def _index_entry_mode(root: Path) -> str:
+    """The list's own mode as git's index spells it, so the entry this step
+    stages carries the file's mode across the commit."""
     try:
+        mode = stat.S_IMODE(root.joinpath(*MANIFEST_PARTS).stat().st_mode)
+    except OSError:
+        mode = 0o644
+    return "100" + format(mode, "o").zfill(3)
+
+
+def _unstage_list(root: Path) -> str:
+    """The list's index entry put back to what HEAD holds, after a commit
+    that did not land: the step stages the text it judged, and a failed
+    commit would leave that staging behind — the working copy would then
+    carry staged work every later rename must refuse. "" when the entry is
+    put back; the plain words when it could not be."""
+    try:
+        done = _git(root, "reset", "-q", "--", MANIFEST)
+    except (OSError, subprocess.TimeoutExpired):
+        return "git could not be run to put the list's index entry back"
+    if done.returncode != 0:
+        return f"git could not put the list's index entry back ({_git_reason(done)})"
+    return ""
+
+
+def _commit_list(root: Path, message: str, text: str) -> tuple[str | None, str]:
+    """The one file's commit of `text` in the working copy, under the message
+    this step's commit names itself. The commit carries the text hashed here,
+    not the file read back when the commit runs: a save to the list between
+    this step's read and its commit is not carried in under this step's
+    message (story 1056 review, minor 3 — the window the second read left
+    open). The text is hashed into a git object and staged as the list's own
+    index entry, and the commit is made from the index, so nothing else may
+    be staged: the callers refuse a working copy carrying staged work first.
+    None and the plain reason when it could not run or failed; "ok" when the
+    working copy carries it. A commit that failed leaves the list's index
+    entry put back to HEAD's, so the working copy is not left carrying the
+    step's staging."""
+    try:
+        blob = _git(root, "hash-object", "-w", "--stdin", input=text)
+        if blob.returncode != 0:
+            return None, f"the commit failed ({_git_reason(blob)})"
+        staged = _git(root, "update-index", "--cacheinfo",
+                      f"{_index_entry_mode(root)},{blob.stdout.strip()},{MANIFEST}")
+        if staged.returncode != 0:
+            return None, f"the commit failed ({_git_reason(staged)})"
         done = _git(root, "-c", f"user.name={COMMITTER_NAME}",
                      "-c", f"user.email={COMMITTER_EMAIL}",
-                     "commit", "--only", "-m", message, "--", MANIFEST)
+                     "commit", "-m", message)
     except (OSError, subprocess.TimeoutExpired) as exc:
+        # A git killed at its timeout may have made the commit before its
+        # report was lost; putting the index entry back to HEAD's is a no-op
+        # when it had and a clearing when it had not.
+        _unstage_list(root)
         return None, f"git could not be run ({_why(exc)})"
     if done.returncode != 0:
+        unstage_why = _unstage_list(root)
+        if unstage_why:
+            return None, (f"the commit failed ({_git_reason(done)}), and the staged list "
+                          f"could not be put back ({unstage_why})")
         return None, f"the commit failed ({_git_reason(done)})"
     return "ok", ""
 
@@ -651,6 +704,13 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
         if not changed:
             if not own_changes:
                 return "nothing", alone
+            # The commit is made from the index, so nothing else may be
+            # staged: a working copy carrying staged work is refused before
+            # anything is committed.
+            if staged_others:
+                return ("not-updated",
+                        "The edge check's list was not updated: the edge working copy carries "
+                        "changes staged for commit and was left as they are")
             # The list carries an uncommitted change. If it is exactly this
             # rename's rewrite of the committed list, a step before this one
             # wrote it and did not live to commit it: finish that step here,
@@ -673,7 +733,7 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                 lock_note, lock_refusal = _clear_stale_index_lock(root)
                 if lock_refusal:
                     return "not-updated", lock_refusal
-                state, why = _commit_list(root, _rename_commit_message(old, new, operation_id))
+                state, why = _commit_list(root, _rename_commit_message(old, new, operation_id), text)
                 if state is None:
                     return ("not-updated",
                             f"The edge check's list was not updated: the list carried this "
@@ -702,7 +762,7 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
                 message = "the edge check's list carries a stranded rewrite from an earlier Mind rename"
                 if operation_id:
                     message += f" (operation {operation_id})"
-                state, why = _commit_list(root, message)
+                state, why = _commit_list(root, message, text)
                 if state is None:
                     return ("not-updated",
                             f"The edge check's list was not updated: the list carried a "
@@ -751,7 +811,10 @@ def _update(old: str, new: str, operation_id: str = "") -> tuple[str, str]:
             head_before = _git(root, "rev-parse", "HEAD")
         except (OSError, subprocess.TimeoutExpired):
             head_before = None
-        state, why = _commit_list(root, _rename_commit_message(old, new, operation_id))
+        # The commit carries the text this step judged and wrote, hashed
+        # from memory: a save to the list made after that write is not
+        # carried in under this rename's message.
+        state, why = _commit_list(root, _rename_commit_message(old, new, operation_id), rewritten)
         if state is None:
             # A commit that failed leaves the list not as it was unless it is
             # put back — and only then: a git killed at its timeout may have
