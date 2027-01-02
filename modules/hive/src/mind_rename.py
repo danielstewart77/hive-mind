@@ -411,6 +411,14 @@ async def request_rename(mind_id, new, user, key):
             raise ValueError('Mind not found')
         existing = latest(mind_id)
         if existing and existing['status'] == 'success' and existing['new'] == new and row['name'] == new:
+            # Asking for the rename this Mind already carries is how its
+            # record is carried on again: a finished rename whose edge list
+            # step could not finish is redone here when the cause has been
+            # put right (story 1056 review, minor 1). The step runs in the
+            # background, as every kick does; the record answers now and the
+            # note is its latest word on the next ask.
+            if existing.get('edge_list') == 'not-updated':
+                kick(existing['operation_id'], key)
             return public(existing)
         if existing and existing['status'] not in FINAL:
             if existing['new'] != new:
@@ -563,9 +571,10 @@ async def advance(operation_id, key):
         operation = load(operation_id)
         if operation['status'] in FINAL:
             # A rename whose edge list step could not finish is redone when
-            # its record is next carried on: the cause is put right by hand
-            # and the step runs again, rather than the rows staying on the
-            # old folder for good (story 1056 review, minor 1).
+            # its record is next carried on — asking for the rename it
+            # already carries, or its recovery kick: the cause is put right
+            # by hand and the step runs again, rather than the rows staying
+            # on the old folder for good (story 1056 review, minor 1).
             if (operation['status'] == 'success'
                     and operation.get('edge_list') == 'not-updated'):
                 await asyncio.to_thread(_note_edge_list, operation)
