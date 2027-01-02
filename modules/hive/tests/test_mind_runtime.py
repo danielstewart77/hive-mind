@@ -204,9 +204,18 @@ def _picker(monkeypatch, *, harness, provider):
     async def fake_models(_gateway):
         return CATALOG
 
+    async def fake_connection_for_mind(_name):
+        # The stopped banner's own source: a recorded inference proxy, so the
+        # subject of these tests — the offered rows — is what is exercised.
+        # The banner's states have their own tests.
+        return {"id": "hive-proxy", "name": "Hive Proxy", "kind": "proxy",
+                "base_url": "http://proxy.test"}
+
     monkeypatch.setattr(main_mod.mind_runtime, "fetch_configuration", fake_configuration)
     monkeypatch.setattr(main_mod, "_mind_gateway_url", fake_gateway_url)
     monkeypatch.setattr(main_mod.mind_runtime, "fetch_models", fake_models)
+    monkeypatch.setattr(main_mod.provider_data, "connection_for_mind",
+                        fake_connection_for_mind)
     return asyncio.run(main_mod.api_mind_configuration("m", user={"sub": "t"}))["models"]
 
 

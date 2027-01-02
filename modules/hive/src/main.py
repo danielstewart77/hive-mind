@@ -4321,8 +4321,23 @@ async def api_mind_configuration(name: str, user: dict = Depends(require_auth)):
     # inference proxy — or naming none — is shown on its page as stopped for
     # that reason, in plain words, until it is moved to one. Its inference is
     # stopped; the Mind itself still runs, and the words say exactly that.
-    connection = await provider_data.connection_for_mind(name)
-    if connection is not None and connection.get("kind") == "proxy":
+    # The recorded list is the hive's own store; a read that fails is said in
+    # plain words and logged, never silent, and it does not take the rest of
+    # the configuration — the Mind's model list — down with it.
+    try:
+        connection = await provider_data.connection_for_mind(name)
+        list_unreadable = False
+    except Exception as exc:  # noqa: BLE001 - said, never silent
+        log_event(log, "mind.configuration.inference_state_unreadable",
+                  level=logging.ERROR, component="hive-control-plane",
+                  mind=name, error=str(exc))
+        connection, list_unreadable = None, True
+    if list_unreadable:
+        inference_stopped = (
+            "The hive could not read its recorded inference proxies, so this "
+            "page cannot say whether this Mind's inference is stopped. The "
+            "failure is logged and shown on the hive errors page.")
+    elif connection is not None and connection.get("kind") == "proxy":
         inference_stopped = ""
     elif connection is not None:
         inference_stopped = (
