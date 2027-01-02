@@ -280,8 +280,11 @@ def _note_edge_list(operation):
     never done twice."""
     if operation.get('edge_list'):
         return
-    import edge_check_list
     try:
+        # The import is inside the guard: a step whose module cannot even be
+        # imported is said on the record like every other failure, never
+        # loose an unobserved task that leaves the record at confirming.
+        import edge_check_list
         state, note = edge_check_list.update(operation['old'], operation['new'],
                                              operation.get('operation_id', ''))
     except Exception as exc:  # noqa: BLE001 - said in the record, never fatal to a finished rename

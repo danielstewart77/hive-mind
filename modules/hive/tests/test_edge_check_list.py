@@ -27,9 +27,12 @@ def _list_as_it_stands_at_the_rename():
     """The list as it stands at the moment of a rename: the four rows of the
     Mind renamed on 5 December 2026 with their folder segment as the list held
     it then (the folder the hand fix of that December found), beside rows the
-    rename must never touch — a set-aside Mind's on its own machine, a local
-    row, and another Mind's row under the hive folder."""
+    rename must never touch — a folder whose name merely contains the old
+    Mind's as a substring, a set-aside Mind's on its own machine, a local row,
+    and another Mind's row under the hive folder. The manifest carries the
+    real list's own extra top-level key."""
     return {
+        "_comment": ["Where each staged hook is installed, machine-readable."],
         "targets": [
             _row("minds/harness/dsh_hook_scripts/dsh_transcript.py", "hive", "local",
                  f"{HIVE_DIR}/minds/torque/.dsh/role-hooks/dsh_transcript.py", "TORQUE"),
@@ -39,6 +42,8 @@ def _list_as_it_stands_at_the_rename():
                  f"{HIVE_DIR}/minds/torque/.dsh/hooks/dsh_transcript.py", "TORQUE"),
             _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
                  f"{HIVE_DIR}/minds/torque/.dsh/hooks/auto_remember.py", "TORQUE"),
+            _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/torque_backup/.dsh/hooks/save_notes.py", "TORQUE_BACKUP"),
             _row("dsh/rotation_check.py", "hive", "${HEX_HOST}",
                  "~/hive-edge-mind-hex/minds/hex/.dsh/hooks/rotation_check.py", "HEX"),
             _row("claude/rotation_check.py", "local", "local",
@@ -63,19 +68,27 @@ def test_the_renamed_minds_rows_under_the_hive_folder_carry_the_new_folder_and_l
     assert left_alone == []
     after = json.loads(rewritten)
     # The four rows of the renamed Mind name the new folder and the label with
-    # it, in the order the list held them.
+    # it, in the order the list held them, and every other field of each is
+    # the field it was: the commit carries the rows and nothing else.
     renamed_rows = [row for row in after["targets"] if "/minds/" in row["path"]
                     and row["path"].split("/minds/")[1].split("/")[0] in ("torque", "torq")]
     assert len(renamed_rows) == 4
-    for row in renamed_rows:
-        assert "/minds/torq/" in row["path"]
+    original_rows = [row for row in before["targets"] if row["mind"] == "TORQUE"]
+    assert len(original_rows) == 4
+    for row, was in zip(renamed_rows, original_rows):
+        assert row["path"] == was["path"].replace("/minds/torque/", "/minds/torq/")
         assert row["mind"] == "TORQ"
-    # Every other row of the list is the same row it was: the set-aside Mind's,
-    # the local one, and the other Mind's under the hive folder.
+        assert {k: v for k, v in row.items() if k not in ("path", "mind")} == \
+               {k: v for k, v in was.items() if k not in ("path", "mind")}
+    # Every other row of the list is the same row it was — the look-alike
+    # folder's, the set-aside Mind's, the local one, and the other Mind's under
+    # the hive folder — and the manifest's own extra key is the key it was.
     untouched = [row for row in after["targets"] if row not in renamed_rows]
     assert len(untouched) == len(before["targets"]) - 4
     for row, was in zip(untouched, [row for row in before["targets"] if row["mind"] != "TORQUE"]):
         assert row == was
+    assert set(after) == set(before)
+    assert after["_comment"] == before["_comment"]
     # The rewritten list is the same JSON at the same shape — two-space indent,
     # one trailing newline — so a commit in the working copy carries the rows
     # and nothing else.
@@ -83,25 +96,62 @@ def test_the_renamed_minds_rows_under_the_hive_folder_carry_the_new_folder_and_l
     assert len(after["targets"]) == len(before["targets"])
 
 
-def test_a_row_naming_the_old_folder_outside_the_hive_folder_is_left_alone_and_named():
+def test_rows_naming_the_old_mind_that_are_not_this_machines_are_left_alone_and_named():
     manifest = {
         "targets": [
+            # Another machine's copy of the hive: the old folder outside this
+            # hive's folder entirely.
             _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
                  "~/Storage/Dev/hive_mind_other/minds/torque/.dsh/hooks/save_notes.py", "TORQUE"),
+            # The old folder under this hive's folder as written, but the row
+            # is read on another machine, where ~ means that machine's own.
+            _row("minds/harness/dsh_hook_scripts/dsh_transcript.py", "hive", "${MIRROR_HOST}",
+                 f"{HIVE_DIR}/minds/torque/.dsh/hooks/dsh_transcript.py", "TORQUE"),
+            # A folder whose name merely contains the old Mind's as a
+            # substring, on another machine: another folder's, not the old
+            # Mind's, and not named on the record.
+            _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                 "~/Storage/Dev/hive_mind_other/minds/torque_backup/.dsh/hooks/save_notes.py",
+                 "TORQUE_BACKUP"),
             _row("minds/harness/dsh_hook_scripts/dsh_transcript.py", "hive", "local",
                  f"{HIVE_DIR}/minds/nagatha/.dsh/hooks/dsh_transcript.py", "NAGATHA"),
         ],
         "hive_dir": HIVE_DIR,
     }
     foreign = manifest["targets"][0]["path"]
+    mirror = manifest["targets"][1]["path"]
+    lookalike = manifest["targets"][2]["path"]
     rewritten, changed, left_alone, refusal = edge_check_list.rewrite(_text(manifest), "torque", "torq")
     assert refusal == ""
-    # The row naming the old folder is another machine's copy, whose folder this
-    # site's rename does not move: it is left exactly as it is and named for the
-    # record, and no row under the hive folder changed.
+    # Both rows naming the old Mind are rows this machine does not read: each
+    # is left exactly as it is and named for the record, and no row changed.
+    # The look-alike folder's row is not named — the record names the old
+    # Mind's folder, and a folder that merely contains the name is another
+    # folder's.
     assert changed == 0
-    assert left_alone == [foreign]
-    assert json.loads(rewritten)["targets"][0] == manifest["targets"][0]
+    assert left_alone == [foreign, mirror]
+    assert lookalike not in left_alone
+    assert json.loads(rewritten)["targets"] == manifest["targets"]
+
+
+def test_a_row_already_under_the_new_folder_carries_the_new_label():
+    manifest = {
+        "targets": [
+            # The path was put right by hand; the label of the old Mind is all
+            # that is left of the old name.
+            _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/torq/.dsh/hooks/auto_remember.py", "TORQUE"),
+        ],
+        "hive_dir": HIVE_DIR,
+    }
+    path = manifest["targets"][0]["path"]
+    rewritten, changed, left_alone, refusal = edge_check_list.rewrite(_text(manifest), "torque", "torq")
+    assert refusal == ""
+    assert changed == 1
+    assert left_alone == []
+    row = json.loads(rewritten)["targets"][0]
+    assert row["path"] == path
+    assert row["mind"] == "TORQ"
 
 
 def test_a_list_the_check_does_not_read_is_refused_and_never_rewritten():
