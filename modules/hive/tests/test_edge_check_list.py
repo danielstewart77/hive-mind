@@ -154,6 +154,54 @@ def test_a_row_already_under_the_new_folder_carries_the_new_label():
     assert row["mind"] == "TORQ"
 
 
+def test_a_stranded_rewrite_of_another_mind_is_recognised_by_its_shape_and_no_other_change_is():
+    """A step that died before committing its rewrite leaves the change
+    uncommitted in the working copy, and it blocks every later rename until
+    someone commits or discards it by hand. A later run commits the change
+    when it is the shape of a rewrite — a `minds/<old>` folder segment
+    renamed, the row's label with it when the label named the old Mind,
+    every other field of every row the field it was, and only rows the
+    rewrite itself touches — under the hive folder on this machine; a change
+    of any other shape is a change of someone's own, and is never this
+    step's to commit."""
+    manifest = {
+        "targets": [
+            _row("minds/harness/dsh_hook_scripts/save_notes.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/hatch/.dsh/hooks/save_notes.py", "HATCH"),
+            _row("minds/harness/dsh_hook_scripts/auto_remember.py", "hive", "local",
+                 f"{HIVE_DIR}/minds/nagatha/.dsh/hooks/auto_remember.py", "NAGATHA"),
+            _row("claude/rotation_check.py", "local", "${HEX_HOST}",
+                 "~/hive-edge-mind-hex/minds/hex/.dsh/hooks/rotation_check.py", "HEX"),
+        ],
+        "hive_dir": HIVE_DIR,
+    }
+    head = _text(manifest)
+    # The stranded rewrite of an earlier hatch -> scratch rename: exactly
+    # the shape rewrite() itself leaves, label and all.
+    stranded = edge_check_list.rewrite(head, "hatch", "scratch")[0]
+    assert json.loads(stranded)["targets"][0]["path"] == \
+        f"{HIVE_DIR}/minds/scratch/.dsh/hooks/save_notes.py"
+    assert json.loads(stranded)["targets"][0]["mind"] == "SCRATCH"
+    assert edge_check_list._is_stranded_rewrite(head, stranded)
+    # The same rows as they stand, changed in no way at all, is no change.
+    assert not edge_check_list._is_stranded_rewrite(head, head)
+    # A folder segment renamed anywhere but after a `minds` segment is not
+    # the shape of a rewrite.
+    elsewhere = head.replace("/minds/hatch/.dsh/", "/minds/hatch/.dshx/")
+    assert not edge_check_list._is_stranded_rewrite(head, elsewhere)
+    # A change of another field of a row — the staged program, the host — is
+    # someone's own change, not a rewrite's shape.
+    other_field = head.replace('"source": "hive"', '"source": "hive-external"', 1)
+    assert not edge_check_list._is_stranded_rewrite(head, other_field)
+    # A folder segment renamed on a row the rewrite does not touch — on
+    # another machine's host — is not a rewrite's shape either.
+    foreign = head.replace("~/hive-edge-mind-hex/minds/hex/", "~/hive-edge-mind-hex/minds/hex2/")
+    assert not edge_check_list._is_stranded_rewrite(head, foreign)
+    # Two segments of one path moved is not the shape of a rewrite.
+    two_segments = head.replace("/minds/hatch/.dsh/hooks/", "/minds/scratch/.dshx/hooks/")
+    assert not edge_check_list._is_stranded_rewrite(head, two_segments)
+
+
 def test_a_list_the_check_does_not_read_is_refused_and_never_rewritten():
     shapes = [
         ("not JSON at all", "{not json"),
