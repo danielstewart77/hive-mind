@@ -915,6 +915,23 @@ def test_a_read_only_grant_is_held_to_the_same_line(tmp_path, monkeypatch):
     assert f"/usr/src/app/data/keyring:{mind_mounts_module.MASK_OPTIONS}" in tmpfs
 
 
+def test_a_backup_of_the_settings_file_at_the_root_is_masked_too(
+        tmp_path, monkeypatch):
+    """Review 887, minor on J6: the secret places were a fixed list, so a
+    backup of the install's settings left at the checkout root — a
+    ``.env.<when>`` file carrying the same database password — was never
+    masked. The root is listed when the masks are written, so every
+    ``.env``-prefixed file sitting there is masked the way ``.env`` is."""
+    _dev, checkout = _a_checkout_with_secret_places(tmp_path, monkeypatch)
+    (checkout / ".env.before-classifier-20261230T022816Z").write_text(
+        "HIVE_PG_PASSWORD=x\n")
+    tmpfs, binds = mind_mounts_module.required_secret_masks(
+        ["${HOST_PROJECT_DIR:-.}:/usr/src/app:ro"], None)
+    assert ("/dev/null:/usr/src/app/.env.before-classifier-20261230T022816Z:ro"
+            in binds)
+    assert "/dev/null:/usr/src/app/.env:ro" in binds
+
+
 def test_the_console_and_gateway_code_is_not_writable_by_a_folder_grant(
         tmp_path, monkeypatch):
     """Review 887, J6: the console and the gateway run from this bind mount,

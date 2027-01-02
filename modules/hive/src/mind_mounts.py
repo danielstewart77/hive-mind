@@ -763,10 +763,23 @@ IMAGE_TOOLS_MASK = f"/usr/src/app/{TOOLS_SOURCE}:{MASK_OPTIONS}"
 #: read-only included (review 887, J6): the install's settings file, the
 #: gateway's own, and the shared keyring. A file is masked with /dev/null laid
 #: over it — a tmpfs cannot land on a file — and a folder with an empty tmpfs,
-#: as the example stack and the check program both do.
+#: as the example stack and the check program both do. A backup of the
+#: settings file left at the root (``.env.<when>``) carries the same password
+#: and is masked the same way (review 887, minor on J6); it is found by
+#: listing the root when the masks are written, not by a fixed name.
 SECRET_FILES_IN_CHECKOUT = (".env", "nervous-system/.env")
 SECRET_FOLDERS_IN_CHECKOUT = ("data/keyring",)
 SECRET_IN_CHECKOUT = SECRET_FILES_IN_CHECKOUT + SECRET_FOLDERS_IN_CHECKOUT
+
+
+def _env_files_at_root(base: Path) -> list[str]:
+    """Every ``.env``-prefixed file at the checkout root, by name: the
+    install's settings and every backup of it an operator has left there."""
+    try:
+        return sorted(entry.name for entry in base.iterdir()
+                      if entry.name.startswith(".env") and entry.is_file())
+    except OSError:
+        return []
 
 _MASK_RE = re.compile(
     r"^(?P<path>/\S*(?:" + "|".join(re.escape(p) for p in
@@ -875,7 +888,17 @@ def _secret_places(var: str, env_file: Path | None) -> list[tuple[str, str]]:
         prefix = "" if checkout == "." else checkout
     base = Path(hive_mind_project_path())
     found: list[tuple[str, str]] = []
-    for secret in SECRET_IN_CHECKOUT:
+    secrets = list(SECRET_IN_CHECKOUT)
+    # A backup of the settings file at the root is masked the same way the
+    # file itself is. The listing is read when the masks are written — on
+    # every folder save — so a backup made after the last save is masked the
+    # next time a folder is saved and the Mind's fragment is written then;
+    # a file created inside the container after its start is not a host file
+    # any bind could mask, and one left on the host waits for that save.
+    for name in _env_files_at_root(base):
+        if name not in secrets:
+            secrets.append(name)
+    for secret in secrets:
         if (base / secret).exists():
             found.append((secret, posixpath.normpath(
                 posixpath.join(prefix, secret)) if prefix else secret))

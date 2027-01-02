@@ -459,3 +459,25 @@ def test_forgetting_a_mind_takes_its_key_file_and_folder_away(hive, service):
     assert not mind_key_files.exists("quokka")
     assert not mind_key_files.folder("quokka").exists()
     assert not [f for f in failures if "key file" in f]
+
+
+def test_a_new_mind_never_inherits_a_leftover_key_folder(hive, service):
+    """Review 887: a key folder left under a name is a mind that is no more,
+    and its keys would be the new mind's on paper and the old mind's in fact —
+    the old inference key is the one mounted at /run/mind-key and spent at the
+    proxy. The name was proven free before the mint ran (the gateway holds no
+    mind under it, no credential holder wears it), so the folder is taken away
+    and the new mind starts clean: the old inference key is gone, not inherited,
+    and the new mind holds only its own pasted key."""
+    # A leftover folder: an old mind's identity and its separate inference key.
+    mind_key_files.write("quokka", "leftover-identity-key-0123")
+    mind_key_files.write("quokka", "leftover-inference-key-0123", inference=True)
+    assert mind_key_files.folder("quokka").exists()
+
+    _run(holder_credentials.provision_mind(
+        "quokka", "uuid-1234", "daniel", proxy_key=PASTED))
+
+    # The new mind holds its own pasted key, and nothing of the old mind's.
+    assert mind_key_files.read("quokka") == PASTED
+    assert mind_key_files.read("quokka", inference=True) is None
+    assert not holder_credentials.has_separate_inference_key("quokka")

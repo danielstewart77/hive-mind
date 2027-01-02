@@ -1093,6 +1093,29 @@ def mind_proxy_key_sources(name: str) -> list[tuple[str, str]]:
     return found
 
 
+def _discard_leftover_key_folder(name: str) -> None:
+    """Take a leftover key folder away whole, or refuse to let a new mind
+    inherit it (review 887).
+
+    `mind_key_files.remove` drops the mind's key files and the folder itself;
+    a folder holding anything that is not a mind's key is left by it, and a
+    new mind must not inherit that either, so a folder still standing
+    afterwards is refused here, in words, rather than adopted or left half
+    cleaned."""
+    try:
+        mind_key_files.remove(name)
+    except Exception as exc:  # noqa: BLE001 - a leftover that cannot be dropped
+        raise MintRefused(
+            f"the key folder left under this name could not be taken away "
+            f"({exc}), so this new mind would inherit a leftover folder; it "
+            f"is refused, never adopted") from None
+    if mind_key_files.folder(name).exists():
+        raise MintRefused(
+            "the key folder left under this name holds something that is not "
+            "a mind's key, so it could not be taken away whole, and this new "
+            "mind would inherit a leftover folder; it is refused, never adopted")
+
+
 async def provision_mind(
     name: str, mind_id: str, owner: str, *, proxy_key: str | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
@@ -1110,6 +1133,15 @@ async def provision_mind(
     held = False
     if not mind_key_files.configured():
         raise MintRefused(NO_KEY_ROOT_MESSAGE)
+    # A new mind never inherits a leftover folder (review 887). The name was
+    # proven free before this ran — the gateway holds no mind under it and no
+    # credential holder wears it — so a key folder here is a mind that is no
+    # more, and its keys would be this new mind's on paper and the old mind's
+    # in fact: the old inference key is the one mounted at /run/mind-key and
+    # spent at the proxy. The folder is taken away so this mind starts clean;
+    # one that cannot be taken away whole is refused, never adopted.
+    if mind_key_files.folder(name).exists():
+        _discard_leftover_key_folder(name)
     # Reserve the key while holding the lock so concurrent creations can
     # share inference without assigning the same Hive credential.
     async with _ROTATION_LOCK:

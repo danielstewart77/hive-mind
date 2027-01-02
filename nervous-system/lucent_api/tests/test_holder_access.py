@@ -841,3 +841,38 @@ async def test_a_person_who_is_not_an_administrator_is_still_refused_the_memory_
     answer = await hive.client.get("/memory/list", headers=hive.h(key))
 
     assert answer.status_code == 401, answer.text
+
+
+@pytest.mark.asyncio
+async def test_an_administrators_own_key_removes_a_rule_and_nothing_else(hive, inspector):
+    """The administrator's own person key opens the removal and nothing else
+    of the memory routes (review 887, minor on J8). The same key lives in a
+    browser, so reading every mind's memory, writing as any of them, or
+    moving a row into `shared` with it is wider than the removal the refusal
+    promises; those answer what every unrecognised key answers, and only the
+    removal still lands."""
+    rule = unique("a rule only removal touches")
+    stored = await hive.stored(hive.skippy_token, rule,
+                               mind_id="shared", tier="standing",
+                               source="always-remember")
+    person, key = await an_administrator()
+
+    listing = await hive.client.get("/memory/list", headers=hive.h(key))
+    assert listing.status_code == 401, listing.text
+
+    writing = await hive.client.post(
+        "/memory/store", headers=hive.h(key),
+        json={"content": "planted", "data_class": "stash-identity"})
+    assert writing.status_code == 401, writing.text
+
+    moving = await hive.client.put(
+        f"/memory/{stored}", headers=hive.h(key),
+        json={"mind_id": hive.skippy})
+    assert moving.status_code == 401, moving.text
+
+    # The one move the key is for still lands.
+    answer = await hive.client.request(
+        "DELETE", f"/memory/{stored}", headers=hive.h(key))
+    assert answer.status_code == 200, answer.text
+    assert (await inspector.fetchval(
+        "SELECT count(*) FROM memory.memories WHERE id = $1", stored)) == 0

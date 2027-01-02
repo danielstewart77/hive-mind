@@ -274,7 +274,15 @@ async def _board_door(presented: str, slugs: tuple[str, ...], *,
     turned into "no access". A key that is not a live mind's — answered
     from a record the hive did read — keeps the table's one fixed answer,
     which every surface gives word for word.
-    """
+
+    The write bearer's answer for a live mind that holds none of the named
+    roles is the table's fixed 401, not a refusal of its own, and that is
+    deliberate: a read route names this bearer beside the read bearer, and
+    a None here lets the table fall through to it. A mind given read the
+    board is recognised there and reads; refusing in words from this bearer
+    would stop the fall-through and cut that mind off from the reads it was
+    given (review 887, the board's 403-vs-401 nit, left as it stands for
+    this reason)."""
     from route_access import BearerRefused
 
     value = str(presented or "").strip()
